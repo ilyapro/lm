@@ -391,22 +391,24 @@ def test_same_second_follow_requires_a_persisted_offer(tmp_path, isolated, timin
                 results=[{"node_id": "zebra-medoid"}] if probe == "result" else [],
             )
 
-    with MemoryStore(path) as store:
+    with MemoryStore(path) as store, MemoryStore(path) as peer:
         seed(store)
         for minute, label in enumerate(("koppa", "osaka", "zebra")):
             isolated[0] = f"2026-01-01T00:0{minute}:00Z"
             payload = offered(cluster(label, label + "-medoid"))
             late = label == "zebra" and timing.endswith("_attach")
             if label == "zebra" and timing == "before":
-                follow(store)
+                follow(peer)
             origin = store.record_recall_event(query="idle", scope=SCOPE, ambient_context=context,
                                                recall_map=None if late else payload)
             if late:
                 if timing == "before_attach":
-                    follow(store)
+                    follow(peer)
                 store.attach_recall_map(origin.id, payload)
             if label == "zebra" and timing.startswith("after"):
-                follow(store)
+                follow(peer)
+                if late:
+                    store.attach_recall_map(origin.id, payload)
         result = verdict(store, task="repair")
         assert (result.streak, result.offers) == (streak, streak)
 
@@ -470,5 +472,7 @@ def test_pre_upgrade_maps_have_no_known_offer_boundary(tmp_path, isolated):
     with MemoryStore(path) as store:
         assert len(store.recent_recall_map_history(task="repair")) == 3
         assert verdict(store, task="repair").offers == 0
-        offer_three(store, isolated, task="repair", transport_session_id="A")
+        medoid = offer_three(store, isolated, task="repair", transport_session_id="B")
         assert verdict(store, task="repair").offers == 3
+        store.record_lookup_event([medoid], transport_session_id="A")
+        assert verdict(store, task="repair").offers == 0

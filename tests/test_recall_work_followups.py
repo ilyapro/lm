@@ -38,7 +38,7 @@ def full_followups(
     self, work: RecallWork, *, since: str, medoid_ids: Sequence[str],
     limit: int = 200,
 ) -> list[dict[str, Any]] | None:
-    """Independent pre-projection reader: full JSON, original selection/lookup SQL."""
+    """Decode full results and independently reconstruct lookup work at its position."""
 
     def position(action, event_id):
         return self._conn.execute(
@@ -66,29 +66,27 @@ def full_followups(
         return evidence
     marks = ",".join("?" for _ in medoid_ids)
     consumer_predicate, consumer_values = work.predicate("consumer")
-    tied_predicate, tied_values = work.predicate("tied")
     lookups = self._conn.execute(
         f"""SELECT lookup.lookup_event_id, lookup.node_id, lookup.occurred_at
             FROM {RECALL_LOOKUP_EVENT_TABLE} AS lookup
+            JOIN recall_map_observations AS observed
+              ON observed.event_id = lookup.lookup_event_id AND observed.action = 'lookup'
             JOIN recall_events AS consumer ON consumer.rowid = (
                 SELECT e.rowid FROM recall_events AS e
                 JOIN {RECALL_HISTORY_EVENT_TABLE} AS h
                   ON h.recall_event_id = e.id
+                LEFT JOIN recall_map_observations AS previous
+                  ON previous.event_id = e.id AND previous.action = 'recall'
                 WHERE e.transport_session_id = lookup.transport_session_id
+                  AND (previous.position IS NULL OR previous.position < observed.position)
                   AND h.occurred_at <= lookup.occurred_at
                 ORDER BY e.created_at DESC, e.rowid DESC LIMIT 1
             )
-            WHERE lookup.node_id IN ({marks}) AND lookup.occurred_at > ?
+            WHERE lookup.node_id IN ({marks}) AND lookup.occurred_at >= ?
               AND ({consumer_predicate})
-              AND NOT EXISTS (
-                  SELECT 1 FROM recall_events AS tied
-                  WHERE tied.transport_session_id = consumer.transport_session_id
-                    AND tied.created_at = consumer.created_at
-                    AND NOT COALESCE(({tied_predicate}), 0)
-              )
             ORDER BY lookup.occurred_at DESC LIMIT ?""",
         (*medoid_ids, _normalize_recall_history_instant(since),
-         *consumer_values, *tied_values, limit + 1),
+         *consumer_values, limit + 1),
     ).fetchall()
     if len(lookups) > limit:
         return None

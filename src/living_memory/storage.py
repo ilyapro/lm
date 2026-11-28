@@ -2799,13 +2799,18 @@ class MemoryStore:
         encoded = _encode_recall_map(recall_map)
         with self.transaction():
             row = self._conn.execute(
-                """UPDATE recall_events SET recall_map = ? WHERE id = ?
+                """UPDATE recall_events SET recall_map = ? WHERE id = ? AND recall_map IS NOT ?
                    RETURNING results, scope, task, task_pattern, transport_session_id""",
-                (encoded, event_id),
+                (encoded, event_id, encoded),
             ).fetchone()
             if row is None:
-                raise KeyError(event_id)
-            if recall_map is None:
+                # Retrying the same attachment keeps its original offer boundary.
+                row = self._conn.execute(
+                    "SELECT results FROM recall_events WHERE id = ?", (event_id,),
+                ).fetchone()
+                if row is None:
+                    raise KeyError(event_id)
+            elif recall_map is None:
                 self._conn.execute(
                     "DELETE FROM recall_map_observations WHERE action = 'offer' AND event_id = ?",
                     (event_id,),
