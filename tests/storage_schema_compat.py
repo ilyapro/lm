@@ -24,12 +24,14 @@ PENDING_RECALL_INDEXES = {
 _ADDITIVE_TABLES = {
     "transcript_grounding_verdicts",
     "recall_credit_ledger",
+    "recall_map_observations",
     "recall_explicit_credit",
     "recall_feedback_marks",
     "consolidation_embeddings",
 }
 ADDITIVE_OBJECTS = _ADDITIVE_TABLES | PENDING_RECALL_INDEXES | {
     "idx_transcript_grounding_node_graded",
+    "idx_recall_map_offers",
     "idx_recall_feedback_marks_event",
     "idx_recall_events_session_created",
 }

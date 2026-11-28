@@ -757,15 +757,18 @@ def test_attach_reuses_current_union_and_resolves_lookup_epoch(
 
         empty = {"clusters": [], "pool": 4}
         overlap = {"clusters": [{"medoid": {"node_id": "B"}}], "pool": 3}
+        previous_payload = None
         for payload in (empty, overlap, overlap, None):
             before = store.connection.total_changes
             prior = outcomes()
             store.attach_recall_map(event.id, payload)
             assert outcomes() == list(zip(("A", "B"), expected))
-            # The payload write and any newly observable absence are sufficient.
-            assert store.connection.total_changes - before == 1 + sum(
+            # Only a changed payload and its offer position need writes,
+            # plus any newly observable absence in the delivery ledger.
+            assert store.connection.total_changes - before == 2 * (previous_payload != payload) + sum(
                 old != new for (_, old), new in zip(prior, expected)
             )
+            previous_payload = payload
             assert [row["recall_map"] for row in store.recent_recall_map_history()] == (
                 [payload] if payload is not None else []
             )
