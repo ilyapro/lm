@@ -534,6 +534,19 @@ _RECALL_ATTESTATION_SCHEMA_SQL = """
 # ``memory_lookup`` is the one act only a reader performs, so it is recorded
 # separately and correlated separately.
 _RECALL_DELIVERY_HISTORY_SCHEMA_SQL = f"""
+    -- A map can be attached after other recalls or lookups have committed.
+    -- SQLite assigns positions inside the transaction that records each action.
+    CREATE TABLE IF NOT EXISTS recall_map_observations (
+        position INTEGER PRIMARY KEY AUTOINCREMENT,
+        action TEXT NOT NULL,
+        event_id TEXT NOT NULL,
+        work_key TEXT,
+        offered_at TEXT,
+        UNIQUE(action, event_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_recall_map_offers
+        ON recall_map_observations(work_key, position) WHERE action = 'offer';
+
     CREATE TABLE IF NOT EXISTS {RECALL_HISTORY_EVENT_TABLE} (
         recall_event_id TEXT PRIMARY KEY REFERENCES recall_events(id),
         occurred_at TEXT NOT NULL,
@@ -2744,6 +2757,12 @@ class MemoryStore:
                     task_pattern,
                 ),
             )
+            self._conn.execute(
+                "INSERT INTO recall_map_observations(action, event_id) VALUES ('recall', ?)",
+                (event_id,),
+            )
+            if recall_map is not None:
+                self._record_map_offer(event_id, now, scope, task, task_pattern, transport_session_id)
             self._record_recall_history_event(
                 event_id=event_id,
                 occurred_at=now,
@@ -2755,6 +2774,18 @@ class MemoryStore:
             )
             event = event_id if event_id_only else self.get_recall_event(event_id)
         return selected, event
+
+    def _record_map_offer(
+        self, event_id: str, at: str, scope: str, task: str | None,
+        pattern: str | None, transport: str | None,
+    ) -> None:
+        work = RecallWork.resolve(scope, task=task, task_pattern=pattern,
+                                  transport_session_id=transport)
+        self._conn.execute(
+            """INSERT OR REPLACE INTO recall_map_observations(action, event_id, work_key, offered_at)
+               VALUES ('offer', ?, ?, ?)""",
+            (event_id, work.key if work else None, at),
+        )
 
     def attach_recall_map(
         self, event_id: str, recall_map: Mapping[str, Any] | None
@@ -2768,11 +2799,20 @@ class MemoryStore:
         encoded = _encode_recall_map(recall_map)
         with self.transaction():
             row = self._conn.execute(
-                "UPDATE recall_events SET recall_map = ? WHERE id = ? RETURNING results",
+                """UPDATE recall_events SET recall_map = ? WHERE id = ?
+                   RETURNING results, scope, task, task_pattern, transport_session_id""",
                 (encoded, event_id),
             ).fetchone()
             if row is None:
                 raise KeyError(event_id)
+            if recall_map is None:
+                self._conn.execute(
+                    "DELETE FROM recall_map_observations WHERE action = 'offer' AND event_id = ?",
+                    (event_id,),
+                )
+            else:
+                self._record_map_offer(event_id, _utc_now(), row["scope"], row["task"],
+                                       row["task_pattern"], row["transport_session_id"])
             self._replace_recall_history_deliveries(
                 event_id, recall_map, stored_results=row["results"]
             )
@@ -2829,6 +2869,28 @@ class MemoryStore:
                 """,
                 ((event_id, node_id, instant, transport) for node_id in requested),
             )
+            # Freeze the lookup's work while holding the writer lock. A later
+            # recall on this connection cannot lend it a different identity.
+            consumer = self._conn.execute(
+                f"""SELECT e.scope, e.task, e.task_pattern, e.transport_session_id,
+                           (SELECT position FROM recall_map_observations
+                            WHERE action = 'recall' AND event_id = e.id) AS position
+                    FROM recall_events AS e JOIN {RECALL_HISTORY_EVENT_TABLE} AS h
+                      ON h.recall_event_id = e.id
+                    WHERE e.transport_session_id = ? AND h.occurred_at <= ?
+                    ORDER BY e.created_at DESC, e.rowid DESC LIMIT 1""",
+                (transport, instant),
+            ).fetchone()
+            if consumer and consumer["position"] is not None:
+                work = RecallWork.resolve(
+                    consumer["scope"], task=consumer["task"], task_pattern=consumer["task_pattern"],
+                    transport_session_id=transport,
+                )
+                self._conn.execute(
+                    """INSERT INTO recall_map_observations(action, event_id, work_key)
+                       VALUES ('lookup', ?, ?)""",
+                    (event_id, work.key),
+                )
             self._apply_recall_lookup_consumer(
                 occurred_at=instant, node_ids=requested
             )
@@ -3617,6 +3679,24 @@ class MemoryStore:
             for row in rows
         ]
 
+    def recent_work_map_offers(self, work: RecallWork, limit: int) -> list[dict[str, Any]]:
+        """Verified offers in publication order. Older stores lack an attachment boundary."""
+        rows = self._conn.execute(
+            """SELECT o.position, o.offered_at, e.id, e.recall_map
+               FROM recall_map_observations AS o JOIN recall_events AS e ON e.id = o.event_id
+               WHERE o.action = 'offer' AND o.work_key = ? AND e.recall_map IS NOT NULL
+               ORDER BY o.position DESC LIMIT ?""",
+            (work.key, limit),
+        )
+        offers = []
+        for row in rows:
+            start = _normalize_recall_history_instant(row["offered_at"])
+            offers.append(dict(id=row["id"], recall_map=_json_loads(row["recall_map"], None),
+                               position=row["position"], created_at=row["offered_at"], start=start,
+                               end=_shift_recall_history_hours(start, RECALL_DELIVERY_HISTORY_HORIZON_HOURS)
+                               if start else None))
+        return offers
+
     def recall_work_followups(
         self, work: RecallWork, *, since: str, medoid_ids: Sequence[str],
         limit: int = 200,
@@ -3624,14 +3704,15 @@ class MemoryStore:
         """Bounded recall and lookup evidence for one current-work consumer.
 
         Recall events include mapless results. A lookup has only a transport;
-        its latest preceding recall identifies the work, including continuation
-        on another connection. Conflicting work at the same timestamp cannot
-        attribute a lookup. Corpus-wide delivery outcomes remain independent.
+        its preceding recall at recording time identifies the work, including
+        continuation on another connection. Corpus-wide outcomes are independent.
         ``None`` means the observation exceeded its bound, not non-use.
         """
 
         recalls = self._recent_recall_rows(
-            "id, created_at, query, results", "created_at >= ?", (since,), work, limit + 1,
+            """id, created_at, query, results, (SELECT position FROM recall_map_observations
+               WHERE action = 'recall' AND event_id = recall_events.id) AS position""",
+            "created_at >= ?", (since,), work, limit + 1,
         )
         if len(recalls) > limit:
             return None
@@ -3639,42 +3720,27 @@ class MemoryStore:
             {"at": _normalize_recall_history_instant(row["created_at"]),
              "query": row["query"],
              "node_ids": _recall_result_node_ids(_json_loads(row["results"], [])),
-             "event_id": row["id"]}
+             "event_id": row["id"], "position": row["position"]}
             for row in recalls
         ]
         if not medoid_ids:
             return evidence
         marks = ",".join("?" for _ in medoid_ids)
-        consumer_predicate, consumer_values = work.predicate("consumer")
-        tied_predicate, tied_values = work.predicate("tied")
         lookups = self._conn.execute(
-            f"""SELECT lookup.node_id, lookup.occurred_at
+            f"""SELECT lookup.node_id, lookup.occurred_at, o.position
                 FROM {RECALL_LOOKUP_EVENT_TABLE} AS lookup
-                JOIN recall_events AS consumer ON consumer.rowid = (
-                    SELECT e.rowid FROM recall_events AS e
-                    JOIN {RECALL_HISTORY_EVENT_TABLE} AS h
-                      ON h.recall_event_id = e.id
-                    WHERE e.transport_session_id = lookup.transport_session_id
-                      AND h.occurred_at <= lookup.occurred_at
-                    ORDER BY e.created_at DESC, e.rowid DESC LIMIT 1
-                )
-                WHERE lookup.node_id IN ({marks}) AND lookup.occurred_at > ?
-                  AND ({consumer_predicate})
-                  AND NOT EXISTS (
-                      SELECT 1 FROM recall_events AS tied
-                      WHERE tied.transport_session_id = consumer.transport_session_id
-                        AND tied.created_at = consumer.created_at
-                        AND NOT COALESCE(({tied_predicate}), 0)
-                  )
+                JOIN recall_map_observations AS o
+                  ON o.action = 'lookup' AND o.event_id = lookup.lookup_event_id
+                WHERE lookup.node_id IN ({marks}) AND lookup.occurred_at >= ?
+                  AND o.work_key = ?
                 ORDER BY lookup.occurred_at DESC LIMIT ?""",
-            (*medoid_ids, _normalize_recall_history_instant(since),
-             *consumer_values, *tied_values, limit + 1),
+            (*medoid_ids, _normalize_recall_history_instant(since), work.key, limit + 1),
         ).fetchall()
         if len(lookups) > limit:
             return None
         evidence.extend(
             {"at": row["occurred_at"], "query": "", "node_ids": [row["node_id"]],
-             "event_id": None}
+             "event_id": None, "position": row["position"]}
             for row in lookups
         )
         return evidence

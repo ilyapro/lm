@@ -44,7 +44,6 @@ from living_memory.models import Node
 from living_memory.scope import GLOBAL_SCOPE, normalize_scope
 from living_memory.score_gate import QueryRelevance
 from living_memory.storage import (
-    RECALL_DELIVERY_HISTORY_TABLE,
     MemoryStore,
     RecallWork,
 )
@@ -2233,33 +2232,21 @@ class RecallMapBuilder:
         observation cannot establish non-use."""
 
         try:
-            history = self._delivery_history(work)
-        except (AttributeError, sqlite3.Error):  # pragma: no cover - old store
-            return _Curtailment(streak=0, offers=0)
-        if not history:
-            return _Curtailment(streak=0, offers=0)
-
-        items = [_delivered_items(row.get("recall_map")) for row in history]
-        assert work is not None
-        try:
-            follows = self.store.recall_work_followups(
-                work, since=min(str(row["created_at"]) for row in history),
-                medoid_ids=sorted({item.medoid_id for delivered in items
-                                   for item in delivered if item.medoid_id}),
-            )
+            with self.store.read_snapshot():
+                history = self._delivery_history(work)
+                if not history:
+                    return _Curtailment(streak=0, offers=0)
+                items = [_delivered_items(row["recall_map"]) for row in history]
+                assert work is not None
+                follows = self.store.recall_work_followups(
+                    work, since=min(row["created_at"] for row in history),
+                    medoid_ids=sorted({item.medoid_id for delivered in items
+                                       for item in delivered if item.medoid_id}),
+                )
         except (AttributeError, sqlite3.Error):
             return _Curtailment(streak=0, offers=0)
         if follows is None:
             return _Curtailment(streak=0, offers=0)
-        windows = {
-            str(row["delivery_event_id"]): (str(row["delivered_at"]), str(row["outcome_end"]))
-            for row in self.store.connection.execute(
-                f"SELECT delivery_event_id, delivered_at, outcome_end "
-                f"FROM {RECALL_DELIVERY_HISTORY_TABLE} "
-                f"WHERE delivery_event_id IN ({','.join('?' for _ in history)})",
-                [row["id"] for row in history],
-            )
-        }
 
         def followed(delivered: list[_DeliveredItem], follow: dict[str, Any]) -> bool:
             if any(item.medoid_id in follow["node_ids"] for item in delivered):
@@ -2280,13 +2267,13 @@ class RecallMapBuilder:
         since_digest = 0
         for index, row in enumerate(history):
             delivered = items[index]
-            window = windows.get(str(row["id"]))
-            if delivered and window is None:
+            if delivered and row["start"] is None:
                 return _Curtailment(streak=0, offers=0)
             if delivered and any(
                 follow["event_id"] != row["id"]
                 and follow["at"] is not None
-                and window[0] <= follow["at"] <= window[1]
+                and row["start"] <= follow["at"] <= row["end"]
+                and (follow["position"] is None or follow["position"] > row["position"])
                 and followed(delivered, follow)
                 for follow in follows
             ):
@@ -2322,9 +2309,7 @@ class RecallMapBuilder:
         if work is None:
             return []
         return [
-            row for row in self.store.recent_recall_map_history(
-                work=work, limit=CURTAIL_HISTORY_LIMIT,
-            )
+            row for row in self.store.recent_work_map_offers(work, CURTAIL_HISTORY_LIMIT)
             if isinstance(row.get("recall_map"), Mapping)
         ]
 
