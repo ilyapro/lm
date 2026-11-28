@@ -428,9 +428,11 @@ def test_recall_keeps_selected_knowledge_consistent_across_teach(tmp_path, monke
             if threshold != "off":
                 assert stale[1:3] == ("", "below_threshold")
             assert content_and_validity(during) in (old, new)
+            # Only qualified deliveries count as reads; a below_threshold stub
+            # delivers no content (docs/recall-score-gate.md).
             for node_id in (original, correction):
                 assert store.get_node(node_id).access_count == sum(
-                    entry.get("node", entry)["id"] == node_id
+                    entry.get("node", entry)["id"] == node_id and entry["delivery"] != "below_threshold"
                     for entries in (before, during, after) for entry in entries
                 )
             assert len(store.list_recall_events()) == 3

@@ -42,10 +42,10 @@ def test_native_pending_progress_scope_isolation_and_retry(runtime, monkeypatch,
                                           [(n.id,) for n in failures])
         hydrate = storage._node_from_row
 
-        def decode(row):
+        def decode(row, *, include_embedding=True):
             if row["id"] in timestamps and row["provenance"] == "[]":
                 attempts.append(row["content"].split(".")[0])
-            return hydrate(row)
+            return hydrate(row, include_embedding=include_embedding)
 
         monkeypatch.setattr(storage, "_node_from_row", decode)
 
