@@ -244,17 +244,18 @@ contribute offers and markers to the curtail cadence. Global node access
 timestamps and globally aggregated lookup-consumed bits do not establish that
 this consumer used a map.
 
-Lookup evidence comes from existing lookup events. Its transport's latest
-preceding recall identifies the work at the lookup time. An explicit label
-therefore supports a resumed connection after that connection recalls under
-the label. Looking up a node after switching to different work does not consume
-the previous work's map. If timestamp ties leave different work identities
-possible, the lookup is not attributed to one of them.
+The offer begins when the map payload is persisted, either with the recall event
+or during attachment. SQLite records the order of recalls, offers and attributable
+lookups in their write transactions. The builder walks offers in publication
+order. A follow must come after the offer and within 24 hours of publication,
+including the end of the window. Events in the same second retain their order.
+Maps recorded before offer positions were available remain readable. The
+curtailment streak accumulates from offers with a recorded position.
 
-The lookup window uses the existing delivery ledger's boundaries, including the
-24-hour `RECALL_DELIVERY_HISTORY_HORIZON_HOURS`. This attribution requires no
-new persistent registry, counter table or migration. The shared corpus ledger
-continues to serve its measurement and attribution consumers.
+A lookup inherits work from the preceding identified recall on its transport.
+The writer records that attribution with the lookup. An explicit label therefore
+supports a resumed connection after that connection recalls under the label.
+The shared corpus delivery ledger serves its own measurement consumers.
 
 Unreadable history and unknown work do not justify curtailment. The memo can
 delay a history read while the current builder's known offers remain below the

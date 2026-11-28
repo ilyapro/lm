@@ -372,3 +372,103 @@ def test_mcp_map_preserves_scopes_corrections_decay_and_main_results(tmp_path, i
             store.close()
             plain.memory_store.close()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("timing,streak", [
+    ("before", 3), ("before_attach", 3), ("after_attach", 0), ("after_inline", 0),
+])
+@pytest.mark.parametrize("probe", ["query", "result", "lookup"])
+def test_same_second_follow_requires_a_persisted_offer(tmp_path, isolated, timing, streak, probe):
+    path = tmp_path / "order.sqlite3"
+    context = {"task": "repair", "transport_session_id": "reader"}
+
+    def follow(store):
+        if probe == "lookup":
+            store.record_lookup_event(["zebra-medoid"], transport_session_id="reader")
+        else:
+            store.record_recall_event(
+                query="zebra" if probe == "query" else "idle", scope=SCOPE, ambient_context=context,
+                results=[{"node_id": "zebra-medoid"}] if probe == "result" else [],
+            )
+
+    with MemoryStore(path) as store:
+        seed(store)
+        for minute, label in enumerate(("koppa", "osaka", "zebra")):
+            isolated[0] = f"2026-01-01T00:0{minute}:00Z"
+            payload = offered(cluster(label, label + "-medoid"))
+            late = label == "zebra" and timing.endswith("_attach")
+            if label == "zebra" and timing == "before":
+                follow(store)
+            origin = store.record_recall_event(query="idle", scope=SCOPE, ambient_context=context,
+                                               recall_map=None if late else payload)
+            if late:
+                if timing == "before_attach":
+                    follow(store)
+                store.attach_recall_map(origin.id, payload)
+            if label == "zebra" and timing.startswith("after"):
+                follow(store)
+        result = verdict(store, task="repair")
+        assert (result.streak, result.offers) == (streak, streak)
+
+    async def read_on_reconnect():
+        mcp = create_mcp_server(path)
+        try:
+            async with Client(mcp) as client:
+                response = await recall(client, ambient_context={"task_pattern": "repair"})
+            assert response["results"]
+            payload = response["recall_map"]
+            if streak:
+                assert payload["curtailed"] and payload["streak"] == 3
+            else:
+                assert labels(response) == {"sqlite backup", "dns authority"}
+        finally:
+            mcp.auto_consolidation.close()
+            mcp.memory_store.close()
+
+    asyncio.run(read_on_reconnect())
+
+
+@pytest.mark.parametrize("hours,expected", [(24, 0), (25, 1)])
+def test_horizon_and_delivery_order_start_at_attachment(tmp_path, isolated, hours, expected):
+    with MemoryStore(tmp_path / "late.sqlite3") as store:
+        context = {"task": "repair"}
+        origin = store.record_recall_event(query="idle", scope=SCOPE, ambient_context=context)
+        isolated[0] = "2026-01-02T00:00:00Z"
+        for label in ("koppa", "osaka"):
+            store.record_recall_event(query="idle", scope=SCOPE, ambient_context=context,
+                                      recall_map=offered(cluster(label, label)))
+        store.attach_recall_map(origin.id, offered(cluster("zebra", "zebra")))
+        isolated[0] = f"2026-01-03T0{hours - 24}:00:00Z"
+        store.record_recall_event(query="zebra", scope=SCOPE, ambient_context=context)
+        assert verdict(store, task="repair").offers == 3 * expected
+
+
+def test_lookup_cannot_borrow_a_later_work_context(tmp_path, isolated):
+    with MemoryStore(tmp_path / "switch.sqlite3") as store:
+        medoid = offer_three(store, isolated, task="repair", transport_session_id="A")
+
+        def switch(task):
+            store.record_recall_event(query="idle", scope=SCOPE,
+                                      ambient_context={"task": task, "transport_session_id": "B"})
+
+        store.record_lookup_event([medoid], transport_session_id="B")
+        switch("other")
+        store.record_lookup_event([medoid], transport_session_id="B")
+        switch("repair")
+        assert verdict(store, task="repair").collapse
+        store.record_lookup_event([medoid], transport_session_id="B")
+        switch("other")
+        assert verdict(store, task="repair").offers == 0
+
+
+def test_pre_upgrade_maps_have_no_known_offer_boundary(tmp_path, isolated):
+    path = tmp_path / "legacy.sqlite3"
+    with MemoryStore(path) as store:
+        offer_three(store, isolated, task="repair", transport_session_id="A")
+        store.connection.execute("DROP TABLE recall_map_observations")
+
+    with MemoryStore(path) as store:
+        assert len(store.recent_recall_map_history(task="repair")) == 3
+        assert verdict(store, task="repair").offers == 0
+        offer_three(store, isolated, task="repair", transport_session_id="A")
+        assert verdict(store, task="repair").offers == 3

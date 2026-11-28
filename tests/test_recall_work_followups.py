@@ -40,6 +40,12 @@ def full_followups(
 ) -> list[dict[str, Any]] | None:
     """Independent pre-projection reader: full JSON, original selection/lookup SQL."""
 
+    def position(action, event_id):
+        return self._conn.execute(
+            "SELECT position FROM recall_map_observations WHERE action = ? AND event_id = ?",
+            (action, event_id),
+        ).fetchone()[0]
+
     predicate, values = work.predicate()
     recalls = self._conn.execute(
         f"""SELECT id, created_at, query, results FROM recall_events
@@ -53,7 +59,7 @@ def full_followups(
         {"at": _normalize_recall_history_instant(row["created_at"]),
          "query": row["query"],
          "node_ids": _recall_result_node_ids(_json_loads(row["results"], [])),
-         "event_id": row["id"]}
+         "event_id": row["id"], "position": position("recall", row["id"])}
         for row in recalls
     ]
     if not medoid_ids:
@@ -62,7 +68,7 @@ def full_followups(
     consumer_predicate, consumer_values = work.predicate("consumer")
     tied_predicate, tied_values = work.predicate("tied")
     lookups = self._conn.execute(
-        f"""SELECT lookup.node_id, lookup.occurred_at
+        f"""SELECT lookup.lookup_event_id, lookup.node_id, lookup.occurred_at
             FROM {RECALL_LOOKUP_EVENT_TABLE} AS lookup
             JOIN recall_events AS consumer ON consumer.rowid = (
                 SELECT e.rowid FROM recall_events AS e
@@ -88,7 +94,7 @@ def full_followups(
         return None
     evidence.extend(
         {"at": row["occurred_at"], "query": "", "node_ids": [row["node_id"]],
-         "event_id": None}
+         "event_id": None, "position": position("lookup", row["lookup_event_id"])}
         for row in lookups
     )
     return evidence
