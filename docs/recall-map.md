@@ -298,7 +298,7 @@ delivery nor authorizes feedback for another transport. `content_ref` and
 ## 8. Evidence and costs
 
 The implementation retains bounded process-local structure and curtail memos,
-existing recall/lookup events and existing delivery-window data. It adds no
+recall/lookup events and their persisted offer and follow positions. It adds no
 background controller or client registration. Context-specific evidence reads
 replace global consumption assumptions; bootstrap needs no map-history read.
 The usefulness floor and corpus ranking are independent of current-work

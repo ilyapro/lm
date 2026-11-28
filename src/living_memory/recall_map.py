@@ -21,7 +21,6 @@ A bounded memo avoids history reads before a collapse is possible; it cannot
 collapse a map without a fresh read. Missing or truncated evidence permits an
 offer. The ordinary finite history window permits retries. The optional decay
 cadence compares a persisted pool digest before rebuilding an unchanged offer.
-No model call, new history table or background process is needed.
 """
 
 from __future__ import annotations
@@ -2239,7 +2238,7 @@ class RecallMapBuilder:
                 items = [_delivered_items(row["recall_map"]) for row in history]
                 assert work is not None
                 follows = self.store.recall_work_followups(
-                    work, since=min(row["created_at"] for row in history),
+                    work, since=min(row["offered_at"] for row in history),
                     medoid_ids=sorted({item.medoid_id for delivered in items
                                        for item in delivered if item.medoid_id}),
                 )
@@ -2271,9 +2270,8 @@ class RecallMapBuilder:
                 return _Curtailment(streak=0, offers=0)
             if delivered and any(
                 follow["event_id"] != row["id"]
-                and follow["at"] is not None
-                and row["start"] <= follow["at"] <= row["end"]
                 and (follow["position"] is None or follow["position"] > row["position"])
+                and (follow["at"] is None or row["start"] <= follow["at"] <= row["end"])
                 and followed(delivered, follow)
                 for follow in follows
             ):

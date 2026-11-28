@@ -428,7 +428,7 @@ def test_same_second_follow_requires_a_persisted_offer(tmp_path, isolated, timin
     asyncio.run(read_on_reconnect())
 
 
-@pytest.mark.parametrize("hours,expected", [(24, 0), (25, 1)])
+@pytest.mark.parametrize("hours,expected", [(24, 0), (25, 3)])
 def test_horizon_and_delivery_order_start_at_attachment(tmp_path, isolated, hours, expected):
     with MemoryStore(tmp_path / "late.sqlite3") as store:
         context = {"task": "repair"}
@@ -440,7 +440,7 @@ def test_horizon_and_delivery_order_start_at_attachment(tmp_path, isolated, hour
         store.attach_recall_map(origin.id, offered(cluster("zebra", "zebra")))
         isolated[0] = f"2026-01-03T0{hours - 24}:00:00Z"
         store.record_recall_event(query="zebra", scope=SCOPE, ambient_context=context)
-        assert verdict(store, task="repair").offers == 3 * expected
+        assert verdict(store, task="repair").offers == expected
 
 
 def test_lookup_cannot_borrow_a_later_work_context(tmp_path, isolated):

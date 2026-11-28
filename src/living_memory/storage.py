@@ -2872,16 +2872,14 @@ class MemoryStore:
             # Freeze the lookup's work while holding the writer lock. A later
             # recall on this connection cannot lend it a different identity.
             consumer = self._conn.execute(
-                f"""SELECT e.scope, e.task, e.task_pattern, e.transport_session_id,
-                           (SELECT position FROM recall_map_observations
-                            WHERE action = 'recall' AND event_id = e.id) AS position
+                f"""SELECT e.scope, e.task, e.task_pattern
                     FROM recall_events AS e JOIN {RECALL_HISTORY_EVENT_TABLE} AS h
                       ON h.recall_event_id = e.id
                     WHERE e.transport_session_id = ? AND h.occurred_at <= ?
                     ORDER BY e.created_at DESC, e.rowid DESC LIMIT 1""",
                 (transport, instant),
             ).fetchone()
-            if consumer and consumer["position"] is not None:
+            if consumer is not None:
                 work = RecallWork.resolve(
                     consumer["scope"], task=consumer["task"], task_pattern=consumer["task_pattern"],
                     transport_session_id=transport,
@@ -3691,10 +3689,15 @@ class MemoryStore:
         offers = []
         for row in rows:
             start = _normalize_recall_history_instant(row["offered_at"])
-            offers.append(dict(id=row["id"], recall_map=_json_loads(row["recall_map"], None),
-                               position=row["position"], created_at=row["offered_at"], start=start,
-                               end=_shift_recall_history_hours(start, RECALL_DELIVERY_HISTORY_HORIZON_HOURS)
-                               if start else None))
+            offers.append({
+                "id": row["id"],
+                "recall_map": _json_loads(row["recall_map"], None),
+                "position": row["position"],
+                "offered_at": row["offered_at"],
+                "start": start,
+                "end": _shift_recall_history_hours(start, RECALL_DELIVERY_HISTORY_HORIZON_HOURS)
+                if start else None,
+            })
         return offers
 
     def recall_work_followups(
