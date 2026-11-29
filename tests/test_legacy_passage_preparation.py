@@ -256,8 +256,9 @@ def test_response_map_and_explicit_credit_keep_their_own_event(runtime, monkeypa
 
 def test_failed_response_releases_ranked_pool(runtime, monkeypatch):
     r = runtime
-    r.store.create_node(level="concept", content="Amber logistics note.",
-                        context={"scope": SCOPE}, embedding=fixture_vector([0.6, 0.8, 0.0]))
+    with r.guard:
+        r.store.create_node(level="concept", content="Amber logistics note.",
+                            context={"scope": SCOPE}, embedding=fixture_vector([0.6, 0.8, 0.0]))
 
     def fail(*args, **kwargs):
         assert r.service.last_residual and r.service.last_query_relevance.ranked
