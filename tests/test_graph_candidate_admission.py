@@ -39,21 +39,12 @@ def native(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_transport_session_id", lambda: "graph-admission")
     guard = RLock()
     monkeypatch.setattr(server, "RLock", lambda: guard)
-    services = []
-
-    def service(store):
-        result = MemoryRecallService(store)
-        services.append(result)
-        return result
-
-    monkeypatch.setattr(server, "MemoryRecallService", service)
 
     @contextmanager
     def opened(name):
-        tool_service_index = len(services)
         mcp = server.create_mcp_server(tmp_path / name, mcp_factory=FakeMCP)
         try:
-            yield mcp, mcp.memory_store, services[tool_service_index], guard
+            yield mcp, mcp.memory_store, guard
         finally:
             mcp.auto_consolidation.close()
             mcp.memory_store.close()
@@ -62,8 +53,8 @@ def native(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("excluded", ["scope", "decay"])
-def test_native_excluded_neighbor_preserves_full_delivery_and_credit(native, tmp_path, monkeypatch, excluded):
-    with native("seed.sqlite3") as (mcp, store, _, guard):
+def test_native_excluded_neighbor_preserves_full_delivery_and_credit(native, tmp_path, monkeypatch, recall_selections, excluded):
+    with native("seed.sqlite3") as (mcp, store, guard):
         alpha = mcp.tools["memory_remember"](QUERY, context={"scope": SCOPE})["node"]["id"]
         beta = mcp.tools["memory_remember"](
             "Frost granite unrelated source", context={"scope": "project:beta"},
@@ -82,7 +73,7 @@ def test_native_excluded_neighbor_preserves_full_delivery_and_credit(native, tmp
 
     outcomes = []
     for corrupt in (False, True):
-        with native("corrupt.sqlite3" if corrupt else "healthy.sqlite3") as (mcp, store, service, guard):
+        with native("corrupt.sqlite3" if corrupt else "healthy.sqlite3") as (mcp, store, guard):
             ids = count()
             monkeypatch.setattr(storage, "new_ulid", lambda: f"generated-{next(ids):06}")
             with guard, store.transaction():
@@ -105,12 +96,13 @@ def test_native_excluded_neighbor_preserves_full_delivery_and_credit(native, tmp
                 assert store.credited_node_ids(prior["recall_event_id"]) == {alpha}
                 assert response["feedback_marks"] == {"accepted": 1, "dropped": 0, "by_reason": {}}
                 assert store.get_node(alpha).access_count == 2
-                ranked = service.last_query_relevance.ranked
+                evidence, _ = recall_selections[-1]
+                ranked = evidence.ranked
                 outcomes.append({
                     "response": response,
                     "event": asdict(event),
                     "ranked": [asdict(result) for result in ranked],
-                    "qualification": [service.last_query_relevance.passes(result) for result in ranked],
+                    "qualification": [evidence.passes(result) for result in ranked],
                     "alpha": asdict(store.get_node(alpha)),
                     "marks": [tuple(row) for row in store.connection.execute("SELECT * FROM recall_feedback_marks")],
                     "credit": [tuple(row) for row in store.connection.execute("SELECT * FROM recall_explicit_credit")],
@@ -126,7 +118,7 @@ def test_native_excluded_neighbor_preserves_full_delivery_and_credit(native, tmp
     ("provenance", "[]", TypeError), ("embedding", "[1,]", ValueError),
 ])
 def test_native_selected_corruption_fails_without_event_access_or_credit(native, selected, column, invalid, error):
-    with native("selected.sqlite3") as (mcp, store, _, guard):
+    with native("selected.sqlite3") as (mcp, store, guard):
         alpha = mcp.tools["memory_remember"](QUERY, context={"scope": SCOPE})["node"]["id"]
         beta = mcp.tools["memory_remember"](
             "Frost granite unrelated source", context={"scope": SCOPE},
@@ -153,7 +145,7 @@ def test_native_selected_corruption_fails_without_event_access_or_credit(native,
 
 @pytest.mark.parametrize("decayed", [False, True])
 def test_native_exact_lookup_keeps_out_of_scope_and_decayed_bodies(native, decayed):
-    with native("lookup.sqlite3") as (mcp, store, _, guard):
+    with native("lookup.sqlite3") as (mcp, store, guard):
         beta = mcp.tools["memory_remember"](
             "Frost granite unrelated source", context={"scope": "project:beta"},
         )["node"]["id"]

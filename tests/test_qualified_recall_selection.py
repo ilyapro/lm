@@ -8,7 +8,7 @@ import pytest
 
 from living_memory.delivery import DeliveryHistory, shape_recall_results
 from living_memory.models import Node
-from living_memory.retrieval import MemoryRecallService, RecallResult
+from living_memory.retrieval import RecallResult
 from living_memory.score_gate import QueryRelevance, apply_score_gate
 from living_memory.server import _select_distinct_results, create_mcp_server
 
@@ -133,7 +133,7 @@ def test_unqualified_exact_twins_remain_unqualified_references(monkeypatch, form
 
 
 @pytest.mark.parametrize("view", ["knowledge", "full"])
-def test_native_correction_decay_and_scope_during_replacement(tmp_path, monkeypatch, view):
+def test_native_correction_decay_and_scope_during_replacement(tmp_path, monkeypatch, recall_selections, view):
     monkeypatch.setenv("LM_RECALL_GATE_FORM", "drop")
     mcp = create_mcp_server(tmp_path / "memory.sqlite3")
     store = mcp.memory_store
@@ -146,15 +146,6 @@ def test_native_correction_decay_and_scope_during_replacement(tmp_path, monkeypa
              for level in ("trace", "concept")]
     original = store.append_trace("Cobalt routing requires inventory.", {"scope": scope})
     foreign = store.append_trace("Cobalt routing requires approval.", {"scope": "project:foreign"})
-    observations = []
-    rank = MemoryRecallService.rank_candidates
-
-    def observe(service, *args, **kwargs):
-        ranked = rank(service, *args, **kwargs)
-        observations.append((service, ranked))
-        return ranked
-
-    monkeypatch.setattr(MemoryRecallService, "rank_candidates", observe)
 
     async def scenario():
         async with Client(mcp) as client:
@@ -166,10 +157,11 @@ def test_native_correction_decay_and_scope_during_replacement(tmp_path, monkeypa
             args = {"query": "cobalt routing approval", "scope": scope, "depth": 0,
                     "max_results": 2, "view": view}
             active = (await client.call_tool("memory_recall", args)).structured_content
-            service, ranked = observations[-1]
+            evidence, _ = recall_selections[-1]
+            ranked = evidence.ranked
             assert [r.node.id for r in ranked] == [n.id for n in twins] + [correction_id, original.id]
-            assert service.last_query_relevance.passes(ranked[2])
-            assert not service.last_query_relevance.passes(ranked[3])
+            assert evidence.passes(ranked[2])
+            assert not evidence.passes(ranked[3])
             assert [e.get("node", e)["id"] for e in active["results"]] == [twins[0].id, correction_id]
             assert [e["delivery"] for e in active["results"]] == ["full", "full"]
             store.soft_delete_node(correction_id, "expired synthetic correction")
@@ -194,7 +186,7 @@ def test_native_correction_decay_and_scope_during_replacement(tmp_path, monkeypa
 @pytest.mark.parametrize("view", ["knowledge", "full"])
 @pytest.mark.parametrize("form", ["drop", "stub"])
 @pytest.mark.parametrize("threshold", ["0.35", "0.7"])
-def test_native_qualified_replacement_and_accounting(tmp_path, monkeypatch, view, form, threshold):
+def test_native_qualified_replacement_and_accounting(tmp_path, monkeypatch, recall_selections, view, form, threshold):
     monkeypatch.setenv("LM_RECALL_MIN_SCORE", threshold)
     monkeypatch.setenv("LM_RECALL_GATE_FORM", form)
     mcp = create_mcp_server(tmp_path / "memory.sqlite3")
@@ -206,15 +198,6 @@ def test_native_qualified_replacement_and_accounting(tmp_path, monkeypatch, view
                  ("trace", "Cobalt routing requires inventory."),
                  ("trace", "Cobalt porcelain kiln temperatures."),
              ]]
-    observations = []
-    rank = MemoryRecallService.rank_candidates
-
-    def observe(service, *args, **kwargs):
-        rows = rank(service, *args, **kwargs)
-        observations.append((service, rows))
-        return rows
-
-    monkeypatch.setattr(MemoryRecallService, "rank_candidates", observe)
     selected = [nodes[0].id, nodes[2 if threshold == "0.35" else 1].id]
 
     async def scenario():
@@ -222,17 +205,17 @@ def test_native_qualified_replacement_and_accounting(tmp_path, monkeypatch, view
             args = {"query": "cobalt routing approval", "scope": "project:cobalt",
                     "depth": 0, "max_results": 2, "view": view}
             first = (await client.call_tool("memory_recall", args)).structured_content
-            service, ranked = observations[-1]
+            evidence, observed_residual = recall_selections[-1]
+            ranked = evidence.ranked
             # Observe ordinary ranking; no ordering or channel score is replaced.
             assert [r.node.id for r in ranked] == [node.id for node in nodes]
-            evidence = service.last_query_relevance
             assert evidence.passes(ranked[2]) == (threshold == "0.35")
             assert not evidence.passes(ranked[3])
             assert [entry.get("node", entry)["id"] for entry in first["results"]] == selected
             expected_deliveries = ["full", "full" if threshold == "0.35" else "twin_duplicate"]
             assert [entry["delivery"] for entry in first["results"]] == expected_deliveries
             residual = [node.id for node in nodes if node.id not in selected]
-            assert [r.node.id for r in service.last_residual] == residual
+            assert observed_residual == residual
             event = store.get_recall_event(first["recall_event_id"])
             assert event.result_ids == selected
             assert [store.get_node(node.id).access_count for node in nodes] == [

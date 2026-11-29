@@ -220,7 +220,7 @@ def test_only_current_admitted_schema_can_expand_a_twin(schema_status):
     (3, 3, 2, [0, 3, 4]),
 ])
 def test_native_recall_preserves_selection_history_and_feedback(
-    tmp_path, monkeypatch, view, gate, form, limit, twins, distinct, selected_indices,
+    tmp_path, monkeypatch, recall_selections, view, gate, form, limit, twins, distinct, selected_indices,
 ):
     for key, value in {"LIVING_MEMORY_EMBEDDING_BACKEND": "hash", "LM_RECALL_MIN_SCORE": gate,
                        "LM_RECALL_GATE_FORM": form,
@@ -239,11 +239,9 @@ def test_native_recall_preserves_selection_history_and_feedback(
     deliveries = ["twin_duplicate" if 0 < index < twins else "full" for index in selected_indices]
     full_ids = [node_id for node_id, delivery in zip(selected_ids, deliveries) if delivery == "full"]
     order = {node.id: i for i, node in enumerate(nodes)}
-    services = []
     rank = MemoryRecallService.rank_candidates
 
     def ranked(service, *args, **kwargs):
-        services.append(service)
         return sorted(rank(service, *args, **kwargs), key=lambda result: order[result.node.id])
 
     monkeypatch.setattr(MemoryRecallService, "rank_candidates", ranked)
@@ -255,7 +253,8 @@ def test_native_recall_preserves_selection_history_and_feedback(
             first = (await client.call_tool("memory_recall", args)).structured_content
             assert [entry.get("node", entry)["id"] for entry in first["results"]] == selected_ids
             assert [entry["delivery"] for entry in first["results"]] == deliveries
-            assert [result.node.id for result in services[-1].last_residual] == residual_ids
+            _, observed_residual = recall_selections[-1]
+            assert observed_residual == residual_ids
             assert store.get_recall_event(first["recall_event_id"]).result_ids == selected_ids
             assert [store.get_node(node.id).access_count for node in nodes] == [
                 int(index in selected_indices) for index in range(len(nodes))

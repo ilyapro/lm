@@ -66,3 +66,20 @@ def _clear_lm_policy_env() -> Iterator[None]:
                 os.environ.pop(name, None)
             else:
                 os.environ[name] = value
+
+
+@pytest.fixture
+def recall_selections(monkeypatch):
+    """Observe MCP selection while its request still owns the ranked pool."""
+    from living_memory import server
+
+    observations = []
+    select = server._select_distinct_results
+
+    def observe(*args, relevance, **kwargs):
+        selected, residual = select(*args, relevance=relevance, **kwargs)
+        observations.append((relevance, [result.node_id for result in residual]))
+        return selected, residual
+
+    monkeypatch.setattr(server, "_select_distinct_results", observe)
+    return observations
