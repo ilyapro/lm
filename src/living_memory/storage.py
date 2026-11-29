@@ -2059,21 +2059,21 @@ class MemoryStore:
         ).fetchone()
         return NodeFeedbackStats(**row) if row is not None else None
 
-    def update_usefulness(self, node_id: str, usefulness: float) -> str:
-        """Write numeric feedback and return the reconciled scope within the pair transaction."""
+    def update_usefulness(self, node: NodeFeedbackStats, usefulness: float) -> str:
+        """Apply feedback to the observed stats and return the reconciled scope."""
         row = self._conn.execute(
-            "SELECT scope, agent, task, timestamp, confidence, unique_agents FROM nodes WHERE id = ?",
-            (node_id,),
+            "SELECT agent, task, timestamp, confidence, unique_agents FROM nodes WHERE id = ?",
+            (node.id,),
         ).fetchone()
         if row is None:
-            raise KeyError(node_id)
+            raise KeyError(node.id)
         # Read the metadata that update_node reconciles. Timestamp needs only
         # a presence check. Preserve the last occurrence of duplicate names.
         fields = self._conn.execute(
             """SELECT key, type, CASE WHEN key != 'timestamp' THEN atom END AS atom
                FROM nodes, json_each(CASE WHEN json_valid(context) THEN context END)
                WHERE nodes.id = ? AND key IN ('scope', 'timestamp', 'agent', 'task')
-               ORDER BY json_each.id""", (node_id,),
+               ORDER BY json_each.id""", (node.id,),
         ).fetchall()
         context = {field["key"]: field["atom"] for field in fields}
         values = {}
@@ -2081,21 +2081,25 @@ class MemoryStore:
             or any(f["type"] not in ("null", "text") and f["key"] != "timestamp" for f in fields)):
             # Missing defaults require rewriting the object. Non-string metadata
             # uses Python's exact JSON numbers and string conversion.
-            raw = self._conn.execute("SELECT context FROM nodes WHERE id = ?", (node_id,)).fetchone()[0]
+            raw = self._conn.execute("SELECT context FROM nodes WHERE id = ?", (node.id,)).fetchone()[0]
             context = dict(_json_loads(raw, {}))
             if "scope" not in context or "timestamp" not in context:
-                context.setdefault("scope", row["scope"])
+                context.setdefault("scope", node.scope)
                 context.setdefault("timestamp", row["timestamp"])
                 values["context"] = _json_dumps(context)
-        columns = _context_columns(context, row["scope"], row["agent"], row["task"])
-        values.update({key: value for key, value in columns.items() if value != row[key]})
+        columns = _context_columns(context, node.scope, row["agent"], row["task"])
+        existing = {"scope": node.scope, "agent": row["agent"], "task": row["task"]}
+        values.update({key: value for key, value in columns.items() if value != existing[key]})
         if row["unique_agents"] <= 1 and row["confidence"] > 0.5:
             values["confidence"] = 0.5
-        values.update(usefulness_score=usefulness, updated_at=_utc_now())
-        self._conn.execute(
-            f"UPDATE nodes SET {', '.join(f'{key} = ?' for key in values)} WHERE id = ?",
-            (*values.values(), node_id),
-        )
+        if usefulness != node.usefulness_score:
+            values["usefulness_score"] = usefulness
+        values["updated_at"] = _utc_now()
+        with self.transaction():
+            self._conn.execute(
+                f"UPDATE nodes SET {', '.join(f'{key} = ?' for key in values)} WHERE id = ?",
+                (*values.values(), node_id),
+            )
         return columns["scope"]
 
     def update_node(

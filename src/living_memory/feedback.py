@@ -387,6 +387,7 @@ def apply_retrieval_feedback(
 
     prepared_scopes belongs to one transaction's numeric feedback loop. Each
     entry records the applicable floors after tuning that scope's learning rate.
+    Callers consuming only numeric effects can omit the updated result node.
     """
 
     magnitude = max(0.0, min(abs(float(signal)), 5.0))
@@ -407,17 +408,17 @@ def apply_retrieval_feedback(
             increment *= _positive_reinforcement_gain(node)
         updated_usefulness = max(-1.0, min(1.0, node.usefulness_score + increment))
         previous_scope = node.scope
-        if include_node:
+        if isinstance(node, Node):
             updated_node = store.update_node(node.id, stats={"usefulness_score": updated_usefulness})
             node_scope = updated_node.scope
         else:
-            node_scope = store.update_usefulness(node.id, updated_usefulness)
+            node_scope = store.update_usefulness(node, updated_usefulness)
         if prepared_scopes is not None and previous_scope != node_scope:
             # Updating a row can reconcile its scope column with stored context.
             prepared_scopes.pop(previous_scope, None)
             prepared_scopes.pop(node_scope, None)
 
-    target_scope = scope or node_scope or "global"
+    target_scope = scope or (node_scope if node_scope is not None else "global")
     if prepared_scopes is None or target_scope not in prepared_scopes:
         _maybe_retune_learning_rate(store, target_scope)
         if prepared_scopes is not None:
