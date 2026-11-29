@@ -27,7 +27,7 @@ class EagerHistory(delivery.DeliveryHistory):
         bodies = self._versions.get((node.id, source), ())
         return source in bodies or delivery._content_digest(excerpt) in bodies
 
-    def uncovered_excerpt(self, node, budget, query, passage):
+    def uncovered_excerpt(self, node, budget, query, passage, proofs):
         excerpt = delivery._relevant_excerpt(node.content, budget, query, passage)
         return None if self.covers(node, excerpt) else excerpt
 
@@ -188,6 +188,24 @@ def test_empty_history_has_no_hash_consumer(monkeypatch, content):
     assert not history.has_content(node)
     assert not history.covers(node, content)
     assert inputs == []
+
+
+def test_empty_history_checks_snippet_source_once():
+    encodings = []
+
+    class Source(str):
+        def encode(self, *args, **kwargs):
+            encodings.append(self)
+            return super().encode(*args, **kwargs)
+
+    content = Source("Cobalt memory signature. " * 64)
+    node = Node(id="source", level="trace", content=content)
+    shaped = delivery.shape_recall_results(
+        [RecallResult(node=node, score=1)], delivery_history=delivery.DeliveryHistory(),
+        session_dedup=True, snippet_ladder=None, snippet_max_chars=100, context_value_max_chars=160,
+    )
+    assert shaped[0]["delivery"] == "snippet"
+    assert encodings == [content]
 
 
 @pytest.mark.parametrize("proof", ["empty", "other-version", "snippet", "full"])

@@ -316,12 +316,10 @@ class DeliveryHistory:
 
     def uncovered_excerpt(
         self, node: Node, budget: int, query: str | None, passage: SourcePassage | None,
+        proofs: Collection[str],
     ) -> str | None:
-        bodies = self._excerpt_digests(node)
-        if bodies is None:
-            return None
         excerpt = _relevant_excerpt(node.content, budget, query, passage, digest=self.digest)
-        return None if bodies and self.digest(excerpt) in bodies else excerpt
+        return None if proofs and self.digest(excerpt) in proofs else excerpt
 
 
 def recall_delivery_records(
@@ -370,23 +368,18 @@ def select_recall_bodies(
         elif node.level == "schema" and bearer is None:
             recipe_bearers.add(node.id)
     bodies: list[RecallBody] = []
-    pending: list[tuple[int, int]] = []
+    pending: list[tuple[int, int, Collection[str]]] = []
     passages: dict[str, SourcePassage] = {}
 
-    def excerpts(requests: Sequence[tuple[int, int]]) -> None:
+    def excerpts(requests: Sequence[tuple[int, int, Collection[str]]]) -> None:
         if read_passages is not None:
-            ids = [chunk_id for i, _ in requests if (chunk_id := results[i].scored_chunk_id)]
+            ids = [chunk_id for i, _, _ in requests if (chunk_id := results[i].scored_chunk_id)]
             if ids:
                 passages.update(read_passages(ids))
-        for i, budget in requests:
+        for i, budget, proofs in requests:
             result = results[i]
             passage = passages.get(result.scored_chunk_id, result.semantic_passage)
-            if session_dedup:
-                offered = delivery_history.uncovered_excerpt(result.node, budget, query, passage)
-            else:
-                offered = _relevant_excerpt(
-                    result.node.content, budget, query, passage, digest=delivery_history.digest,
-                )
+            offered = delivery_history.uncovered_excerpt(result.node, budget, query, passage, proofs)
             if offered is None:
                 bodies[i] = duplicate(result.node.content)
             else:
@@ -415,11 +408,11 @@ def select_recall_bodies(
             # Once the remaining budget is constant, even an excerpt duplicate
             # cannot change a later decision. Resolve those windows together.
             if proofs and snippet_ladder and bearer_position < len(snippet_ladder) - 1:
-                excerpts([(i, budget)])
+                excerpts([(i, budget, proofs)])
                 if bodies[i].delivery == DELIVERY_SESSION_DUPLICATE:
                     continue
             else:
-                pending.append((i, budget))
+                pending.append((i, budget, proofs))
             bearer_position += 1
         elif session_dedup and delivery_history.covers(node, node.content):
             bodies.append(duplicate(node.content))
