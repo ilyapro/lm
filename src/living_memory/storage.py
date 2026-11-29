@@ -1010,7 +1010,6 @@ class NodeFeedbackStats:
     scope: str
     agent: str | None
     task: str | None
-    timestamp: str
     confidence: float
     unique_agents: int
     usefulness_score: float
@@ -2062,32 +2061,37 @@ class MemoryStore:
 
     def get_node_feedback_stats(self, node_id: str) -> NodeFeedbackStats | None:
         row = self._conn.execute(
-            """SELECT id, scope, agent, task, timestamp, confidence, unique_agents, usefulness_score, access_count
+            """SELECT id, scope, agent, task, confidence, unique_agents, usefulness_score, access_count
                FROM nodes WHERE id = ?""", (node_id,),
         ).fetchone()
         return NodeFeedbackStats(**row) if row is not None else None
 
     def update_usefulness(self, node: NodeFeedbackStats, usefulness: float) -> str:
         """Apply feedback to the observed stats and return the reconciled scope."""
-        # Read the metadata that update_node reconciles. Timestamp needs only
-        # a presence check. Preserve the last occurrence of duplicate names.
+        # Project raw JSON so booleans, containers and large numbers retain
+        # Python's exact conversions. Timestamp needs only a presence check.
         fields = self._conn.execute(
-            """SELECT key, type, CASE WHEN key != 'timestamp' THEN atom END AS atom
-               FROM nodes, json_each(CASE WHEN json_valid(context) THEN context END)
-               WHERE nodes.id = ? AND key IN ('scope', 'timestamp', 'agent', 'task')
-               ORDER BY json_each.id""", (node.id,),
+            r"""SELECT key, CASE WHEN key = 'timestamp' THEN 'null'
+                                 WHEN instr(context, '\u0000') = 0 THEN context -> field.fullkey
+                            END AS encoded
+                FROM nodes, json_each(CASE WHEN json_valid(context) THEN context END) AS field
+                WHERE nodes.id = ? AND key IN ('scope', 'timestamp', 'agent', 'task')""", (node.id,),
         ).fetchall()
-        context = {field["key"]: field["atom"] for field in fields}
+        projected = {field["key"]: field["encoded"] for field in fields}
         values = {}
-        if ("scope" not in context or "timestamp" not in context
-            or any(f["type"] not in ("null", "text") and f["key"] != "timestamp" for f in fields)):
-            # Missing defaults require rewriting the object. Non-string metadata
-            # uses Python's exact JSON numbers and string conversion.
-            raw = self._conn.execute("SELECT context FROM nodes WHERE id = ?", (node.id,)).fetchone()[0]
-            context = dict(_json_loads(raw, {}))
+        if ("scope" in projected and "timestamp" in projected and len(projected) == len(fields)
+                and None not in projected.values()):
+            context = {key: _json_loads(raw, None) for key, raw in projected.items()}
+        else:
+            # Read the object for missing defaults or ambiguous JSON paths
+            # (duplicate or NUL-aliased keys), preserving json.loads semantics.
+            row = self._conn.execute("SELECT context, timestamp FROM nodes WHERE id = ?", (node.id,)).fetchone()
+            if row is None:
+                raise KeyError(node.id)
+            context = dict(_json_loads(row["context"], {}))
             if "scope" not in context or "timestamp" not in context:
                 context.setdefault("scope", node.scope)
-                context.setdefault("timestamp", node.timestamp)
+                context.setdefault("timestamp", row["timestamp"])
                 values["context"] = _json_dumps(context)
         columns = _context_columns(context, node.scope, node.agent, node.task)
         values.update({key: value for key, value in columns.items() if value != getattr(node, key)})
