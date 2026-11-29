@@ -6,6 +6,7 @@ from threading import Event, RLock
 from types import SimpleNamespace
 
 from fastmcp import Client
+from fastmcp.exceptions import ToolError
 import pytest
 
 from fixture_vectors import fixture_vector
@@ -195,7 +196,10 @@ def test_response_map_and_explicit_credit_keep_their_own_event(runtime, monkeypa
     build = RecallMapBuilder.build
 
     def observe_map(builder, residual, **kwargs):
-        builds.append((tuple(result.node_id for result in residual), kwargs["relevance"]))
+        assert r.guard._is_owned()
+        assert residual is r.service.last_residual
+        assert kwargs["relevance"] is r.service.last_query_relevance
+        builds.append(tuple(result.node_id for result in residual))
         return build(builder, residual, **kwargs)
 
     monkeypatch.setattr(RecallMapBuilder, "build", observe_map)
@@ -209,8 +213,9 @@ def test_response_map_and_explicit_credit_keep_their_own_event(runtime, monkeypa
                 assert await asyncio.to_thread(r.entered.wait, 5)
                 with r.guard:
                     own_id = r.service.last_recall_event_id
-                    own_residual = tuple(result.node_id for result in r.service.last_residual)
-                    assert own_residual and builds == [(own_residual, r.service.last_query_relevance)]
+                    assert len(builds) == 1 and builds[0]
+                    assert r.service.last_residual == []
+                    assert r.service.last_query_relevance is None
                     stored_map = json.loads(r.store.connection.execute(
                         "SELECT recall_map FROM recall_events WHERE id=?", (own_id,),
                     ).fetchone()[0])
@@ -247,6 +252,27 @@ def test_response_map_and_explicit_credit_keep_their_own_event(runtime, monkeypa
                 assert len(r.store.list_recall_events()) == 4
 
     asyncio.run(scenario())
+
+
+def test_failed_response_releases_ranked_pool(runtime, monkeypatch):
+    r = runtime
+    r.store.create_node(level="concept", content="Amber logistics note.",
+                        context={"scope": SCOPE}, embedding=fixture_vector([0.6, 0.8, 0.0]))
+
+    def fail(*args, **kwargs):
+        assert r.service.last_residual and r.service.last_query_relevance.ranked
+        raise ValueError("response unavailable")
+
+    monkeypatch.setattr(server, "shape_recall_results", fail)
+
+    async def scenario():
+        async with Client(r.mcp) as client:
+            with pytest.raises(ToolError, match="response unavailable"):
+                await recall(client)
+
+    asyncio.run(scenario())
+    assert r.service.last_residual == []
+    assert r.service.last_query_relevance is None
 
 
 def test_concurrent_failed_row_attempts_once_without_suppressing_another_source(runtime, caplog):

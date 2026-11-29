@@ -80,6 +80,7 @@ from living_memory.scope import ScopePlan, normalize_scope, resolve_scope
 from living_memory.score_gate import QueryRelevance
 from living_memory.embeddings import LocalEmbeddingModel
 from living_memory.feedback import (
+    ExplicitMark,
     apply_explicit_marks,
     apply_lookup_credit,
     apply_pending_recall_feedback,
@@ -1333,10 +1334,11 @@ def _register_tools(
         prepared_query = recall_service.prepare_anchor_history(
             prepared_query, scope=scope, ambient_context=ambient_context, depth=depth, guard=lambda: runtime_lock,
         )
-        with prepared_read_feedback(
-            store, guard=lambda: runtime_lock, used=used, irrelevant=irrelevant,
-            transport_session_id=transport_session_id, context=feedback_context,
-        ) as (feedback_preparation, pending_marks):
+
+        def form_response(
+            feedback_preparation: Mapping[tuple[str, str], Sequence[float]] | None,
+            pending_marks: list[ExplicitMark] | None,
+        ) -> tuple[dict[str, Any], list[RecallResult]]:
             delivery_history = DeliveryHistory()
             correction_refs: dict[str, list[str]] = {}
 
@@ -1473,13 +1475,23 @@ def _register_tools(
                         "could not record recall delivery for event %s",
                         recall_service.last_recall_event_id, exc_info=True,
                     )
-        # Finish this call's event, feedback, map and delivery while last_* still
-        # belongs to it. Optional repair may wait without holding up store reads.
-        try:
-            recall_service.refresh_legacy_passages([
+            return response, [
                 result for result, entry in zip(results, shaped, strict=True)
                 if entry["delivery"] == DELIVERY_SNIPPET
-            ], guard=lambda: runtime_lock)
+            ]
+
+        with prepared_read_feedback(
+            store, guard=lambda: runtime_lock, used=used, irrelevant=irrelevant,
+            transport_session_id=transport_session_id, context=feedback_context,
+        ) as (feedback_preparation, pending_marks):
+            try:
+                response, snippets = form_response(feedback_preparation, pending_marks)
+            finally:
+                # The shared service still belongs to this call until the guard exits.
+                recall_service.last_query_relevance = None
+                recall_service.last_residual = []
+        try:
+            recall_service.refresh_legacy_passages(snippets, guard=lambda: runtime_lock)
         except Exception:
             logging.getLogger(__name__).warning(
                 "could not maintain recall passages", exc_info=True,
