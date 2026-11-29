@@ -295,6 +295,9 @@ class ReadOnlyAuditStore(MemoryStore):
 
         return []
 
+    def update_usefulness(self, *args: Any, **kwargs: Any) -> str:
+        raise RuntimeError("health audit latency probe is read-only")
+
     def update_node(self, *args: Any, **kwargs: Any) -> Node:
         raise RuntimeError("health audit latency probe is read-only")
 
