@@ -1003,6 +1003,14 @@ _SourceFact = TypeVar("_SourceFact")
 
 
 @dataclass(frozen=True, slots=True)
+class NodeFeedbackStats:
+    id: str
+    scope: str
+    usefulness_score: float
+    access_count: int
+
+
+@dataclass(frozen=True, slots=True)
 class NodeContent:
     """Source identity, content and level for grounding and trace provenance."""
 
@@ -2045,6 +2053,51 @@ class MemoryStore:
         )) as rows:
             return [decode(row) for row in rows]
 
+    def get_node_feedback_stats(self, node_id: str) -> NodeFeedbackStats | None:
+        row = self._conn.execute(
+            "SELECT id, scope, usefulness_score, access_count FROM nodes WHERE id = ?", (node_id,),
+        ).fetchone()
+        return NodeFeedbackStats(**row) if row is not None else None
+
+    def update_usefulness(self, node_id: str, usefulness: float) -> str:
+        """Write numeric feedback and return the reconciled scope within the pair transaction."""
+        row = self._conn.execute(
+            "SELECT scope, agent, task, timestamp, confidence, unique_agents FROM nodes WHERE id = ?",
+            (node_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(node_id)
+        # Read the metadata that update_node reconciles. Timestamp needs only
+        # a presence check. Preserve the last occurrence of duplicate names.
+        fields = self._conn.execute(
+            """SELECT key, type, CASE WHEN key != 'timestamp' THEN atom END AS atom
+               FROM nodes, json_each(CASE WHEN json_valid(context) THEN context END)
+               WHERE nodes.id = ? AND key IN ('scope', 'timestamp', 'agent', 'task')
+               ORDER BY json_each.id""", (node_id,),
+        ).fetchall()
+        context = {field["key"]: field["atom"] for field in fields}
+        values = {}
+        if ("scope" not in context or "timestamp" not in context
+            or any(f["type"] not in ("null", "text") and f["key"] != "timestamp" for f in fields)):
+            # Missing defaults require rewriting the object. Non-string metadata
+            # uses Python's exact JSON numbers and string conversion.
+            raw = self._conn.execute("SELECT context FROM nodes WHERE id = ?", (node_id,)).fetchone()[0]
+            context = dict(_json_loads(raw, {}))
+            if "scope" not in context or "timestamp" not in context:
+                context.setdefault("scope", row["scope"])
+                context.setdefault("timestamp", row["timestamp"])
+                values["context"] = _json_dumps(context)
+        columns = _context_columns(context, row["scope"], row["agent"], row["task"])
+        values.update({key: value for key, value in columns.items() if value != row[key]})
+        if row["unique_agents"] <= 1 and row["confidence"] > 0.5:
+            values["confidence"] = 0.5
+        values.update(usefulness_score=usefulness, updated_at=_utc_now())
+        self._conn.execute(
+            f"UPDATE nodes SET {', '.join(f'{key} = ?' for key in values)} WHERE id = ?",
+            (*values.values(), node_id),
+        )
+        return columns["scope"]
+
     def update_node(
         self,
         node_id: str,
@@ -2090,9 +2143,7 @@ class MemoryStore:
 
         values = {
             "level": level or existing.level,
-            "scope": str(context_data.get("scope") or existing.scope),
-            "agent": _optional_str(context_data.get("agent", existing.agent)),
-            "task": _optional_str(context_data.get("task", existing.task)),
+            **_context_columns(context_data, existing.scope, existing.agent, existing.task),
             "access_count": int(stats_data.get("access_count", existing.access_count)),
             "last_accessed": _optional_str(stats_data.get("last_accessed")),
             "usefulness_score": float(stats_data.get("usefulness_score", existing.usefulness_score)),
@@ -7197,6 +7248,14 @@ def new_ulid() -> str:
 
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _context_columns(context: Mapping[str, Any], scope: str, agent: str | None, task: str | None):
+    return {
+        "scope": str(context.get("scope") or scope),
+        "agent": _optional_str(context.get("agent", agent)),
+        "task": _optional_str(context.get("task", task)),
+    }
 
 
 def _optional_str(value: Any) -> str | None:

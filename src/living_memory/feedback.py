@@ -21,7 +21,7 @@ from living_memory import storage as storage_module
 from living_memory.query_anchors import resolve_query_anchor, upsert_anchor
 from living_memory.scope import normalize_scope
 from living_memory.storage import (
-    ChunkEmbedder, MemoryStore, NodeContent, NodeProvenance, recall_fingerprint,
+    ChunkEmbedder, MemoryStore, NodeContent, NodeFeedbackStats, NodeProvenance, recall_fingerprint,
 )
 from living_memory.temporal import parse_timestamp
 
@@ -381,6 +381,7 @@ def apply_retrieval_feedback(
     signal: float = 1.0,
     scope: str | None = None,
     prepared_scopes: dict[str, RetrievalPolicyFloors | None] | None = None,
+    include_node: bool = True,
 ) -> FeedbackUpdate:
     """Update node usefulness and nudge weights by each method's evidence share.
 
@@ -391,20 +392,32 @@ def apply_retrieval_feedback(
     magnitude = max(0.0, min(abs(float(signal)), 5.0))
     signed_signal = magnitude if useful else -magnitude
 
-    node = _result_node(result, store)
+    attached = getattr(result, "node", None)
+    node_id = (attached.id if isinstance(attached, Node)
+               else getattr(result, "node_id", None) or getattr(result, "id", None))
+    read = store.get_node if include_node else store.get_node_feedback_stats
+    node = read(str(node_id)) if node_id else None
+    if node is None and isinstance(attached, Node):
+        node = attached
+    updated_node = None
+    node_scope = None
     if node is not None:
         increment = 0.1 * signed_signal
         if signed_signal > 0.0:
             increment *= _positive_reinforcement_gain(node)
         updated_usefulness = max(-1.0, min(1.0, node.usefulness_score + increment))
         previous_scope = node.scope
-        node = store.update_node(node.id, stats={"usefulness_score": updated_usefulness})
-        if prepared_scopes is not None and previous_scope != node.scope:
+        if include_node:
+            updated_node = store.update_node(node.id, stats={"usefulness_score": updated_usefulness})
+            node_scope = updated_node.scope
+        else:
+            node_scope = store.update_usefulness(node.id, updated_usefulness)
+        if prepared_scopes is not None and previous_scope != node_scope:
             # Updating a row can reconcile its scope column with stored context.
             prepared_scopes.pop(previous_scope, None)
-            prepared_scopes.pop(node.scope, None)
+            prepared_scopes.pop(node_scope, None)
 
-    target_scope = scope or (node.scope if node is not None else "global")
+    target_scope = scope or node_scope or "global"
     if prepared_scopes is None or target_scope not in prepared_scopes:
         _maybe_retune_learning_rate(store, target_scope)
         if prepared_scopes is not None:
@@ -417,7 +430,7 @@ def apply_retrieval_feedback(
         graph_signal=method_signals["graph"],
         scope_floors=prepared_scopes,
     )
-    return FeedbackUpdate(node=node, weights=weights)
+    return FeedbackUpdate(node=updated_node, weights=weights)
 
 
 class _ObservedGrounding:
@@ -739,6 +752,7 @@ def apply_lookup_credit(
                         useful=True,
                         signal=max(0.2, 1.0 / (rank + 1)),
                         scope=event.scope,
+                        include_node=False,
                     )
             except Exception:
                 _LOG.warning(
@@ -1464,7 +1478,7 @@ def feedback_weighted_score(
     return base_score * feedback_multiplier * correction_boost * superseded_penalty
 
 
-def _positive_reinforcement_gain(node: Node) -> float:
+def _positive_reinforcement_gain(node: Node | NodeFeedbackStats) -> float:
     """Diminishing-returns factor for a positive usefulness increment.
 
     See the rationale at USEFULNESS_GAIN_HEADROOM_FLOOR: headroom shrinks
@@ -1504,16 +1518,6 @@ def _method_signals(result: Any, signed_signal: float) -> dict[str, float]:
     if total <= 0.0:
         return {method: 0.0 for method in components}
     return {method: signed_signal * value / total for method, value in components.items()}
-
-
-def _result_node(result: Any, store: MemoryStore) -> Node | None:
-    node = getattr(result, "node", None)
-    if isinstance(node, Node):
-        return store.get_node(node.id) or node
-    node_id = getattr(result, "node_id", None) or getattr(result, "id", None)
-    if node_id:
-        return store.get_node(str(node_id))
-    return None
 
 
 def _log1p(value: int) -> float:
