@@ -1004,8 +1004,15 @@ _SourceFact = TypeVar("_SourceFact")
 
 @dataclass(frozen=True, slots=True)
 class NodeFeedbackStats:
+    """Stored gain inputs and columns reconciled by a usefulness write."""
+
     id: str
     scope: str
+    agent: str | None
+    task: str | None
+    timestamp: str
+    confidence: float
+    unique_agents: int
     usefulness_score: float
     access_count: int
 
@@ -2055,18 +2062,13 @@ class MemoryStore:
 
     def get_node_feedback_stats(self, node_id: str) -> NodeFeedbackStats | None:
         row = self._conn.execute(
-            "SELECT id, scope, usefulness_score, access_count FROM nodes WHERE id = ?", (node_id,),
+            """SELECT id, scope, agent, task, timestamp, confidence, unique_agents, usefulness_score, access_count
+               FROM nodes WHERE id = ?""", (node_id,),
         ).fetchone()
         return NodeFeedbackStats(**row) if row is not None else None
 
     def update_usefulness(self, node: NodeFeedbackStats, usefulness: float) -> str:
         """Apply feedback to the observed stats and return the reconciled scope."""
-        row = self._conn.execute(
-            "SELECT agent, task, timestamp, confidence, unique_agents FROM nodes WHERE id = ?",
-            (node.id,),
-        ).fetchone()
-        if row is None:
-            raise KeyError(node.id)
         # Read the metadata that update_node reconciles. Timestamp needs only
         # a presence check. Preserve the last occurrence of duplicate names.
         fields = self._conn.execute(
@@ -2085,12 +2087,11 @@ class MemoryStore:
             context = dict(_json_loads(raw, {}))
             if "scope" not in context or "timestamp" not in context:
                 context.setdefault("scope", node.scope)
-                context.setdefault("timestamp", row["timestamp"])
+                context.setdefault("timestamp", node.timestamp)
                 values["context"] = _json_dumps(context)
-        columns = _context_columns(context, node.scope, row["agent"], row["task"])
-        existing = {"scope": node.scope, "agent": row["agent"], "task": row["task"]}
-        values.update({key: value for key, value in columns.items() if value != existing[key]})
-        if row["unique_agents"] <= 1 and row["confidence"] > 0.5:
+        columns = _context_columns(context, node.scope, node.agent, node.task)
+        values.update({key: value for key, value in columns.items() if value != getattr(node, key)})
+        if node.unique_agents <= 1 and node.confidence > 0.5:
             values["confidence"] = 0.5
         if usefulness != node.usefulness_score:
             values["usefulness_score"] = usefulness
@@ -2098,7 +2099,7 @@ class MemoryStore:
         with self.transaction():
             self._conn.execute(
                 f"UPDATE nodes SET {', '.join(f'{key} = ?' for key in values)} WHERE id = ?",
-                (*values.values(), node_id),
+                (*values.values(), node.id),
             )
         return columns["scope"]
 
