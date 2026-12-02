@@ -279,6 +279,14 @@ class _Candidate:
 
 
 @dataclass(frozen=True, slots=True)
+class _NodeAdjacency:
+    neighbors: list[tuple[str, float]]
+    source_clean: bool
+    outgoing_targets: frozenset[str]
+    tied_incoming_in_frontier: tuple[tuple[str, bool], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class _ChunkBlock:
     """One encoder space and width within a scope, grouped by node.
 
@@ -1170,7 +1178,33 @@ class MemoryRecallService:
             candidate.anchor_score > 0.0 for candidate in candidates.values()
         )
         reference = REFERENCE_WEIGHTS.normalized() if schema_trigger_by_name() else None
+        admitted_candidates = [
+            candidate
+            for candidate in candidates.values()
+            if not candidate.node.decayed
+            and plan.allows(candidate.node.scope)
+            and (decision_mode or not _is_rejected_alternative_node(candidate.node))
+        ]
         weights_by_scope: dict[str, RetrievalWeights] = {}
+        if reference is None and admitted_candidates:
+            admitted_scopes = list(dict.fromkeys(
+                candidate.node.scope for candidate in admitted_candidates
+            ))
+            batch_weights = getattr(self.store, "get_retrieval_weights_map", None)
+            if (
+                batch_weights is not None
+                and "get_retrieval_weights" not in vars(self.store)
+                and getattr(type(self.store), "get_retrieval_weights", None) is MemoryStore.get_retrieval_weights
+            ):
+                weights_by_scope = {
+                    scope: weights.normalized()
+                    for scope, weights in batch_weights(admitted_scopes).items()
+                }
+            else:
+                weights_by_scope = {
+                    scope: self.store.get_retrieval_weights(scope).normalized()
+                    for scope in admitted_scopes
+                }
         anchor_free_narrow_present = (
             _ungated_scope_profile(
                 candidates, ungated_scopes, decision_mode=decision_mode, anchor_free=True
@@ -1178,17 +1212,9 @@ class MemoryRecallService:
             if anchor_seeded
             else narrow_present
         )
-        for candidate in candidates.values():
+        for candidate in admitted_candidates:
             node = candidate.node
-            if node.decayed or not plan.allows(node.scope):
-                continue
-            if _is_rejected_alternative_node(node) and not decision_mode:
-                continue
-
-            weights = reference or weights_by_scope.get(node.scope)
-            if weights is None:
-                weights = self.store.get_retrieval_weights(node.scope).normalized()
-                weights_by_scope[node.scope] = weights
+            weights = reference or weights_by_scope[node.scope]
             graph_score = candidate.combined_graph_score
             ungated = not plan.restricted or node.scope in ungated_scopes
             admissible = (
@@ -1839,12 +1865,15 @@ class MemoryRecallService:
         Neither source pass nor anchors change the ordinary ranking walk.
         """
 
-        # A bulk query's tie order depends on its entire frontier, so reuse
-        # observations only for the same ordered request and contribution.
-        # Walks share bounded neighbors, never their best-path state.
+        # A bulk query's tie order depends on its entire frontier, so capped or
+        # frontier-tied batches reuse only matching frontiers. Uncapped nodes
+        # without source-projected edges or changed incoming ties are identical
+        # across discovery, source and anchor walks in the same valid snapshot.
         observations: dict[
-            tuple[bool, tuple[str, ...]], dict[str, list[tuple[str, float]]],
+            tuple[bool, frozenset[str] | tuple[str, ...]],
+            dict[str, list[tuple[str, float]]],
         ] = {}
+        node_observations: dict[str, _NodeAdjacency] = {}
         observed_state: tuple[int, int] | None = None
         historical_edges = False
 
@@ -1861,25 +1890,93 @@ class MemoryRecallService:
             # total_changes again. Never retain them for a later level/pass.
             if not self.store.cacheable_read or state != observed_state:
                 observations.clear()
+                node_observations.clear()
             observed_state = state if self.store.cacheable_read else None
-            key = source_only, tuple(node_ids)
-            if key not in observations:
-                connections = self.store.list_recall_connections(
-                    node_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
+
+            requested_set = frozenset(node_ids)
+            batch_ids: frozenset[str] | tuple[str, ...] = (
+                requested_set if len(requested_set) <= 400 else tuple(node_ids)
+            )
+            key = (source_only, batch_ids)
+            if key in observations:
+                return observations[key]
+
+            reusable: dict[str, list[tuple[str, float]]] = {}
+            for node_id in requested_set:
+                cached = node_observations.get(node_id)
+                if (
+                    cached is not None
+                    and (not source_only or cached.source_clean)
+                    and all(
+                        (src in requested_set) == in_frontier
+                        for src, in_frontier in cached.tied_incoming_in_frontier
+                    )
+                ):
+                    reusable[node_id] = cached.neighbors
+
+            if len(reusable) == len(requested_set):
+                observations[key] = reusable
+                return reusable
+
+            missing = [node_id for node_id in node_ids if node_id not in reusable]
+            missing_set = frozenset(missing)
+            partial_safe = (
+                bool(reusable)
+                and len(requested_set) <= 400
+                and all(
+                    not (node_observations[node_id].outgoing_targets & missing_set)
+                    for node_id in reusable
                 )
-                neighbors = {node_id: [] for node_id in connections}
-                for node_id, edges in connections.items():
-                    for edge in edges:
-                        if not source_only and needs_source_projection(edge.type, edge.weight, edge.metadata):
-                            historical_edges = True
-                        traversal = _traversal(
-                            edge, node_id, causal_mode=causal_mode,
-                            decision_mode=decision_mode,
+            )
+            query_ids = missing if partial_safe else node_ids
+            query_frontier = missing_set if partial_safe else requested_set
+            connections = self.store.list_recall_connections(
+                query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
+            )
+            fetched: dict[str, list[tuple[str, float]]] = {node_id: [] for node_id in connections}
+            batch_needs_projection = False
+            for node_id, edges in connections.items():
+                node_needs_projection = False
+                for edge in edges:
+                    if not source_only and needs_source_projection(edge.type, edge.weight, edge.metadata):
+                        historical_edges = True
+                        batch_needs_projection = True
+                        node_needs_projection = True
+                    traversal = _traversal(
+                        edge, node_id, causal_mode=causal_mode,
+                        decision_mode=decision_mode,
+                    )
+                    if traversal is not None:
+                        fetched[node_id].append(traversal)
+                if not source_only and len(edges) < MAX_NEIGHBORS_PER_NODE:
+                    tied_incoming: dict[str, bool] = {}
+                    for index, edge in enumerate(edges):
+                        prev_tie = (
+                            index > 0
+                            and (edges[index - 1].weight, edges[index - 1].created_at)
+                            == (edge.weight, edge.created_at)
                         )
-                        if traversal is not None:
-                            neighbors[node_id].append(traversal)
-                observations[key] = neighbors
-            return observations[key]
+                        next_tie = (
+                            index + 1 < len(edges)
+                            and (edges[index + 1].weight, edges[index + 1].created_at)
+                            == (edge.weight, edge.created_at)
+                        )
+                        if (prev_tie or next_tie) and edge.target_id == node_id and edge.source_id != node_id:
+                            tied_incoming[edge.source_id] = edge.source_id in query_frontier
+                    node_observations[node_id] = _NodeAdjacency(
+                        neighbors=fetched[node_id],
+                        source_clean=not node_needs_projection,
+                        outgoing_targets=frozenset(
+                            edge.target_id for edge in edges if edge.source_id == node_id
+                        ),
+                        tied_incoming_in_frontier=tuple(tied_incoming.items()),
+                    )
+
+            neighbors = {**reusable, **fetched} if partial_safe else fetched
+            observations[key] = neighbors
+            if not source_only and not batch_needs_projection and not partial_safe:
+                observations[(True, batch_ids)] = neighbors
+            return neighbors
 
         # Seed BFS only from the top-K pre-graph candidates to avoid
         # fan-out from low-quality matches that would dilute the graph

@@ -1250,6 +1250,9 @@ class MemoryStore:
     def connection(self) -> sqlite3.Connection:
         return self._conn
 
+    def _variable_batch_size(self) -> int:
+        return max(1, min(999, self._conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)))
+
     @property
     def cacheable_read(self) -> bool:
         """Revision-keyed reads may be retained unless a caller owns the transaction."""
@@ -4402,26 +4405,30 @@ class MemoryStore:
         change content-derived labels. They include soft-deleted
         (``decayed = 1``) nodes: soft deletion touches no FTS-synced column,
         so the row stays indexed. Cost per call: one TEMP-table round trip for
-        the fold plus one term-seek SELECT per distinct token (the fts5vocab
-        equality plan); no corpus scan.
+        the fold plus one batched SELECT per parameter-bounded token slice over
+        ``nodes_fts_vocab`` (the fts5vocab equality plan); no corpus scan.
         """
 
         result: dict[str, int] = {str(term): 0 for term in terms}
         if not result:
             return result
         folded = self._fold_fts_terms(list(result))
+        tokens = list(dict.fromkeys(token for token in folded.values() if token is not None))
+        if not tokens:
+            return result
         token_frequency: dict[str, int] = {}
+        batch_size = self._variable_batch_size()
+        for offset in range(0, len(tokens), batch_size):
+            batch = tokens[offset : offset + batch_size]
+            placeholders = ",".join("?" for _ in batch)
+            for row in self._conn.execute(
+                f"SELECT term, doc FROM nodes_fts_vocab WHERE col = 'content' AND term IN ({placeholders})",
+                batch,
+            ):
+                token_frequency[str(row["term"])] = int(row["doc"])
         for term, token in folded.items():
-            if token is None:
-                continue
-            frequency = token_frequency.get(token)
-            if frequency is None:
-                row = self._conn.execute(
-                    "SELECT doc FROM nodes_fts_vocab WHERE term = ? AND col = 'content'", (token,)
-                ).fetchone()
-                frequency = int(row["doc"]) if row is not None else 0
-                token_frequency[token] = frequency
-            result[term] = frequency
+            if token is not None:
+                result[term] = token_frequency.get(token, 0)
         return result
 
     def fts_document_count(self) -> int:
@@ -4814,7 +4821,7 @@ class MemoryStore:
                 source_filter = """AND c.encoder_id != '' AND EXISTS (
                     SELECT 1 FROM nodes n WHERE n.id = c.node_id AND n.decayed = 0
                       AND n.content_fingerprint = c.content_fingerprint)"""
-            batch_size = min(999, self._conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER))
+            batch_size = self._variable_batch_size()
             for batch in _node_read_batches(map(str, node_ids), batch_size=batch_size):
                 placeholders = ",".join("?" for _ in batch)
                 rows = self._conn.execute(
@@ -5395,15 +5402,38 @@ class MemoryStore:
         return self.trace_count(include_decayed=include_decayed)
 
     def get_retrieval_weights(self, scope: str) -> RetrievalWeights:
-        candidates = [scope, _scope_family(scope), "default"]
-        for candidate in candidates:
-            row = self._conn.execute(
-                "SELECT * FROM retrieval_weights WHERE scope = ?",
-                (candidate,),
-            ).fetchone()
-            if row is not None:
-                return _weights_from_row(row)
-        raise LookupError("default retrieval weights are missing")
+        return self.get_retrieval_weights_map((scope,))[scope]
+
+    def get_retrieval_weights_map(self, scopes: Iterable[str]) -> dict[str, RetrievalWeights]:
+        requested = list(dict.fromkeys(scopes))
+        if not requested:
+            return {}
+        candidates = list(dict.fromkeys(
+            candidate
+            for scope in requested
+            for candidate in (scope, _scope_family(scope), "default")
+        ))
+        rows_by_scope: dict[str, RetrievalWeights] = {}
+        batch_size = self._variable_batch_size()
+        for offset in range(0, len(candidates), batch_size):
+            batch = candidates[offset : offset + batch_size]
+            placeholders = ",".join("?" for _ in batch)
+            for row in self._conn.execute(
+                f"SELECT * FROM retrieval_weights WHERE scope IN ({placeholders})",
+                batch,
+            ):
+                weights = _weights_from_row(row)
+                rows_by_scope[weights.scope] = weights
+        resolved: dict[str, RetrievalWeights] = {}
+        for scope in requested:
+            for candidate in (scope, _scope_family(scope), "default"):
+                weights = rows_by_scope.get(candidate)
+                if weights is not None:
+                    resolved[scope] = weights
+                    break
+            else:
+                raise LookupError("default retrieval weights are missing")
+        return resolved
 
     def set_retrieval_weights(
         self,
