@@ -1216,6 +1216,8 @@ class MemoryStore:
         self._node_embedding_column_cache: bool | None = None
         self._chunk_table_cache: bool | None = None
         self._anchor_tables_cache: bool | None = None
+        # Snapshot-scoped projection shared by the read-only chunk consumers.
+        self._chunk_columns_snapshot: frozenset[str] | None = None
         # TEMP objects are per-connection, so this cache cannot go stale the
         # way an on-disk schema probe can.
         self._fts_term_tokenizer_ready = False
@@ -1269,6 +1271,7 @@ class MemoryStore:
             try:
                 yield
             finally:
+                self._chunk_columns_snapshot = None
                 self._owns_read_snapshot = False
 
     @contextmanager
@@ -1408,6 +1411,28 @@ class MemoryStore:
         present = row is not None
         self._chunk_table_cache = present
         return present
+
+    def _chunk_columns(self) -> frozenset[str]:
+        """Columns of ``node_chunk_embeddings`` for this read.
+
+        One immutable projection serves every read-only chunk consumer inside
+        the outermost owned read snapshot, so scoped recall asks SQLite once
+        for all scanned scopes and its passage reads. A caller-owned
+        transaction or an unowned read probes each time, as before. The
+        snapshot drops the projection on exit so a later snapshot sees columns
+        added meanwhile.
+        """
+
+        cached = getattr(self, "_chunk_columns_snapshot", None)
+        if cached is not None and self._owns_read_snapshot:
+            return cached
+        columns = frozenset(
+            str(row[1])
+            for row in self._conn.execute(f"PRAGMA table_info({CHUNK_EMBEDDING_TABLE})")
+        )
+        if self._owns_read_snapshot:
+            self._chunk_columns_snapshot = columns
+        return columns
 
     def _anchor_tables_present(self, *, refresh: bool = False) -> bool:
         """Whether the v7 query-anchor tables exist (false on a pre-v7 file).
@@ -4612,8 +4637,7 @@ class MemoryStore:
         cursor.row_factory = None
         encoder_column = ""
         if include_encoder or known_only:
-            columns = self._conn.execute(f"PRAGMA table_info({CHUNK_EMBEDDING_TABLE})")
-            has_encoder = any(r[1] == "encoder_id" for r in columns)
+            has_encoder = "encoder_id" in self._chunk_columns()
             if known_only:
                 if not has_encoder:
                     return
@@ -4648,10 +4672,7 @@ class MemoryStore:
         """
         if not chunk_ids or not self._chunk_table_present():
             return {}
-        columns = {row[1] for row in self._conn.execute(
-            f"PRAGMA table_info({CHUNK_EMBEDDING_TABLE})"
-        )}
-        if not {"char_start", "char_end"} <= columns:
+        if not {"char_start", "char_end"} <= self._chunk_columns():
             return {}
         passages = {}
         for batch in _node_read_batches(chunk_ids):
@@ -4814,8 +4835,7 @@ class MemoryStore:
             encoder_column = ""
             source_filter = ""
             if current_encoded_only:
-                columns = self._conn.execute(f"PRAGMA table_info({CHUNK_EMBEDDING_TABLE})")
-                if not any(column[1] == "encoder_id" for column in columns):
+                if "encoder_id" not in self._chunk_columns():
                     return
                 encoder_column = ", encoder_id"
                 source_filter = """AND c.encoder_id != '' AND EXISTS (
