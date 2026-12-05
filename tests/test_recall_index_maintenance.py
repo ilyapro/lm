@@ -655,6 +655,21 @@ def test_legacy_format_falls_back_to_all_scope_pending_identity(mcp, monkeypatch
     assert scans == [ALPHA, "global"], "legacy fallback notices a chunkless source insert"
 
 
+def test_absent_scope_identity_is_stable_until_first_source(mcp, monkeypatch):
+    store = mcp.memory_store
+    scans = count_discovery(store, monkeypatch)
+    service = MemoryRecallService(store)
+    assert store.pending_scope_revisions([ALPHA, "global"]) == (0, 0)
+    prove_empty(service, scans, ALPHA)
+    with MemoryStore(store.db_path) as writer:
+        node = writer.append_trace(CONTENT, {"scope": ALPHA})
+    assert store.pending_scope_revisions([ALPHA, "global"]) == (1, 0)
+    scans.clear()
+    service.refresh_pending_chunks(scope=ALPHA)
+    assert scans == [ALPHA, "global"]
+    assert store.node_chunks_are_current(node.id)
+
+
 def test_writable_upgrade_seeds_scope_identity_and_preserves_vector_clocks(mcp, monkeypatch):
     store = mcp.memory_store
     alpha = store.create_node(level="concept", content=CONTENT, context={"scope": ALPHA})
