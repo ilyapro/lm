@@ -541,6 +541,7 @@ def test_alpha_mutation_keeps_beta_plan_cached_while_global_invalidates_both(mcp
     )
     prove_empty(service, scans, ALPHA)
     prove_empty(service, scans, BETA)
+    prove_empty(service, scans, "global")
     assert store.node_chunks_are_current(alpha.id)
     assert store.node_chunks_are_current(beta.id)
 
@@ -548,7 +549,8 @@ def test_alpha_mutation_keeps_beta_plan_cached_while_global_invalidates_both(mcp
         writer.append_trace(CONTENT, {"scope": ALPHA})
     scans.clear()
     service.refresh_pending_chunks(scope=BETA)
-    assert scans == [], "an alpha-only source mutation must not reopen the beta plan"
+    service.refresh_pending_chunks(scope="global")
+    assert scans == [], "an alpha-only source mutation must not reopen beta or global plans"
     service.refresh_pending_chunks(scope=ALPHA)
     assert scans == [ALPHA, "global"]
     prove_empty(service, scans, ALPHA)
@@ -558,7 +560,8 @@ def test_alpha_mutation_keeps_beta_plan_cached_while_global_invalidates_both(mcp
     scans.clear()
     service.refresh_pending_chunks(scope=ALPHA)
     service.refresh_pending_chunks(scope=BETA)
-    assert scans == [ALPHA, "global", BETA, "global"]
+    service.refresh_pending_chunks(scope="global")
+    assert scans == [ALPHA, "global", BETA, "global", "global"]
 
 
 def test_pending_scope_revisions_follow_chunkless_sources_and_moves(mcp):
@@ -566,6 +569,7 @@ def test_pending_scope_revisions_follow_chunkless_sources_and_moves(mcp):
     with MemoryStore(store.db_path) as writer:
         before = store.pending_scope_revisions([ALPHA, BETA, "global"])
         all_scopes = store.pending_chunk_revision()
+        vector_before = store.chunk_corpus_revisions([ALPHA, BETA])
         assert before is not None and all_scopes is not None
 
         node = writer.append_trace(CONTENT, {"scope": ALPHA})
@@ -573,17 +577,20 @@ def test_pending_scope_revisions_follow_chunkless_sources_and_moves(mcp):
             before[0] + 1, before[1], before[2],
         )
         assert store.pending_chunk_revision() == all_scopes + 1
+        assert store.chunk_corpus_revisions([ALPHA, BETA]) == vector_before
 
         writer.update_node(node.id, context={"scope": BETA})
         assert store.pending_scope_revisions([ALPHA, BETA, "global"]) == (
             before[0] + 2, before[1] + 1, before[2],
         )
+        assert store.chunk_corpus_revisions([ALPHA, BETA]) == vector_before
 
         with writer.transaction():
             writer.connection.execute("DELETE FROM nodes WHERE id = ?", (node.id,))
         assert store.pending_scope_revisions([ALPHA, BETA, "global"]) == (
             before[0] + 2, before[1] + 2, before[2],
         )
+        assert store.chunk_corpus_revisions([ALPHA, BETA]) == vector_before
 
 
 def test_rolled_back_source_write_restores_scope_revision(mcp):
