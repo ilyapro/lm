@@ -1503,6 +1503,62 @@ class MemoryStore:
             )
         return self.get_node(new_id)  # type: ignore[return-value]
 
+    def _retire_exact_copy_peers(self, node: Node) -> list[str]:
+        """Retire active exact copies of ``node`` inside the caller's transaction.
+
+        Selection preserves the insertion contract: the first same-fingerprint
+        peer triggers one identity for ``node``, and every decoded peer gets its
+        own comparison. ``node`` is the bearer; each older copy decays with
+        ``duplicate_content`` and one technical ``related`` edge points to it.
+        Insertion and finalized recall feedback both call this, so identity
+        completed by feedback retires the copies it now matches. A decode, edge
+        or update failure rolls back the enclosing required write.
+        """
+
+        fingerprint = _content_fingerprint(node.content)
+        duplicate_ids = []
+        identity_ready = False
+        identity = None
+        for row in self._conn.execute(
+            """
+            SELECT * FROM nodes
+            WHERE level = ?
+              AND scope = ?
+              AND content_fingerprint = ?
+              AND decayed = 0
+              AND id <> ?
+            """,
+            (node.level, node.scope, fingerprint, node.id),
+        ).fetchall():
+            peer = _node_from_row(row)
+            if not identity_ready:
+                identity = content_identity(node)
+                identity_ready = True
+            if identity is not None and identity == content_identity(peer):
+                duplicate_ids.append(str(row["id"]))
+
+        now = _utc_now()
+        for old_id in duplicate_ids:
+            self._insert_connection(
+                node.id,
+                old_id,
+                "related",
+                weight=1.0,
+                metadata={
+                    "kind": _DUPLICATE_CONTENT_KIND,
+                    "fingerprint": fingerprint,
+                },
+            )
+            self._conn.execute(
+                """
+                UPDATE nodes
+                SET decayed = 1, decay_reason = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (_DUPLICATE_CONTENT_DECAY_REASON, now, old_id),
+            )
+        return duplicate_ids
+
     def _insert_node(
         self,
         *,
@@ -1546,31 +1602,13 @@ class MemoryStore:
         new_id = node_id or new_ulid()
         fingerprint = _content_fingerprint(content)
 
+        # Identity is compared before embedding provenance joins the stored row,
+        # so keep that pre-write snapshot for the shared peer reconciliation.
         candidate = Node(
             id=new_id, level=level, content=content, context=context_data,
-            provenance=provenance_data, source_traces=source_traces,
+            provenance=dict(provenance_data), source_traces=source_traces,
             corrections=corrections, scope=scope,
         )
-        duplicate_ids = []
-        identity_ready = False
-        identity = None
-        for row in self._conn.execute(
-            """
-            SELECT * FROM nodes
-            WHERE level = ?
-              AND scope = ?
-              AND content_fingerprint = ?
-              AND decayed = 0
-            """,
-            (level, scope, fingerprint),
-        ).fetchall():
-            peer = _node_from_row(row)
-            if not identity_ready:
-                identity = content_identity(candidate)
-                identity_ready = True
-            if identity is not None and identity == content_identity(peer):
-                duplicate_ids.append(str(row["id"]))
-
         content_vector = None if embedding is None else copy_vector(embedding)
         vector = (
             copy_vector(representative_embedding)
@@ -1626,26 +1664,7 @@ class MemoryStore:
         elif vector:
             self._write_node_chunks(new_id, content, fingerprint, content_vector)
 
-        for old_id in duplicate_ids:
-            self._insert_connection(
-                new_id,
-                old_id,
-                "related",
-                weight=1.0,
-                metadata={
-                    "kind": _DUPLICATE_CONTENT_KIND,
-                    "fingerprint": fingerprint,
-                },
-            )
-            self._conn.execute(
-                """
-                UPDATE nodes
-                SET decayed = 1, decay_reason = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (_DUPLICATE_CONTENT_DECAY_REASON, now, old_id),
-            )
-
+        self._retire_exact_copy_peers(candidate)
         return new_id
 
     def append_trace(

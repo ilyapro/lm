@@ -648,6 +648,9 @@ def apply_pending_recall_feedback(
     provenance["recalled_nodes"] = recalled_nodes
     provenance["source_traces"] = source_traces
     updated = store.update_node(trace.id, provenance=provenance)
+    # Recorded recall provenance is part of exact source identity, so a repeat
+    # write can become a copy only once this feedback update lands.
+    store._retire_exact_copy_peers(updated)
     # Anchor reinforcement is nonfatal; the caller owns the trace transaction.
     anchor_ids = _apply_query_feedback(store, anchor_work, preparation=preparation)
     return ImplicitRecallFeedback(

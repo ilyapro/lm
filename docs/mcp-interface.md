@@ -111,10 +111,11 @@ stdio, SSE, and in-memory transports).
 
 For exact copies of ordinary knowledge, a nonblank caller-unique string
 `session_id` identifies the same session across transports. Both write-time
-copy retirement and recall compare the remaining source context and provenance
-as before. Each write retains its own ID and original transport stamp. Without
-an explicit nonblank string `session_id`, the transport stays part of the
-source comparison.
+copy retirement (including the reconciliation that runs after required recall
+feedback finalizes provenance) and recall compare the remaining source context
+and provenance as before. Each write retains its own ID and original transport
+stamp. Without an explicit nonblank string `session_id`, the transport stays
+part of the source comparison.
 
 Explicit `used`/`irrelevant` marks have a stricter reconnect contract: retain a
 caller-unique `session_id` in recall's `ambient_context` and writes' `context`,

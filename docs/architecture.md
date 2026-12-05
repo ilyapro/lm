@@ -287,7 +287,10 @@ work context cannot reconstruct the missing explicit basis. History is retained
 without a corpus rewrite. Other relation types keep their existing semantics.
 
 Exact copies use `related` edges with `kind=duplicate_content`, retaining their
-rows and source identities separately from correction validity. Anchor and
+rows and source identities separately from correction validity. Selection and
+retirement run when a node is inserted and again when required recall feedback
+finalizes its provenance in the same knowledge transaction, so identity that
+becomes equal only after feedback still leaves one active copy. Anchor and
 source-lineage traversal follows such bookkeeping only after checking current
 bytes, scope, level and recorded source identity. The shared `relations` policy
 excludes known historical heuristic, duplicate and inferred text supersedes rows

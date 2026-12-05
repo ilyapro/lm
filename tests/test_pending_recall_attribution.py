@@ -1,6 +1,7 @@
 """Current-call provenance through ordinary MCP tools on disposable stores."""
 
 import asyncio
+import hashlib
 
 import pytest
 from fastmcp import Client
@@ -201,3 +202,193 @@ def test_exact_copy_history_after_reconnect(mcp, identity, change, same_source):
         assert copies == ({(b, a), (c, b)} if same_source else {(b, a)})
 
     asyncio.run(scenario())
+
+
+SOURCE = "Orchid calibration source requires the sealed gauge"
+FACT = "Zephyr release requires the signed amber manifest"
+REPEAT_CONTEXT = {
+    "scope": SCOPE, "agent": "fixture", "task": "repeat-write",
+    "session_id": "repeat-write-session",
+}
+
+
+@pytest.fixture
+def feedback_mcp(tmp_path, monkeypatch):
+    monkeypatch.setenv("LIVING_MEMORY_EMBEDDING_BACKEND", "hash")
+    monkeypatch.setenv("LIVING_MEMORY_CHUNK_TOKENIZER", "heuristic")
+    monkeypatch.setenv("LM_AUTO_CONSOLIDATE_POLICY", "off")
+    monkeypatch.setenv("LM_DECAY_SWEEP_INTERVAL_SEC", "0")
+    monkeypatch.setenv("LM_DELIVERY_SESSION_DEDUP", "0")
+    monkeypatch.setenv("LM_RECALL_MAP", "0")
+    monkeypatch.setenv("LM_RECALL_MIN_SCORE", "off")
+    monkeypatch.setenv("LM_LOOKUP_CREDIT_POLICY", "off")
+    # "all" credits every delivered source, so each event's ledger stays observable.
+    monkeypatch.setenv("LM_RECALL_CREDIT_POLICY", "all")
+    instance = create_mcp_server(tmp_path / "memory.sqlite3")
+    yield instance
+    instance.auto_consolidation.close()
+    instance.memory_store.close()
+
+
+def test_feedback_finalized_identity_retires_the_earlier_copy(feedback_mcp):
+    """A repeat write becomes an exact copy only after recall provenance lands."""
+
+    store = feedback_mcp.memory_store
+    source = store.append_trace(SOURCE, REPEAT_CONTEXT)
+
+    async def scenario():
+        async with Client(feedback_mcp) as client:
+            writes = []
+            for _ in range(2):
+                recalled = await call(
+                    client, "memory_recall", query=SOURCE, scope=SCOPE,
+                    ambient_context=REPEAT_CONTEXT, depth=0, max_results=1,
+                )
+                assert [entry["id"] for entry in recalled["results"]] == [source.id]
+                written = await call(
+                    client, "memory_remember", content=FACT, context=REPEAT_CONTEXT,
+                )
+                assert written["implicit_feedback"]["recall_event_ids"] == [
+                    recalled["recall_event_id"]
+                ]
+                writes.append((recalled, written))
+            ids = [written["node"]["id"] for _, written in writes]
+            delivered = await call(
+                client, "memory_recall", query=FACT, scope=SCOPE,
+                ambient_context=REPEAT_CONTEXT, depth=0, max_results=10,
+            )
+            lookup = await call(client, "memory_lookup", node_ids=ids)
+        return writes, delivered, lookup
+
+    writes, delivered, lookup = asyncio.run(scenario())
+    (first_recall, first_write), (second_recall, second_write) = writes
+    first_id = first_write["node"]["id"]
+    second_id = second_write["node"]["id"]
+    first = store.get_node(first_id)
+    second = store.get_node(second_id)
+
+    assert (first.decayed, first.decay_reason) == (True, "duplicate_content")
+    assert second.decayed is False
+    edges = store.list_connections(source_id=second_id, relation_type="related")
+    assert [(edge.target_id, edge.metadata) for edge in edges] == [(
+        first_id,
+        {"kind": "duplicate_content", "fingerprint": hashlib.sha256(FACT.encode()).hexdigest()},
+    )]
+    assert [node.id for node in store.list_duplicate_replacements(first_id)] == [second_id]
+
+    matching = [entry for entry in delivered["results"] if entry["id"] in {first_id, second_id}]
+    assert [(entry["id"], entry["delivery"]) for entry in matching] == [(second_id, "full")]
+    assert {entry["id"]: entry["content"] for entry in lookup["results"]} == {
+        first_id: FACT, second_id: FACT,
+    }
+
+    for (recalled, _), node in ((writes[0], first), (writes[1], second)):
+        event = store.get_recall_event(recalled["recall_event_id"])
+        assert event.feedback_applied is True
+        assert event.feedback_trace_id == node.id
+        assert [entry["id"] for entry in node.provenance["prior_recalls"]] == [event.id]
+        assert node.source_traces == [source.id]
+        assert node.provenance["recalled_nodes"] == [source.id]
+        assert store.credited_node_ids(event.id) == {source.id}
+    assert first_recall["recall_event_id"] != second_recall["recall_event_id"]
+
+
+def test_feedback_keeps_different_source_copies_active(feedback_mcp):
+    store = feedback_mcp.memory_store
+    source = store.append_trace(SOURCE, REPEAT_CONTEXT)
+    other_context = {**REPEAT_CONTEXT, "agent": "independent"}
+
+    async def scenario():
+        async with Client(feedback_mcp) as client:
+            for context in (REPEAT_CONTEXT, other_context):
+                recalled = await call(
+                    client, "memory_recall", query=SOURCE, scope=SCOPE,
+                    ambient_context=context, depth=0, max_results=1,
+                )
+                assert [entry["id"] for entry in recalled["results"]] == [source.id]
+                written = await call(
+                    client, "memory_remember", content=FACT, context=context,
+                )
+                assert written["implicit_feedback"]["recall_event_ids"] == [
+                    recalled["recall_event_id"]
+                ]
+            delivered = await call(
+                client, "memory_recall", query=FACT, scope=SCOPE,
+                ambient_context=REPEAT_CONTEXT, depth=0, max_results=10,
+            )
+            return delivered
+
+    delivered = asyncio.run(scenario())
+    matching = [entry for entry in delivered["results"] if entry["content"] == FACT]
+    assert len(matching) == 2
+    assert [entry["delivery"] for entry in matching] == ["full", "full"]
+    assert all(not store.get_node(entry["id"]).decayed for entry in matching)
+    copies = [
+        edge for edge in store.list_connections(relation_type="related")
+        if edge.metadata.get("kind") == "duplicate_content"
+    ]
+    assert copies == []
+
+
+def test_feedback_duplicate_failure_rolls_back_the_required_write(feedback_mcp):
+    store = feedback_mcp.memory_store
+    source = store.append_trace(SOURCE, REPEAT_CONTEXT)
+
+    async def scenario():
+        async with Client(feedback_mcp) as client:
+            first_recall = await call(
+                client, "memory_recall", query=SOURCE, scope=SCOPE,
+                ambient_context=REPEAT_CONTEXT, depth=0, max_results=1,
+            )
+            first = await call(
+                client, "memory_remember", content=FACT, context=REPEAT_CONTEXT,
+            )
+            pending_recall = await call(
+                client, "memory_recall", query=SOURCE, scope=SCOPE,
+                ambient_context=REPEAT_CONTEXT, depth=0, max_results=1,
+            )
+            store.connection.execute(
+                """CREATE TRIGGER reject_feedback_duplicate AFTER INSERT ON connections
+                WHEN json_extract(NEW.metadata, '$.kind') = 'duplicate_content'
+                BEGIN SELECT RAISE(ABORT, 'feedback duplicate fault'); END"""
+            )
+            before = list(store.connection.iterdump())
+            failed = await client.call_tool(
+                "memory_remember", {"content": FACT, "context": REPEAT_CONTEXT},
+                raise_on_error=False,
+            )
+            after = list(store.connection.iterdump())
+            event_after_failure = store.get_recall_event(pending_recall["recall_event_id"])
+            copies_after_failure = [
+                node.id for node in store.list_nodes(level="trace", scope=SCOPE)
+                if node.content == FACT
+            ]
+            first_decayed_after_failure = store.get_node(first["node"]["id"]).decayed
+            store.connection.execute("DROP TRIGGER reject_feedback_duplicate")
+            retried = await call(
+                client, "memory_remember", content=FACT, context=REPEAT_CONTEXT,
+            )
+            return (first_recall, first, pending_recall, failed, before, after,
+                    event_after_failure, copies_after_failure,
+                    first_decayed_after_failure, retried)
+
+    (first_recall, first, pending_recall, failed, before, after,
+     event_after_failure, copies_after_failure,
+     first_decayed_after_failure, retried) = asyncio.run(scenario())
+    assert failed.is_error is True
+    assert after == before
+    assert not store.connection.in_transaction
+    assert event_after_failure.feedback_applied is False
+    assert event_after_failure.feedback_trace_id is None
+    assert copies_after_failure == [first["node"]["id"]]
+    assert first_decayed_after_failure is False
+
+    first_id = first["node"]["id"]
+    second_id = retried["node"]["id"]
+    assert retried["implicit_feedback"]["recall_event_ids"] == [pending_recall["recall_event_id"]]
+    assert retried["implicit_feedback"]["recall_event_ids"] != [
+        first_recall["recall_event_id"]
+    ]
+    assert store.get_node(first_id).decay_reason == "duplicate_content"
+    assert store.get_node(second_id).decayed is False
+    assert store.get_recall_event(pending_recall["recall_event_id"]).feedback_trace_id == second_id

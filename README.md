@@ -290,10 +290,12 @@ unmarked explicit writes overwritten by inferred markers cannot be reconstructed
 from timestamps or work context. The stored rows remain available for inspection.
 
 Exact-copy lifecycle bookkeeping uses `related(kind=duplicate_content)` rather
-than correction semantics. Known historical `supersedes` rows from the drain
-(`kind=drain_near_duplicate`), offline cosine collapse
-(`by=lm_collapse_near_dups.py`, `reason=near-duplicate collapse`) and technical
-copies (`kind=duplicate_content`), and inferred text corrections
+than correction semantics. Copy retirement follows both insertion and the
+required recall feedback that completes identity in the same write. Known
+historical `supersedes` rows from the drain (`kind=drain_near_duplicate`),
+offline cosine collapse (`by=lm_collapse_near_dups.py`,
+`reason=near-duplicate collapse`) and technical copies
+(`kind=duplicate_content`), and inferred text corrections
 (`rule=R1c` or `kind=content_correction`) confer no correction validity, rank
 priority, semantic graph traversal or decay authority. An explicit nonempty
 `correction` text in relation metadata retains its meaning even when merged

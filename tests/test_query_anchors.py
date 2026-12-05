@@ -34,6 +34,7 @@ from fixture_vectors import fixture_vector
 from living_memory import query_anchors as qa
 from living_memory.consolidation import memory_teach
 from living_memory.edge_derivation import derive_edges_for_new_trace
+from living_memory.feedback import apply_pending_recall_feedback
 from living_memory.health_audit import open_read_only_store
 from living_memory.query_anchors import ANCHOR_EDGE_WEIGHT
 from living_memory.storage import (
@@ -784,6 +785,36 @@ def test_duplicate_content_dedup_moves_the_anchor_edge(tmp_path: Path) -> None:
         anchor = qa.upsert_anchor(store, "запрос", SCOPE, [1.0, 0.0], [first.id]).anchor
 
         second = _trace(store, "identical remembered content")
+
+        assert store.get_node(first.id).decayed is True
+        assert [e.target_id for e in store.list_query_anchor_edges(anchor_id=anchor.id)] == [
+            second.id
+        ]
+
+
+def test_feedback_finalized_copy_moves_the_anchor_edge(tmp_path: Path) -> None:
+    context = {
+        "scope": SCOPE, "task": "copy-after-feedback", "session_id": "copy-after-feedback",
+    }
+
+    with _store(tmp_path) as store:
+        source = store.append_trace("source shown before the repeat write", context)
+
+        def apply_source_feedback(trace):
+            store.record_recall_event(
+                query="проверить копию", scope=SCOPE, ambient_context=context,
+                results=[{"node_id": source.id, "bm25_score": 1.0}],
+            )
+            with store.transaction():
+                apply_pending_recall_feedback(store, trace)
+
+        first = store.append_trace("identical remembered content", context)
+        apply_source_feedback(first)
+        anchor = qa.upsert_anchor(store, "запрос", SCOPE, [1.0, 0.0], [first.id]).anchor
+
+        second = store.append_trace("identical remembered content", context)
+        assert store.get_node(second.id).decayed is False
+        apply_source_feedback(second)
 
         assert store.get_node(first.id).decayed is True
         assert [e.target_id for e in store.list_query_anchor_edges(anchor_id=anchor.id)] == [

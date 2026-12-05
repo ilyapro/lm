@@ -375,3 +375,27 @@ def test_duplicate_metadata_errors_stay_local_across_index_creation(tmp_path: Pa
         store.connection.execute("UPDATE connections SET metadata = '[' WHERE id = ?", (edge.id,))
         with pytest.raises(sqlite3.OperationalError, match="malformed JSON"):
             store.list_duplicate_replacements(other.id)
+
+
+def test_feedback_copy_reconciliation_decode_failure_rolls_back(tmp_path: Path) -> None:
+    """The shared peer reconciliation is required work in the caller's write."""
+
+    with MemoryStore(tmp_path / "memory.sqlite3") as store:
+        malformed = store.append_trace(
+            "decoded before identity",
+            {"scope": "project:demo", "slot": "malformed"},
+        )
+        candidate = store.append_trace(
+            "decoded before identity",
+            {"scope": "project:demo", "slot": "candidate"},
+        )
+        with store.transaction():
+            store.connection.execute(
+                "UPDATE nodes SET provenance = '[]' WHERE id = ?", (malformed.id,),
+            )
+        before = list(store.connection.iterdump())
+        with pytest.raises(TypeError, match="list indices"):
+            with store.transaction():
+                store._retire_exact_copy_peers(store.get_node(candidate.id))
+        assert list(store.connection.iterdump()) == before
+        assert not store.connection.in_transaction
