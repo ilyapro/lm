@@ -108,19 +108,28 @@ _SQL_WHITESPACE = "' ' || CHAR(9) || CHAR(10) || CHAR(11) || CHAR(12) || CHAR(13
 # Revisions share metadata's transaction with the chunk rows. Empty scopes keep
 # their revision so deleting and repopulating a scope cannot reuse an identity.
 _CHUNK_SCOPE_REVISION_PREFIX = "chunk_scope_revision:"
+_PENDING_SCOPE_REVISION_PREFIX = "pending_scope_revision:"
 _CHUNK_SCOPE_REVISION_FORMAT = "chunk_scope_revision_format"
-_CHUNK_SCOPE_REVISION_VERSION = "5"
+_CHUNK_SCOPE_REVISION_VERSION = "6"
+# Formats that kept a valid all-scope pending counter but no per-scope one.
+_LEGACY_CHUNK_SCOPE_REVISION_VERSIONS = ("4", "5")
 
 
 def _chunk_revision_write(scopes: str, *, chunked_ids: str | None = None) -> str:
-    # A source without chunks affects repair discovery, but has no vectors to
-    # invalidate. Both identities advance in the transaction of the mutation.
+    # Every source mutation affects repair discovery, including chunkless
+    # sources, so both the all-scope counter and the mutated scopes' pending
+    # revisions advance. Vector scope revisions advance only when the affected
+    # source holds chunks; chunkless sources have no vectors to invalidate.
     has_chunks = (
         f"AND EXISTS (SELECT 1 FROM node_chunk_embeddings WHERE node_id IN ({chunked_ids}))"
         if chunked_ids else ""
     )
     # changes() counts the scope rows touched by the immediately preceding upsert.
     return f"""UPDATE metadata SET value = value + 1 WHERE key = 'pending_chunk_revision';
+        INSERT INTO metadata (key, value)
+        SELECT '{_PENDING_SCOPE_REVISION_PREFIX}' || scope, 1 FROM ({scopes})
+        WHERE scope IS NOT NULL GROUP BY scope
+        ON CONFLICT(key) DO UPDATE SET value = value + 1;
         INSERT INTO metadata (key, value)
         SELECT '{_CHUNK_SCOPE_REVISION_PREFIX}' || scope, 1 FROM ({scopes})
         WHERE scope IS NOT NULL {has_chunks} GROUP BY scope
@@ -163,9 +172,8 @@ _CHUNK_MEMBERSHIP_TRIGGERS = (
     END""",
     f"""CREATE TRIGGER chunk_corpus_node_delete
     BEFORE DELETE ON nodes
-    WHEN EXISTS (SELECT 1 FROM node_chunk_embeddings WHERE node_id = OLD.id)
     BEGIN
-        {_chunk_revision_write("SELECT OLD.scope AS scope")}
+        {_chunk_revision_write("SELECT OLD.scope AS scope", chunked_ids="SELECT OLD.id")}
     END""",
     f"""CREATE TRIGGER chunk_corpus_node_insert
     BEFORE INSERT ON nodes
@@ -4709,32 +4717,66 @@ class MemoryStore:
         return passages
 
     def pending_chunk_revision(self) -> int | None:
-        """Revision of repair inputs, if the database tracks chunkless sources."""
+        """All-scope identity of repair inputs, if this format tracks them."""
         row = self._conn.execute(
             "SELECT pending.value FROM metadata pending JOIN metadata format "
-            "ON format.key = ? AND format.value IN ('4', ?) WHERE pending.key = 'pending_chunk_revision'",
+            "ON format.key = ? AND format.value IN ('4', '5', ?) "
+            "WHERE pending.key = 'pending_chunk_revision'",
             (_CHUNK_SCOPE_REVISION_FORMAT, _CHUNK_SCOPE_REVISION_VERSION),
         ).fetchone()
         return int(row[0]) if row is not None else None
+
+    def pending_scope_revisions(self, scopes: Sequence[str]) -> tuple[int, ...] | None:
+        """Pending identity of exactly these source scopes, from one snapshot.
+
+        The current format keeps one monotonic counter per source scope. A scope
+        with no stored counter has had no source mutation since the format was
+        established (migration seeds every existing scope), so zero is a stable
+        identity for it. Formats 4 and 5 kept only the all-scope counter, which
+        is coarser but still certifies this scope set; unknown formats return
+        ``None`` and force discovery.
+        """
+        names = tuple(dict.fromkeys(scopes))
+        keys = [
+            _CHUNK_SCOPE_REVISION_FORMAT, "pending_chunk_revision",
+            *(_PENDING_SCOPE_REVISION_PREFIX + scope for scope in names),
+        ]
+        rows = self._conn.execute(
+            f"SELECT key, value FROM metadata WHERE key IN ({','.join('?' for _ in keys)})",
+            keys,
+        ).fetchall()
+        values = dict(rows)
+        version = values.pop(_CHUNK_SCOPE_REVISION_FORMAT, None)
+        if version == _CHUNK_SCOPE_REVISION_VERSION:
+            return tuple(
+                int(values.get(_PENDING_SCOPE_REVISION_PREFIX + scope, 0))
+                for scope in names
+            )
+        all_scopes = values.get("pending_chunk_revision")
+        if version in _LEGACY_CHUNK_SCOPE_REVISION_VERSIONS and all_scopes is not None:
+            return (int(all_scopes),) * len(names)
+        return None
 
     def recall_map_revision(self) -> int | None:
         """Committed identity for map templates and filtered-key FIFO ordering.
 
         Both clocks only advance. Read their sum from one snapshot. Format 4
-        stores only the per-scope clocks, including retained empty scopes.
+        stores only the per-scope clocks, including retained empty scopes;
+        formats 5 and 6 keep the explicit map clock.
         Open transactions cannot publish an identity that rollback might reuse.
         """
         if self._conn.in_transaction or not self._anchor_tables_present():
             return None
         row = self._conn.execute(
-            "SELECT anchor.value, CASE format.value "
-            "WHEN ? THEN (SELECT value FROM metadata WHERE key = 'map_chunk_revision') "
-            "WHEN '4' THEN (SELECT COALESCE(SUM(1 + value), 0) FROM metadata "
-            "WHERE key >= ? AND key < ?) END "
+            "SELECT anchor.value, CASE "
+            "WHEN format.value = '4' THEN (SELECT COALESCE(SUM(1 + value), 0) "
+            "FROM metadata WHERE key >= ? AND key < ?) "
+            "WHEN format.value IN ('5', ?) THEN (SELECT value FROM metadata "
+            "WHERE key = 'map_chunk_revision') END "
             "FROM metadata anchor JOIN metadata format ON format.key = ? "
             "WHERE anchor.key = 'query_anchor_revision'",
-            (_CHUNK_SCOPE_REVISION_VERSION, _CHUNK_SCOPE_REVISION_PREFIX,
-             "chunk_scope_revision;", _CHUNK_SCOPE_REVISION_FORMAT),
+            (_CHUNK_SCOPE_REVISION_PREFIX, "chunk_scope_revision;",
+             _CHUNK_SCOPE_REVISION_VERSION, _CHUNK_SCOPE_REVISION_FORMAT),
         ).fetchone()
         if row is None or row[1] is None:
             return None
@@ -4767,7 +4809,9 @@ class MemoryStore:
                 keys,
             ).fetchall()
         values = dict(rows)
-        if values.pop(_CHUNK_SCOPE_REVISION_FORMAT, None) not in ("4", _CHUNK_SCOPE_REVISION_VERSION):
+        if values.pop(_CHUNK_SCOPE_REVISION_FORMAT, None) not in (
+            "4", "5", _CHUNK_SCOPE_REVISION_VERSION,
+        ):
             return None
         return {key[len(_CHUNK_SCOPE_REVISION_PREFIX):]: int(value)
                 for key, value in values.items()}
@@ -6264,7 +6308,13 @@ class MemoryStore:
             ).fetchone()
             if row is not None and row[0] == _CHUNK_SCOPE_REVISION_VERSION:
                 return
-            if row is None or row[0] != "4":
+            preserves_map = row is not None and row[0] == "5"
+            if row is not None and row[0] in _LEGACY_CHUNK_SCOPE_REVISION_VERSIONS:
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO metadata (key, value) "
+                    "VALUES ('pending_chunk_revision', '0')"
+                )
+            else:
                 self._conn.execute(
                     "UPDATE metadata SET value = value + 1 WHERE key >= ? AND key < ?",
                     (_CHUNK_SCOPE_REVISION_PREFIX, "chunk_scope_revision;"),
@@ -6280,12 +6330,35 @@ class MemoryStore:
                     (_CHUNK_SCOPE_REVISION_PREFIX,),
                 )
                 self._conn.execute("DELETE FROM metadata WHERE key = 'chunk_corpus_revision'")
+                self._conn.execute(
+                    "DELETE FROM metadata WHERE key >= ? AND key < ?",
+                    (_PENDING_SCOPE_REVISION_PREFIX, "pending_scope_revision;"),
+                )
+            # Seed a pending counter for every scope this database already knows:
+            # current node membership and retained (possibly empty) chunk scopes.
+            # Later inserts create their scope's counter through the trigger, so a
+            # missing counter afterwards is a stable zero identity.
+            pending_scopes = {
+                str(scope) for (scope,) in self._conn.execute("SELECT DISTINCT scope FROM nodes")
+            }
+            pending_scopes.update(
+                key[len(_CHUNK_SCOPE_REVISION_PREFIX):]
+                for (key,) in self._conn.execute(
+                    "SELECT key FROM metadata WHERE key >= ? AND key < ?",
+                    (_CHUNK_SCOPE_REVISION_PREFIX, "chunk_scope_revision;"),
+                )
+            )
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO metadata (key, value) VALUES (?, '0')",
+                [(_PENDING_SCOPE_REVISION_PREFIX + scope,) for scope in sorted(pending_scopes)],
+            )
             for sql in (*_CHUNK_CORPUS_TRIGGERS, *_CHUNK_MEMBERSHIP_TRIGGERS):
                 name = sql.split()[2]
                 self._conn.execute(f"DROP TRIGGER IF EXISTS {name}")
                 self._conn.execute(sql)
             self._conn.execute(
-                "INSERT OR REPLACE INTO metadata (key, value) "
+                ("INSERT OR IGNORE" if preserves_map else "INSERT OR REPLACE")
+                + " INTO metadata (key, value) "
                 "SELECT 'map_chunk_revision', COALESCE(SUM(1 + value), 0) FROM metadata "
                 "WHERE key >= ? AND key < ?",
                 (_CHUNK_SCOPE_REVISION_PREFIX, "chunk_scope_revision;"),

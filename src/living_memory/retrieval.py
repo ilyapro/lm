@@ -563,7 +563,7 @@ class MemoryRecallService:
             tuple[str | None, ...], tuple[str, str]
         ] = OrderedDict()
         self._complete_chunk_plans: OrderedDict[
-            tuple[str | None, ...], tuple[str | None, int]
+            tuple[str | None, ...], tuple[str | None, tuple[int, ...]]
         ] = OrderedDict()
 
     def prepare_query(self, query: str, *, max_results: int = 10) -> _PreparedQuery:
@@ -1014,6 +1014,18 @@ class MemoryRecallService:
                 len(deferred_errors), len(selected), deferred_errors[0],
             )
 
+    def _pending_plan_identity(self, plan: ScopePlan) -> tuple[int, ...] | None:
+        """Committed pending identity for one resolved search scope set.
+
+        A restricted plan reads only the scopes it can return nodes from, so an
+        unrelated project's write cannot invalidate it. An unrestricted plan
+        depends on the single all-scope identity.
+        """
+        if not plan.restricted:
+            revision = self.store.pending_chunk_revision()
+            return None if revision is None else (revision,)
+        return self.store.pending_scope_revisions(plan.scopes)
+
     def _list_pending_chunks(
         self, plan: ScopePlan, encoder_id: str | None, after: tuple[str, str] | None,
     ) -> list[tuple[str, str]]:
@@ -1022,8 +1034,8 @@ class MemoryRecallService:
         # A caller can roll back its own writes and reuse their revision numbers.
         cacheable = not self.store.connection.in_transaction
         with self.store.read_snapshot():
-            revision = self.store.pending_chunk_revision() if cacheable else None
-            if revision is not None and self._complete_chunk_plans.get(scopes) == (encoder_id, revision):
+            identity = self._pending_plan_identity(plan) if cacheable else None
+            if identity is not None and self._complete_chunk_plans.get(scopes) == (encoder_id, identity):
                 self._complete_chunk_plans.move_to_end(scopes)
                 return []
             pending = sorted(
@@ -1032,8 +1044,8 @@ class MemoryRecallService:
                 )),
                 key=lambda position: (after is not None and position <= after, *position),
             )
-            if not pending and revision is not None:
-                self._complete_chunk_plans[scopes] = (encoder_id, revision)
+            if not pending and identity is not None:
+                self._complete_chunk_plans[scopes] = (encoder_id, identity)
                 self._complete_chunk_plans.move_to_end(scopes)
                 if len(self._complete_chunk_plans) > LAZY_CHUNK_PLAN_LIMIT:
                     self._complete_chunk_plans.popitem(last=False)

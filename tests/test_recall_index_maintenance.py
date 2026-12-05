@@ -16,6 +16,8 @@ from living_memory.storage import MemoryStore
 
 
 SCOPE = "project:maintenance"
+ALPHA = "project:alpha"
+BETA = "project:beta"
 QUERY = "cobalt release signature verification"
 CONTENT = "Only publish the cobalt release when signature verification succeeds."
 ARGUMENTS = {"query": QUERY, "scope": SCOPE, "depth": 0, "max_results": 1}
@@ -71,6 +73,44 @@ def event_for(store, response):
     assert event.transport_session_id
     assert event.requested_scope == SCOPE
     return event
+
+
+def ranked(results):
+    """Consumer-visible evidence: identity, content, scores and selection reasons."""
+
+    return [
+        {
+            "id": result.node_id,
+            "content": result.node.content,
+            "score": result.score,
+            "bm25_score": result.bm25_score,
+            "vector_score": result.vector_score,
+            "graph_score": result.graph_score,
+            "trigger_score": result.trigger_score,
+            "lexical_score": result.lexical_score,
+            "methods": result.methods,
+            "path": result.path,
+            "scope_rank": result.scope_rank,
+            "withheld": result.withheld,
+            "superseded": result.superseded,
+            "corrections": result.correction_ids,
+        }
+        for result in results
+    ]
+
+
+def count_discovery(store, monkeypatch):
+    """Record every pending-discovery scan by the scope it asked for."""
+
+    scans = []
+    discover = store.list_unchunked_node_positions
+
+    def scan(**kwargs):
+        scans.append(kwargs["scope"])
+        return discover(**kwargs)
+
+    monkeypatch.setattr(store, "list_unchunked_node_positions", scan)
+    return scans
 
 
 @pytest.mark.parametrize("view", ["knowledge", "full"])
@@ -366,6 +406,202 @@ def test_empty_scoped_plan_notices_pending_source(mcp, mutation):
         assert store.node_chunks_are_current(node.id)
 
 
+def prove_empty(service, scans, scope):
+    """Repair anything pending, then prove the empty plan is reused without discovery."""
+
+    for _ in range(3):
+        service.refresh_pending_chunks(scope=scope)
+    scans.clear()
+    service.refresh_pending_chunks(scope=scope)
+    assert scans == []
+
+
+def test_unrelated_scope_write_reuses_warmed_plan_with_identical_delivery(mcp, monkeypatch):
+    store = mcp.memory_store
+    scans = count_discovery(store, monkeypatch)
+    target = store.create_node(level="concept", content=CONTENT, context={"scope": ALPHA})
+    service = MemoryRecallService(store)
+    arguments = {
+        "query": QUERY, "scope": ALPHA, "depth": 0, "max_results": 3,
+        "log_access": False, "log_event": False,
+    }
+    service.memory_recall(**arguments)
+    warm = service.memory_recall(**arguments)
+    assert store.node_chunks_are_current(target.id)
+    scans.clear()
+    assert ranked(service.memory_recall(**arguments)) == ranked(warm)
+    assert scans == []
+
+    with MemoryStore(store.db_path) as writer:
+        foreign = writer.append_trace("Beta-only cobalt release signature.", {"scope": BETA})
+    assert not store.node_chunks_are_current(foreign.id)
+
+    scans.clear()
+    cached = service.memory_recall(**arguments)
+    assert scans == [], "a write in project:beta must not reopen project:alpha or global discovery"
+    assert [result.node_id for result in cached] == [target.id]
+    assert ranked(cached) == ranked(MemoryRecallService(store).memory_recall(**arguments))
+
+    broad = arguments | {"scope": None}
+    scans.clear()
+    service.memory_recall(**broad)
+    assert scans == [None], "unrestricted recall must process the new beta source"
+    assert store.node_chunks_are_current(foreign.id)
+    scans.clear()
+    proven = service.memory_recall(**broad)
+    assert scans == [None], "the repair's own chunk write advances the all-scope identity once"
+    scans.clear()
+    assert ranked(service.memory_recall(**broad)) == ranked(proven)
+    assert scans == []
+    assert ranked(proven) == ranked(MemoryRecallService(store).memory_recall(**broad))
+
+
+@pytest.mark.parametrize(
+    "mutation, repaired",
+    [
+        ("insert", True), ("edit", True), ("delete", False), ("decay", False),
+        ("restore", True), ("move-in", True), ("move-out", False), ("chunk-loss", True),
+    ],
+)
+def test_alpha_source_mutations_invalidate_and_repair_alpha_plan(mcp, monkeypatch, mutation, repaired):
+    store = mcp.memory_store
+    scans = count_discovery(store, monkeypatch)
+    service = MemoryRecallService(store)
+    alpha = store.create_node(level="concept", content=CONTENT, context={"scope": ALPHA})
+    incoming = None
+    if mutation == "restore":
+        store.soft_delete_node(alpha.id)
+    if mutation == "move-in":
+        with MemoryStore(store.db_path) as preparer:
+            incoming = preparer.append_trace(CONTENT, {"scope": BETA})
+    prove_empty(service, scans, ALPHA)
+
+    updated = "Only publish the cobalt release when the harbor authority signs the manifest."
+    with MemoryStore(store.db_path) as writer:
+        if mutation == "insert":
+            target = writer.append_trace(CONTENT, {"scope": ALPHA})
+        elif mutation == "edit":
+            writer.update_node(alpha.id, content=updated)
+            target = alpha
+        elif mutation == "delete":
+            with writer.transaction():
+                writer.connection.execute(
+                    "DELETE FROM node_chunk_embeddings WHERE node_id = ?", (alpha.id,))
+                writer.connection.execute("DELETE FROM nodes WHERE id = ?", (alpha.id,))
+        elif mutation == "decay":
+            writer.soft_delete_node(alpha.id)
+            target = alpha
+        elif mutation == "restore":
+            with writer.transaction():
+                writer.connection.execute(
+                    "UPDATE nodes SET decayed = 0 WHERE id = ?", (alpha.id,))
+            target = alpha
+        elif mutation == "move-in":
+            writer.update_node(incoming.id, context={"scope": ALPHA})
+            target = incoming
+        elif mutation == "move-out":
+            writer.update_node(alpha.id, context={"scope": BETA})
+            target = alpha
+        else:
+            writer.delete_node_chunks(alpha.id)
+            target = alpha
+
+    scans.clear()
+    service.refresh_pending_chunks(scope=ALPHA)
+    assert scans == [ALPHA, "global"], f"{mutation} must invalidate the warmed alpha plan"
+    scans.clear()
+    service.refresh_pending_chunks(scope=ALPHA)
+    assert scans == ([ALPHA, "global"] if repaired else [])
+    scans.clear()
+    service.refresh_pending_chunks(scope=ALPHA)
+    assert scans == []
+
+    if repaired:
+        assert store.node_chunks_are_current(target.id)
+    if mutation == "edit":
+        chunk, = store.list_node_chunks(target.id)
+        assert store.get_node(target.id).content[chunk.char_start:chunk.char_end] == updated
+    elif mutation == "delete":
+        assert store.get_node(alpha.id) is None
+    elif mutation == "decay":
+        assert store.get_node(alpha.id).decayed
+    elif mutation == "move-in":
+        assert store.get_node(incoming.id).scope == ALPHA
+    elif mutation == "move-out":
+        assert store.get_node(alpha.id).scope == BETA
+
+
+def test_alpha_mutation_keeps_beta_plan_cached_while_global_invalidates_both(mcp, monkeypatch):
+    store = mcp.memory_store
+    scans = count_discovery(store, monkeypatch)
+    service = MemoryRecallService(store)
+    alpha = store.create_node(level="concept", content=CONTENT, context={"scope": ALPHA})
+    beta = store.create_node(
+        level="concept", content="Beta release signature verification.", context={"scope": BETA},
+    )
+    prove_empty(service, scans, ALPHA)
+    prove_empty(service, scans, BETA)
+    assert store.node_chunks_are_current(alpha.id)
+    assert store.node_chunks_are_current(beta.id)
+
+    with MemoryStore(store.db_path) as writer:
+        writer.append_trace(CONTENT, {"scope": ALPHA})
+    scans.clear()
+    service.refresh_pending_chunks(scope=BETA)
+    assert scans == [], "an alpha-only source mutation must not reopen the beta plan"
+    service.refresh_pending_chunks(scope=ALPHA)
+    assert scans == [ALPHA, "global"]
+    prove_empty(service, scans, ALPHA)
+
+    with MemoryStore(store.db_path) as writer:
+        writer.append_trace("Global cobalt release signature.", {"scope": "global"})
+    scans.clear()
+    service.refresh_pending_chunks(scope=ALPHA)
+    service.refresh_pending_chunks(scope=BETA)
+    assert scans == [ALPHA, "global", BETA, "global"]
+
+
+def test_pending_scope_revisions_follow_chunkless_sources_and_moves(mcp):
+    store = mcp.memory_store
+    with MemoryStore(store.db_path) as writer:
+        before = store.pending_scope_revisions([ALPHA, BETA, "global"])
+        all_scopes = store.pending_chunk_revision()
+        assert before is not None and all_scopes is not None
+
+        node = writer.append_trace(CONTENT, {"scope": ALPHA})
+        assert store.pending_scope_revisions([ALPHA, BETA, "global"]) == (
+            before[0] + 1, before[1], before[2],
+        )
+        assert store.pending_chunk_revision() == all_scopes + 1
+
+        writer.update_node(node.id, context={"scope": BETA})
+        assert store.pending_scope_revisions([ALPHA, BETA, "global"]) == (
+            before[0] + 2, before[1] + 1, before[2],
+        )
+
+        with writer.transaction():
+            writer.connection.execute("DELETE FROM nodes WHERE id = ?", (node.id,))
+        assert store.pending_scope_revisions([ALPHA, BETA, "global"]) == (
+            before[0] + 2, before[1] + 2, before[2],
+        )
+
+
+def test_rolled_back_source_write_restores_scope_revision(mcp):
+    store = mcp.memory_store
+    node = store.append_trace(CONTENT, {"scope": ALPHA})
+    committed = store.pending_scope_revisions([ALPHA, "global"])
+    assert committed is not None
+    with pytest.raises(RuntimeError):
+        with store.transaction():
+            store.update_node(node.id, context={"scope": BETA})
+            assert store.pending_scope_revisions([ALPHA, "global"]) == (
+                committed[0] + 1, committed[1],
+            )
+            raise RuntimeError("rollback the move")
+    assert store.pending_scope_revisions([ALPHA, "global"]) == committed
+    assert store.get_node(node.id).scope == ALPHA
+
+
 def test_empty_plan_is_specific_to_requested_encoder(mcp):
     store = mcp.memory_store
     service = MemoryRecallService(store)
@@ -390,6 +626,69 @@ def test_old_revision_format_keeps_discovering_chunkless_inserts(mcp):
     assert store.node_chunks_are_current(node.id)
 
 
+def test_legacy_format_falls_back_to_all_scope_pending_identity(mcp, monkeypatch):
+    store = mcp.memory_store
+    scans = count_discovery(store, monkeypatch)
+    service = MemoryRecallService(store)
+    store.create_node(level="concept", content=CONTENT, context={"scope": ALPHA})
+    prove_empty(service, scans, ALPHA)
+    with store.transaction():
+        store.connection.execute("UPDATE metadata SET value='5' WHERE key='chunk_scope_revision_format'")
+        store.connection.execute("DELETE FROM metadata WHERE key LIKE 'pending_scope_revision:%'")
+    scans.clear()
+    service.refresh_pending_chunks(scope=ALPHA)
+    assert scans == [ALPHA, "global"], "the fallback identity must not certify the old plan"
+    scans.clear()
+    service.refresh_pending_chunks(scope=ALPHA)
+    assert scans == [], "the coarse all-scope identity still certifies emptiness"
+    with MemoryStore(store.db_path) as writer:
+        writer.append_trace(CONTENT, {"scope": ALPHA})
+    scans.clear()
+    service.refresh_pending_chunks(scope=ALPHA)
+    assert scans == [ALPHA, "global"], "legacy fallback notices a chunkless source insert"
+
+
+def test_writable_upgrade_seeds_scope_identity_and_preserves_vector_clocks(mcp, monkeypatch):
+    store = mcp.memory_store
+    alpha = store.create_node(level="concept", content=CONTENT, context={"scope": ALPHA})
+    beta = store.create_node(
+        level="concept", content="Beta release signature verification.", context={"scope": BETA},
+    )
+    service = MemoryRecallService(store)
+    service.refresh_pending_chunks(scope=ALPHA)
+    service.refresh_pending_chunks(scope=BETA)
+    assert store.node_chunks_are_current(alpha.id)
+    assert store.node_chunks_are_current(beta.id)
+    with store.transaction():
+        store.connection.execute("UPDATE metadata SET value='5' WHERE key='chunk_scope_revision_format'")
+        store.connection.execute("DELETE FROM metadata WHERE key LIKE 'pending_scope_revision:%'")
+    vector_revisions = store.chunk_corpus_revisions()
+    map_revision = store.recall_map_revision()
+
+    with MemoryStore(store.db_path) as upgraded:
+        format_version = upgraded.connection.execute(
+            "SELECT value FROM metadata WHERE key='chunk_scope_revision_format'").fetchone()[0]
+        assert format_version == "6"
+        assert upgraded.chunk_corpus_revisions() == vector_revisions
+        assert upgraded.recall_map_revision() == map_revision
+        seeded = {
+            row[0].removeprefix("pending_scope_revision:")
+            for row in upgraded.connection.execute(
+                "SELECT key FROM metadata WHERE key LIKE 'pending_scope_revision:%'")
+        }
+        assert {ALPHA, BETA} <= seeded
+        assert upgraded.pending_scope_revisions([ALPHA, BETA]) == (0, 0)
+
+        scans = count_discovery(upgraded, monkeypatch)
+        warm = MemoryRecallService(upgraded)
+        prove_empty(warm, scans, ALPHA)
+        with MemoryStore(store.db_path) as writer:
+            writer.append_trace(CONTENT, {"scope": BETA})
+        scans.clear()
+        warm.refresh_pending_chunks(scope=ALPHA)
+        assert scans == [], "the migrated scope identity must isolate the beta write"
+
+
 def test_writer_commit_between_revision_and_scan_is_visible_next_call(mcp, monkeypatch):
     store = mcp.memory_store
     service = MemoryRecallService(store)
@@ -406,6 +705,27 @@ def test_writer_commit_between_revision_and_scan_is_visible_next_call(mcp, monke
         assert store.node_chunks_are_current("new")
 
 
+def test_writer_commit_between_scope_revision_and_scan_is_visible_next_call(mcp, monkeypatch):
+    store = mcp.memory_store
+    service = MemoryRecallService(store)
+    with MemoryStore(store.db_path) as writer:
+        discover = store.list_unchunked_node_positions
+        inserted = []
+        with monkeypatch.context() as patch:
+            def concurrently_insert(**kwargs):
+                if not inserted:
+                    inserted.append(writer.create_node(
+                        level="trace", content=CONTENT, node_id="new",
+                        context={"scope": ALPHA},
+                    ))
+                return discover(**kwargs)
+            patch.setattr(store, "list_unchunked_node_positions", concurrently_insert)
+            service.refresh_pending_chunks(scope=ALPHA)
+            assert store.count_node_chunks("new") == 0
+        service.refresh_pending_chunks(scope=ALPHA)
+        assert store.node_chunks_are_current("new")
+
+
 def test_rolled_back_empty_plan_cannot_mask_work_at_reused_revision(mcp):
     store = mcp.memory_store
     service = MemoryRecallService(store)
@@ -417,6 +737,20 @@ def test_rolled_back_empty_plan_cannot_mask_work_at_reused_revision(mcp):
     store.append_trace("Another pending source")
     assert store.pending_chunk_revision() == rolled_back
     service.refresh_pending_chunks()
+    assert store.node_chunks_are_current(pending.id)
+
+
+def test_rolled_back_scope_revision_cannot_mask_work_at_reused_revision(mcp):
+    store = mcp.memory_store
+    service = MemoryRecallService(store)
+    pending = store.append_trace(CONTENT, {"scope": ALPHA})
+    store.connection.execute("UPDATE nodes SET decayed=1 WHERE id=?", (pending.id,))
+    rolled_back = store.pending_scope_revisions([ALPHA, "global"])
+    service.refresh_pending_chunks(scope=ALPHA)
+    store.connection.rollback()
+    store.append_trace("Another pending source", {"scope": ALPHA})
+    assert store.pending_scope_revisions([ALPHA, "global"]) == rolled_back
+    service.refresh_pending_chunks(scope=ALPHA)
     assert store.node_chunks_are_current(pending.id)
 
 
