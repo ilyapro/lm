@@ -15,6 +15,7 @@ import pytest
 from fixture_vectors import fixture_vector
 from living_memory import server
 from living_memory.chunking import chunk_text
+from living_memory.delivery import DeliveryHistory, shape_recall_results
 from living_memory.health_audit import ReadOnlyAuditStore
 from living_memory.retrieval import MemoryRecallService
 from living_memory.storage import MemoryStore
@@ -417,6 +418,12 @@ def test_missing_encoder_column_keeps_lexical_recall_and_one_probe(tmp_path):
         finally:
             store.connection.set_trace_callback(None)
 
+    # Reopening migrates the column in; the next snapshot must see it.
+    with MemoryStore(path) as migrated:
+        with migrated.read_snapshot():
+            assert "encoder_id" in migrated._chunk_columns()
+        assert migrated._chunk_columns_snapshot is None
+
 
 def test_missing_coordinates_keep_full_content_fallback_and_shared_probe(tmp_path):
     path = tmp_path / "memory.sqlite3"
@@ -443,6 +450,13 @@ def test_missing_coordinates_keep_full_content_fallback_and_shared_probe(tmp_pat
             assert results
             assert all(result.vector_score > 0 for result in results)
             assert all(result.semantic_passage is None for result in results)
+            shaped = shape_recall_results(
+                results, delivery_history=DeliveryHistory(), snippet_max_chars=300,
+                snippet_ladder=(300,), context_value_max_chars=160,
+                session_dedup=False, query=QUERY, view="knowledge",
+            )
+            assert all(entry["delivery"] == "snippet" for entry in shaped)
+            assert any(entry.get("content") for entry in shaped)
         finally:
             store.connection.set_trace_callback(None)
 
