@@ -88,6 +88,33 @@ def test_search_projections_share_order_filters_task_and_validation(tmp_path):
             store.search_content(QUERY, scope=SCOPE)
 
 
+def test_expanded_query_preserves_bm25_scores_and_cutoff(tmp_path):
+    query = "amber cobalt"
+    with MemoryStore(tmp_path / "cutoff.sqlite3") as store:
+        # Swapped term frequencies tie for one block. FTS5 can separate them
+        # by one floating-point step when it sums the full expanded query.
+        for index in range(26):
+            task = "cobalt cobalt amber" if index == 25 else "amber amber cobalt"
+            store.create_node(
+                node_id=str(index), level="trace", content=f"amber cobalt sample {index}",
+                context={"scope": SCOPE, "task": task}, stats={"confidence": index / 100},
+            )
+        expected = [tuple(row) for row in store.connection.execute("""
+            SELECT n.id, bm25(nodes_fts) AS score
+            FROM nodes_fts JOIN nodes n ON n.rowid = nodes_fts.rowid
+            WHERE nodes_fts MATCH 'amber OR cobalt OR amber OR cobalt'
+            ORDER BY score, n.confidence DESC
+            LIMIT 25
+        """)]
+        service = MemoryRecallService(store, embedder=Encoder())
+        for scope in (None, SCOPE):
+            plan = resolve_scope(scope=scope, ambient_context={"project": "lexical"})
+            candidates = {}
+            service._collect_bm25(query, plan, candidates, max_results=1)
+            assert list(candidates) == [node_id for node_id, _ in expected]
+            assert store.search_content_ids(_expanded_query(query), scope=scope, limit=25) == expected
+
+
 @pytest.mark.parametrize("plan", [
     ScopePlan(SCOPE, (SCOPE, "global")),
     ScopePlan("global", (SCOPE, "global", "*")),
