@@ -22,6 +22,9 @@ from living_memory.server import create_mcp_server
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/observe_live_task_recall.py"
+DEPS_DIR = Path(
+    os.environ.get("LIVING_MEMORY_DEPS_DIR") or ROOT / ".cache" / "python-deps"
+)
 PRIVATE_QUERY = "alabaster-queue-73921"
 
 
@@ -29,6 +32,29 @@ def _port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
+
+
+def _isolated_env(source: Path) -> dict[str, str]:
+    """Put the selected code root first without dropping the dependency target.
+
+    The service and observer are real child interpreters: replacing PYTHONPATH
+    with the code root alone hides fastmcp/pydantic from the checkout cache.
+    """
+
+    env = os.environ.copy()
+    root_src = (ROOT / "src").resolve()
+    parts = [str(source)]
+    inherited = [
+        part for part in env.get("PYTHONPATH", "").split(os.pathsep)
+        if part and Path(part).resolve() != root_src and part not in parts
+    ]
+    parts.extend(inherited)
+    if DEPS_DIR.is_dir():
+        env.setdefault("LIVING_MEMORY_DEPS_DIR", str(DEPS_DIR))
+        if str(DEPS_DIR) not in parts:
+            parts.append(str(DEPS_DIR))
+    env["PYTHONPATH"] = os.pathsep.join(parts)
+    return env
 
 
 @pytest.fixture
@@ -43,7 +69,6 @@ def isolated_reader(tmp_path: Path, request, monkeypatch):
     )
     mcp.memory_store.close()
     port = _port()
-    env = os.environ.copy()
     source = ROOT / "src"
     if getattr(request, "param", None) == "changed-functions":
         source = tmp_path / "changed-src"
@@ -53,7 +78,7 @@ def isolated_reader(tmp_path: Path, request, monkeypatch):
             "return bool(expected) and secrets.compare_digest(",
             "return (bool(expected) is True) and secrets.compare_digest(",
         ))
-    env["PYTHONPATH"] = str(source)
+    env = _isolated_env(source)
     env["LIVING_MEMORY_EMBEDDING_BACKEND"] = "hash"
     env["LM_AUTH_TOKEN"] = "isolated-delivery-fixture-token"
     command = [sys.executable, "-m", "living_memory.server"]

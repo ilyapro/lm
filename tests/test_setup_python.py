@@ -1,9 +1,12 @@
-"""Dependency preparation borrows ready caches and owns installation targets."""
+"""Dependency preparation borrows ready caches and owns installation targets.
+
+The gate also owns the temporary root and the child environment it hands to
+pytest, so the checks below exercise those contracts from the same scripts.
+"""
 
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
 import os
 import shutil
@@ -19,11 +22,14 @@ ROOT = Path(__file__).resolve().parents[1]
 MARKER = ".living-memory-deps-ready"
 CONSUMER = """
 if __name__ == '__main__':
-    import fastmcp, json, os, pathlib, sys
+    import fastmcp, json, os, pathlib, sys, tempfile
     with open(os.environ['SETUP_TEST_LOG'], 'a') as log:
         log.write(json.dumps({'consumer': __file__, 'deps': fastmcp.__file__,
                               'backend': os.environ.get('LIVING_MEMORY_EMBEDDING_BACKEND'),
                               'tokenizer': os.environ.get('LIVING_MEMORY_CHUNK_TOKENIZER'),
+                              'pythonpath': os.environ.get('PYTHONPATH'),
+                              'tmpdir': os.environ.get('TMPDIR'),
+                              'tempdir': tempfile.gettempdir(),
                               'args': sys.argv[1:]}) + '\\n')
 """
 
@@ -53,15 +59,18 @@ class Setup:
         python = bin_dir / "python"
         python.write_text(
             f"#!{sys.executable}\n"
-            "import json, os, pathlib, sys, time\n"
+            "import json, os, pathlib, sys, time, zipfile\n"
             "if sys.argv[1:3] == ['-m', 'pip']:\n"
             "    target = pathlib.Path(sys.argv[sys.argv.index('--target') + 1])\n"
             "    with open(os.environ['SETUP_TEST_LOG'], 'a') as log:\n"
             "        log.write(json.dumps({'target': str(target), 'resolved': str(target.resolve())}) + '\\n')\n"
             "    if os.environ.get('SETUP_TEST_WHEELS'):\n"
             "        wheels = sorted(pathlib.Path(os.environ['SETUP_TEST_WHEELS']).glob('*.whl'))\n"
-            f"        os.execv(sys.executable, [sys.executable, {str(Path(importlib.util.find_spec('pip').origin).parent)!r}, *sys.argv[3:-1],\n"
-            "                 '--no-index', '--no-deps', *map(str, wheels)])\n"
+            "        target.mkdir(parents=True, exist_ok=True)\n"
+            "        for wheel in wheels:\n"
+            "            with zipfile.ZipFile(wheel) as archive:\n"
+            "                archive.extractall(target)\n"
+            "        sys.exit(0)\n"
             "    if os.environ.get('SETUP_TEST_FAIL') == 'pip':\n"
             "        sys.exit(1)\n"
             "    time.sleep(float(os.environ.get('SETUP_TEST_DELAY', '0')))\n"
@@ -136,7 +145,7 @@ def snapshot(path: Path) -> dict:
 
 
 def wheels(path: Path, version: str) -> None:
-    """Small offline wheels exercise pip's actual target upgrade behavior."""
+    """Small offline wheels reproduce pip's append-only ``--target`` upgrade."""
     path.mkdir()
     modules = {
         "fastmcp": "",
@@ -276,8 +285,31 @@ def test_consumers_use_installed_directory(setup: Setup, script: str, override: 
     _, consumer = setup.calls()
     setup.assert_install(selected)
     assert consumer["deps"] == str(selected / "fastmcp.py")
+    assert consumer["pythonpath"].split(os.pathsep)[:2] == [
+        str(setup.root / "src"), str(selected),
+    ]
     assert consumer["args"] == ["consumer-argument"]
     assert snapshot(setup.main) == before
+
+
+def test_test_profile_owns_a_short_temporary_root(setup: Setup) -> None:
+    selected = setup.root / "selected"
+    setup.cache(selected)
+    setup.env["LIVING_MEMORY_DEPS_DIR"] = str(selected)
+    inherited = setup.root / ("inherited-tmp-" + "x" * 170)
+    inherited.mkdir()
+    setup.env["TMPDIR"] = str(inherited)
+    assert len(setup.env["TMPDIR"]) > 200
+
+    setup.run("test.sh")
+
+    consumer, = setup.calls()
+    owned = Path(consumer["tmpdir"])
+    assert owned.parent == Path("/tmp")
+    assert owned != inherited
+    assert len(str(owned)) <= 64
+    assert consumer["tempdir"] == str(owned)
+    assert not owned.exists()
 
 
 @pytest.mark.parametrize("script,backend,tokenizer", [

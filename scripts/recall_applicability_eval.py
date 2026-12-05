@@ -31,6 +31,30 @@ ROOT = Path(__file__).resolve().parents[1]
 BASELINE = "b9769d8"
 
 
+def _dependency_root() -> Path | None:
+    """The selected dependency target, shared by the runner and its workers."""
+
+    selected = os.environ.get("LIVING_MEMORY_DEPS_DIR")
+    deps = Path(selected) if selected else ROOT / ".cache" / "python-deps"
+    return deps if deps.is_dir() else None
+
+
+def _worker_env(arm_root: Path) -> dict[str, str]:
+    """Select the arm's code root while keeping dependencies importable."""
+
+    env = os.environ.copy()
+    parts = [str(arm_root / "src")]
+    deps = _dependency_root()
+    if deps is not None:
+        parts.append(str(deps))
+        env.setdefault("LIVING_MEMORY_DEPS_DIR", str(deps))
+    inherited = env.get("PYTHONPATH")
+    if inherited:
+        parts.append(inherited)
+    env["PYTHONPATH"] = os.pathsep.join(parts)
+    return env
+
+
 def wire(value: Any) -> bytes:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
 
@@ -187,8 +211,7 @@ def run_pair(snapshot: Path, cases: list[dict[str, Any]], baseline_root: Path | 
                 finally:
                     dst.close(); src.close()
                 payload = {key: case[key] for key in ("query", "scope", "depth", "max_results")}
-                env = os.environ.copy()
-                env["PYTHONPATH"] = str(arms[arm] / "src")
+                env = _worker_env(arms[arm])
                 proc = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--worker", str(db)],
                     input=wire(payload), capture_output=True, env=env, timeout=timeout)
                 if proc.returncode:

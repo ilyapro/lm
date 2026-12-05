@@ -90,6 +90,13 @@ the environment. The suite includes a real FastMCP integration smoke test
 that instantiates the server, verifies the four-tool default discovery surface,
 and exercises all nine registered core tools locally.
 
+`scripts/test.sh` gives the suite its own short temporary root under `/tmp` and
+removes it afterwards, so an inherited host `TMPDIR` cannot push fixture paths
+past the postsession privacy guard. Child interpreters keep the selected
+`.cache/python-deps` directory on `PYTHONPATH`; selecting another backend,
+tokenizer, or dependency directory through `npm test` still overrides the
+defaults.
+
 Explicit pytest targets are passed through unchanged; missing files and
 directories fail the run. Select individual node IDs to check them independently.
 When selecting a whole file or directory together with a node ID inside it, use

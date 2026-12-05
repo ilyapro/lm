@@ -1,8 +1,9 @@
 """Tests for the end-to-end retrieval harness (fixture DBs only).
 
-Runs under ``LIVING_MEMORY_EMBEDDING_BACKEND=hash`` (what ``scripts/test.sh``
-exports) and must never load torch / sentence-transformers: the tail
-classifier's real tokenizer is injectable and every test here passes a stub.
+Runs under ``LIVING_MEMORY_EMBEDDING_BACKEND=hash`` and must never load torch /
+sentence-transformers: the tail classifier's real tokenizer is injectable and
+every test here passes a stub. The module selects that profile itself so an
+inherited backend cannot silently change what these measurements cover.
 """
 
 from __future__ import annotations
@@ -24,6 +25,12 @@ from living_memory.storage import MemoryStore
 
 SCOPE = "project:harness-fixture"
 CUTOFF = "2026-01-01T00:00:00Z"
+
+
+@pytest.fixture(autouse=True)
+def _hash_embedding_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LIVING_MEMORY_EMBEDDING_BACKEND", "hash")
+
 
 # A node whose distinctive vocabulary sits far past any plausible visible span.
 TAIL_NODE_CONTENT = (
