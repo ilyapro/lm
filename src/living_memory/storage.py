@@ -5529,7 +5529,7 @@ class MemoryStore:
     ) -> RetrievalWeights:
         now = _utc_now()
         with self.transaction():
-            self._conn.execute(
+            row = self._conn.execute(
                 """
                 INSERT INTO retrieval_weights (scope, bm25, vector, graph, learning_rate, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?)
@@ -5539,10 +5539,11 @@ class MemoryStore:
                     graph = excluded.graph,
                     learning_rate = excluded.learning_rate,
                     updated_at = excluded.updated_at
+                RETURNING scope, bm25, vector, graph, learning_rate, updated_at
                 """,
                 (scope, float(bm25), float(vector), float(graph), float(learning_rate), now),
-            )
-        return self.get_retrieval_weights(scope)
+            ).fetchone()
+        return _weights_from_row(row)
 
     def update_retrieval_weights(
         self,
