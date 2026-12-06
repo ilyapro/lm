@@ -5804,7 +5804,7 @@ class MemoryStore:
         stamp = now or _utc_now()
         new_id = str(anchor_id) if anchor_id else new_ulid()
         with self.transaction():
-            self._conn.execute(
+            row = self._conn.execute(
                 f"""
                 INSERT INTO {QUERY_ANCHOR_TABLE} (
                     id, scope, query, fingerprint, dimensions, embedding, encoder_id,
@@ -5812,6 +5812,7 @@ class MemoryStore:
                     first_seen, last_matched_at, created_at, updated_at
                 )
                 VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 0, NULL, ?, ?, ?, ?)
+                RETURNING *
                 """,
                 (
                     new_id,
@@ -5827,11 +5828,10 @@ class MemoryStore:
                     stamp,
                     stamp,
                 ),
-            )
-        anchor = self.get_query_anchor(new_id)
-        if anchor is None:  # pragma: no cover - insert just succeeded
+            ).fetchone()
+        if row is None:  # pragma: no cover - insert just succeeded
             raise RuntimeError("query anchor insert failed")
-        return anchor
+        return _query_anchor_from_row(row)
 
     def reinforce_query_anchor(
         self,
@@ -5850,7 +5850,7 @@ class MemoryStore:
             return None
         stamp = now or _utc_now()
         with self.transaction():
-            self._conn.execute(
+            row = self._conn.execute(
                 f"""
                 UPDATE {QUERY_ANCHOR_TABLE}
                 SET reinforcement_count = reinforcement_count + 1,
@@ -5860,10 +5860,11 @@ class MemoryStore:
                     last_matched_at = ?,
                     updated_at = ?
                 WHERE id = ?
+                RETURNING *
                 """,
                 (float(usefulness_delta), stamp, stamp, str(anchor_id)),
-            )
-        return self.get_query_anchor(anchor_id)
+            ).fetchone()
+        return None if row is None else _query_anchor_from_row(row)
 
     def decay_query_anchor(
         self, anchor_id: str, reason: str, *, now: str | None = None
@@ -5874,15 +5875,16 @@ class MemoryStore:
             return None
         stamp = now or _utc_now()
         with self.transaction():
-            self._conn.execute(
+            row = self._conn.execute(
                 f"""
                 UPDATE {QUERY_ANCHOR_TABLE}
                 SET decayed = 1, decay_reason = ?, updated_at = ?
                 WHERE id = ?
+                RETURNING *
                 """,
                 (str(reason), stamp, str(anchor_id)),
-            )
-        return self.get_query_anchor(anchor_id)
+            ).fetchone()
+        return None if row is None else _query_anchor_from_row(row)
 
     def list_query_anchors(
         self,
@@ -6081,7 +6083,7 @@ class MemoryStore:
         stamp = now or _utc_now()
         increment = min(1.0, max(0.0, float(weight)))
         with self.transaction():
-            self._conn.execute(
+            row = self._conn.execute(
                 f"""
                 INSERT INTO {QUERY_ANCHOR_EDGE_TABLE} (
                     anchor_id, target_id, weight, hits, created_at, updated_at
@@ -6091,16 +6093,10 @@ class MemoryStore:
                     weight = MIN(1.0, {QUERY_ANCHOR_EDGE_TABLE}.weight + excluded.weight),
                     hits = {QUERY_ANCHOR_EDGE_TABLE}.hits + 1,
                     updated_at = excluded.updated_at
+                RETURNING *
                 """,
                 (str(anchor_id), str(target_id), increment, stamp, stamp),
-            )
-        row = self._conn.execute(
-            f"""
-            SELECT * FROM {QUERY_ANCHOR_EDGE_TABLE}
-            WHERE anchor_id = ? AND target_id = ?
-            """,
-            (str(anchor_id), str(target_id)),
-        ).fetchone()
+            ).fetchone()
         return _query_anchor_edge_from_row(row)
 
     def list_query_anchor_edges(

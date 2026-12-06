@@ -294,6 +294,64 @@ def test_lookup_of_a_delivered_node_credits_it_like_a_grounded_result(
     assert _ledger(store) == [(event_id, used, "lookup", events[0]["lookup_event_id"])]
 
 
+def test_lookup_of_three_delivered_nodes_writes_three_edges_without_readbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One lookup, three newly credited nodes, three edge UPSERTs and no readback.
+
+    The response, usefulness, weights, one anchor with three edges and the
+    ledger are the same contract as the single-node headline; only the SQL
+    operation count moves: each edge write returns its own row instead of
+    rereading it.
+    """
+
+    mcp, store, node_ids, event_id = _seed(tmp_path / "lookup-writes.sqlite3", monkeypatch)
+    looked_up = node_ids[:3]
+    before = _snapshot(store, node_ids)
+    assert before["anchors"] == [] and before["ledger"] == []
+
+    statements: list[str] = []
+    store.connection.set_trace_callback(statements.append)
+    try:
+        fetched = mcp.tools["memory_lookup"](node_ids=looked_up)
+    finally:
+        store.connection.set_trace_callback(None)
+
+    assert "error" not in fetched
+    assert [entry["id"] for entry in fetched["results"]] == looked_up
+    assert fetched["missing"] == []
+
+    after = _snapshot(store, node_ids)
+    moved = [
+        index
+        for index, (new, old) in enumerate(
+            zip(after["usefulness"], before["usefulness"], strict=True)
+        )
+        if new != old
+    ]
+    assert moved == list(range(3)), "only the looked-up nodes may move"
+    assert after["weights"] != before["weights"], "the event scope's weights learned"
+
+    anchors = _anchors(store)
+    assert len(anchors) == 1
+    assert anchors[0].query == QUERY
+    assert anchors[0].scope == SCOPE
+    assert _edges(store, anchors[0].id) == {
+        node_id: (pytest.approx(ANCHOR_EDGE_WEIGHT), 1) for node_id in looked_up
+    }
+    assert store.count_query_anchor_edges() == 3
+
+    events = {event["node_id"]: event for event in _lookup_events(store)}
+    assert set(events) == set(looked_up)
+    assert _ledger(store) == [
+        (event_id, node_id, "lookup", events[node_id]["lookup_event_id"])
+        for node_id in sorted(looked_up)
+    ]
+
+    assert sum("INSERT INTO query_anchor_edges" in sql for sql in statements) == 3
+    assert not [sql for sql in statements if "FROM query_anchor_edges" in sql]
+
+
 def test_lookup_credit_equals_grounded_credit_for_the_same_delivery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
