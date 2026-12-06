@@ -474,6 +474,73 @@ def test_resolved_anchor_is_reused_and_a_foreign_row_is_ignored(tmp_path: Path) 
         assert store.get_query_anchor(other.id).reinforcement_count == 0
 
 
+def test_resolve_reuses_an_exact_resolved_anchor_and_ignores_a_foreign_row(
+    tmp_path: Path,
+) -> None:
+    """Resolve-only takes the same resolved-row shortcut as a reinforcing upsert."""
+
+    with _store(tmp_path) as store:
+        stored = qa.resolve_query_anchor(store, "как деплоить", SCOPE, [1.0, 0.0])
+
+        statements: list[str] = []
+        store.connection.set_trace_callback(statements.append)
+        try:
+            reused = qa.resolve_query_anchor(
+                store, "  как   деплоить ", SCOPE, [0.0, 1.0], resolved=stored
+            )
+        finally:
+            store.connection.set_trace_callback(None)
+
+        assert not [sql for sql in statements if "FROM query_anchors" in sql]
+        assert reused == stored
+        assert list(reused.embedding) == [1.0, 0.0], "resolve-only never rewrites the row"
+        assert reused.reinforcement_count == 0
+        assert store.list_query_anchor_edges(anchor_id=stored.id) == []
+
+        other = qa.resolve_query_anchor(store, "другой запрос", "project:other", [0.0, 1.0])
+        statements = []
+        store.connection.set_trace_callback(statements.append)
+        try:
+            foreign = qa.resolve_query_anchor(
+                store, "как деплоить", SCOPE, [1.0, 0.0], resolved=other
+            )
+        finally:
+            store.connection.set_trace_callback(None)
+
+        identity_reads = [sql for sql in statements if "FROM query_anchors" in sql]
+        assert len(identity_reads) == 1, "a foreign resolved row falls back to the probe"
+        assert "WHERE scope =" in identity_reads[0] and "fingerprint =" in identity_reads[0]
+        assert foreign.id == stored.id
+        assert store.get_query_anchor(other.id) == other
+
+
+def test_resolve_creates_a_missing_anchor_without_reinforcing_or_reading_back(
+    tmp_path: Path,
+) -> None:
+    """An absent identity is still probed, then born from the supplied vector."""
+
+    with _store(tmp_path) as store:
+        statements: list[str] = []
+        store.connection.set_trace_callback(statements.append)
+        try:
+            created = qa.resolve_query_anchor(
+                store, "  новый   запрос ", SCOPE, [0.25, 0.75], resolved=None
+            )
+        finally:
+            store.connection.set_trace_callback(None)
+
+        identity_reads = [sql for sql in statements if "FROM query_anchors" in sql]
+        assert len(identity_reads) == 1 and "SELECT * FROM query_anchors" in identity_reads[0]
+        assert not [sql for sql in statements if sql.lstrip().startswith("UPDATE query_anchors")]
+        assert created.query == "  новый   запрос "
+        assert created.scope == SCOPE
+        assert created.fingerprint == recall_fingerprint("  новый   запрос ", SCOPE)
+        assert created.embedding == (0.25, 0.75)
+        assert created.reinforcement_count == 0
+        assert store.list_query_anchor_edges(anchor_id=created.id) == []
+        assert store.find_query_anchor(SCOPE, created.fingerprint) == created
+
+
 @pytest.mark.parametrize("queries", [
     ("Restart is permitted before approval", "Restart is not permitted before approval"),
     ("Restart is allowed before approval", "Restart is forbidden before approval"),

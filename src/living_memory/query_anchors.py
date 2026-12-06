@@ -231,6 +231,8 @@ def resolve_query_anchor(
     scope: str,
     embedding: Sequence[float],
     now: str | datetime | None = None,
+    *,
+    resolved: QueryAnchor | None = None,
 ) -> QueryAnchor:
     """The anchor ``query`` in ``scope`` belongs to, created if absent.
 
@@ -240,13 +242,25 @@ def resolve_query_anchor(
     :func:`upsert_anchor` it neither reinforces an existing anchor nor writes an edge: a negative signal
     (``living_memory.irrelevance``) must not count as a use of the anchor.
     A new anchor is born with no edges, so it seeds nothing.
+
+    ``resolved`` may carry an exact-identity row the caller has already read
+    from this store. A matching row is returned without probing the unique
+    key again; a row for another identity is ignored and resolved normally.
+    A missing row still probes, so this also recovers an anchor a partially
+    failed positive write may have inserted.
     """
 
     anchor_scope = normalize_scope(scope)
     if len(embedding) == 0:
         raise ValueError("anchor embedding must not be empty")
     fingerprint = recall_fingerprint(query, anchor_scope)
-    anchor = store.find_query_anchor(anchor_scope, fingerprint)
+    anchor = resolved
+    if (
+        anchor is None
+        or anchor.scope != anchor_scope
+        or anchor.fingerprint != fingerprint
+    ):
+        anchor = store.find_query_anchor(anchor_scope, fingerprint)
     if anchor is not None:
         return anchor
     return store.insert_query_anchor(

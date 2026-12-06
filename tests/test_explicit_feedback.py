@@ -35,7 +35,7 @@ from living_memory.feedback import (
     _explicit_credit_weight,
     _explicit_feedback_policy,
 )
-from living_memory.irrelevance import list_query_irrelevance
+from living_memory.irrelevance import list_query_irrelevance, record_query_irrelevance
 from living_memory.server import (
     _IRRELEVANT_FIELD_DESCRIPTION,
     _IRRELEVANT_FIELD_DESCRIPTION_MANDATORY,
@@ -47,6 +47,8 @@ from living_memory.server import (
     _explicit_feedback_texts,
     create_mcp_server,
 )
+from test_lookup_credit import _anchor_identity_selects
+
 from living_memory.storage import (
     RECALL_CREDIT_LEDGER_TABLE,
     RECALL_EXPLICIT_CREDIT_TABLE,
@@ -633,6 +635,60 @@ def test_mixed_feedback_reuses_anchor_and_preserves_credit_and_cancellation(
     assert {row["node_id"]: row for row in list_query_irrelevance(store)} == rows
 
 
+@pytest.mark.parametrize("path", ["negative", "confirmed"])
+def test_existing_anchor_resolve_only_feedback_reads_identity_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """A marked existing anchor is resolved without a second full identity read.
+
+    The lookup already credited the pair and created the anchor. The negative
+    mark writes query-relative irrelevance, and the used mark only confirms a
+    cancellation; neither may reinforce the anchor or write a positive edge.
+    Preparation keeps its payload-free presence probe, feedback keeps its one
+    authoritative post-preparation read, and the resolve-only write reuses it.
+    """
+
+    monkeypatch.setenv("LM_EXPLICIT_FEEDBACK_POLICY", "credit")
+    mcp, store, nodes, event_id = _seed(tmp_path / f"resolve-once-{path}.sqlite3", monkeypatch)
+    used = nodes[USED_INDEX]
+    fetched = mcp.tools["memory_lookup"](node_id=used)
+    assert "error" not in fetched
+    anchor, = store.list_query_anchors(scope=SCOPE)
+    if path == "confirmed":
+        record_query_irrelevance(store, anchor.id, "earlier", [used])
+
+    statements: list[str] = []
+    store.connection.set_trace_callback(statements.append)
+    try:
+        response = _remember(
+            mcp, UNRELATED_TRACE,
+            used=[used] if path == "confirmed" else None,
+            irrelevant=None if path == "confirmed" else [used],
+        )
+    finally:
+        store.connection.set_trace_callback(None)
+
+    full, presence = _anchor_identity_selects(statements)
+    assert len(presence) >= 1, "preparation keeps its exact-identity presence probe"
+    assert len(full) == 1, "the authoritative read is reused by resolve-only"
+
+    assert response["feedback_marks"] == {"accepted": 1, "dropped": 0, "by_reason": {}}
+    assert store.list_query_anchors(scope=SCOPE) == [anchor], "resolve-only never reinforces"
+    edge, = store.list_query_anchor_edges(anchor_id=anchor.id)
+    assert (edge.target_id, edge.hits) == (used, 1)
+    assert _ledger(store) == [(event_id, used, "lookup")]
+    assert _explicit(store) == []
+    negative, = list_query_irrelevance(store)
+    if path == "confirmed":
+        assert (negative["anchor_id"], negative["weight"], negative["cancels"]) == (
+            anchor.id, 0, 1,
+        )
+    else:
+        assert (negative["anchor_id"], negative["weight"], negative["marks"]) == (
+            anchor.id, 0.5, 1,
+        )
+
+
 def test_explicit_feedback_batches_mixed_positive_negative_and_blank_events(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -698,6 +754,48 @@ def test_optional_query_write_failure_preserves_independent_effects(
         assert irrelevant not in rows
     else:
         assert rows[irrelevant]["weight"] == 0.5
+
+
+def test_partial_positive_upsert_failure_recovers_the_inserted_anchor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed edge write must not repeat the upsert or the query inference.
+
+    The positive write inserts the anchor and then fails on its edge. The
+    resolve-only fallback must find that inserted row with the prepared vector
+    and carry the independent negative mark, without reinforcing it.
+    """
+
+    monkeypatch.setenv("LM_EXPLICIT_FEEDBACK_POLICY", "credit")
+    mcp, store, nodes, event_id = _seed(tmp_path / "partial-upsert.sqlite3", monkeypatch)
+    used, irrelevant = nodes[:2]
+    calls: list[list[str]] = []
+    embedder = store._resolve_chunk_embedder()
+
+    def encode(texts: Any) -> Any:
+        calls.append(list(texts))
+        return embedder(texts)
+
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("optional edge write unavailable")
+
+    monkeypatch.setattr(feedback_module, "_anchor_embedder", lambda store: encode)
+    monkeypatch.setattr(store, "upsert_query_anchor_edge", fail)
+
+    response = _remember(mcp, UNRELATED_TRACE, used=[used], irrelevant=[irrelevant])
+
+    assert response["feedback_marks"] == {"accepted": 2, "dropped": 0, "by_reason": {}}
+    assert calls == [[QUERY]], "the prepared vector is reused across the failed write"
+    anchor, = store.list_query_anchors(scope=SCOPE)
+    assert anchor.query == QUERY
+    assert anchor.reinforcement_count == 0
+    assert store.list_query_anchor_edges(anchor_id=anchor.id) == []
+    negative, = list_query_irrelevance(store)
+    assert (negative["anchor_id"], negative["node_id"], negative["weight"]) == (
+        anchor.id, irrelevant, 0.5,
+    )
+    assert _ledger(store) == []
+    assert [row[:2] for row in _explicit(store)] == [(event_id, used)]
 
 
 @pytest.mark.parametrize("preparation", ["blank", "no_encoder", "raises", "empty_batch", "empty_vector"])

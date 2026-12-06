@@ -1379,7 +1379,9 @@ def _apply_query_feedback(
                 try:
                     # Resolve-only also recovers identity after a partial
                     # upsert failure, without repeating inference or credit.
-                    anchor = resolve_query_anchor(store, query, event.scope, vector)
+                    anchor = resolve_query_anchor(
+                        store, query, event.scope, vector, resolved=existing,
+                    )
                 except Exception:
                     _LOG.warning(
                         "query anchor resolve failed for event %s", event.id, exc_info=True
