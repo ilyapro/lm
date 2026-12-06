@@ -138,7 +138,7 @@ def test_native_apply_is_visible_only_after_required_commit(tmp_path, monkeypatc
             pending = asyncio.create_task(write(client, operation, original, context=CONTEXT, used=[original]))
             try:
                 assert await asyncio.to_thread(applying.wait, 5)
-                reader = asyncio.create_task(call(client, "memory_lookup", node_id=written[0]))
+                reader = asyncio.create_task(call(client, "memory_lookup", node_id=written[0].id))
                 assert await asyncio.to_thread(attempted.wait, 5)
                 assert not reader.done()
                 with sqlite3.connect(store.db_path) as observer:
@@ -154,7 +154,7 @@ def test_native_apply_is_visible_only_after_required_commit(tmp_path, monkeypatc
                 assert (await reader)["results"] == []
                 assert store.trace_count() == 1
                 assert store.connection.execute("SELECT count(*) FROM recall_feedback_marks").fetchone()[0] == 0
-                assert store.count_node_chunks(written[0]) == 0
+                assert store.count_node_chunks(written[0].id) == 0
             else:
                 result, ids, contents = await pending
                 assert (await reader)["results"][0]["content"] == contents[0]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from array import array
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from dataclasses import dataclass, replace
@@ -1497,7 +1498,7 @@ class MemoryStore:
         """
 
         with self.transaction():
-            new_id = self._insert_node(
+            return self._insert_node(
                 level=level,
                 content=content,
                 context=context,
@@ -1509,7 +1510,6 @@ class MemoryStore:
                 node_id=node_id,
                 timestamp=timestamp,
             )
-        return self.get_node(new_id)  # type: ignore[return-value]
 
     def _retire_exact_copy_peers(self, node: Node) -> list[str]:
         """Retire active exact copies of ``node`` inside the caller's transaction.
@@ -1580,7 +1580,7 @@ class MemoryStore:
         provenance: Mapping[str, Any] | None = None,
         node_id: str | None = None,
         timestamp: str | None = None,
-    ) -> str:
+    ) -> Node:
         self._validate_level(level)
         if not content:
             raise ValueError("content must be non-empty")
@@ -1629,7 +1629,7 @@ class MemoryStore:
         embedding_value = (
             (_json_dumps(vector) if vector is not None else None,) if legacy_embedding else ()
         )
-        self._conn.execute(
+        row = self._conn.execute(
             f"""
             INSERT INTO nodes (
                 id, level, content, content_fingerprint, {embedding_column}scope, agent, task, context,
@@ -1638,6 +1638,7 @@ class MemoryStore:
                 source_traces, corrections, provenance, created_at, updated_at
             )
             VALUES (?, ?, ?, ?, {embedding_placeholder}?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            RETURNING *
             """,
             (
                 new_id,
@@ -1662,7 +1663,10 @@ class MemoryStore:
                 now,
                 now,
             ),
-        )
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("node insert returned no row")
+        new_id = str(row["id"])
 
         # A supplied vector makes content searchable now. Only content_vector
         # can supply a single chunk; representatives require content encoding.
@@ -1673,7 +1677,7 @@ class MemoryStore:
             self._write_node_chunks(new_id, content, fingerprint, content_vector)
 
         self._retire_exact_copy_peers(candidate)
-        return new_id
+        return _node_from_row(row)
 
     def append_trace(
         self,
@@ -1702,18 +1706,14 @@ class MemoryStore:
         if not alternatives:
             return self.append_trace(content, context, feedback=feedback), []
 
-        rejected_ids: list[str] = []
+        rejected_nodes: list[Node] = []
         with self.transaction():
-            primary_id = self._insert_node(
+            primary = self._insert_node(
                 level="trace",
                 content=content,
                 context=context,
                 stats=dict(feedback or {}),
             )
-            primary = self.get_node(primary_id)
-            if primary is None:
-                raise RuntimeError("primary trace insert failed")
-
             base_context = dict(primary.context)
             for alternative in alternatives:
                 approach = alternative["approach"]
@@ -1727,14 +1727,14 @@ class MemoryStore:
                     "unique_agents": primary.unique_agents,
                     "usefulness_score": min(0.0, primary.usefulness_score),
                 }
-                rejected_id = self._insert_node(
+                rejected = self._insert_node(
                     level="trace",
                     content=_rejected_alternative_content(approach, reason),
                     context=rejected_context,
                     stats=rejected_stats,
                 )
                 self._insert_connection(
-                    rejected_id,
+                    rejected.id,
                     primary.id,
                     "contradicts",
                     weight=1.0,
@@ -1744,13 +1744,21 @@ class MemoryStore:
                         "approach": approach,
                     },
                 )
-                rejected_ids.append(rejected_id)
+                rejected_nodes.append(rejected)
 
-        primary = self.get_node(primary_id)
-        if primary is None:
-            raise RuntimeError("primary trace insert failed")
-        rejected_nodes = [node for node_id in rejected_ids if (node := self.get_node(node_id)) is not None]
-        return primary, rejected_nodes
+        # Only a later same-content insert can retire an earlier row in this
+        # batch. Re-read just those rows so each returned Node keeps the
+        # persisted decay state; an ordinary batch has no readback at all.
+        batch = [primary, *rejected_nodes]
+        following = Counter(node.content for node in batch)
+        returned: list[Node] = []
+        for node in batch:
+            following[node.content] -= 1
+            refreshed = self.get_node(node.id) if following[node.content] else node
+            if refreshed is None:
+                raise RuntimeError("trace insert disappeared before return")
+            returned.append(refreshed)
+        return returned[0], returned[1:]
 
     def create_trace(
         self,
