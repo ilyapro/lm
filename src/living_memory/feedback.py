@@ -1351,6 +1351,10 @@ def _apply_query_feedback(
                 # Preparation may call an encoder while another store writer
                 # changes anchors. Resolve current identity again before use.
                 existing = store.find_query_anchor(*key)
+                # Inside the caller's transaction this read fixes the snapshot
+                # the insert will use; outside it, another writer can appear
+                # before the upsert, whose own probe must stay.
+                absent = existing is None and store.connection.in_transaction
                 if existing is not None:
                     vector = existing.embedding
                 else:
@@ -1371,7 +1375,8 @@ def _apply_query_feedback(
             if targets:
                 try:
                     anchor = upsert_anchor(
-                        store, query, event.scope, vector, targets, resolved=existing,
+                        store, query, event.scope, vector, targets,
+                        resolved=existing, absent=absent,
                     ).anchor
                     if anchor.id not in anchor_ids:
                         anchor_ids.append(anchor.id)

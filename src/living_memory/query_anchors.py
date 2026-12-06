@@ -118,6 +118,7 @@ def upsert_anchor(
     *,
     edge_weight: float = ANCHOR_EDGE_WEIGHT,
     resolved: QueryAnchor | None = None,
+    absent: bool = False,
 ) -> AnchorUpsert:
     """Create or reinforce the anchor for ``query`` in ``scope``, with edges.
 
@@ -131,6 +132,13 @@ def upsert_anchor(
     feedback write. A reinforcing upsert then reuses that row instead of
     probing the unique key again; a row for another identity is ignored and
     resolved normally.
+
+    ``absent`` asserts that the caller already probed this exact identity in
+    the current store transaction and found no row. Such a call skips the
+    repeated unique-key probe and inserts directly; the unique constraint
+    still rejects a conflicting row. It is ignored when ``resolved`` is
+    supplied. Callers outside a transaction must not set it, because another
+    writer can insert the anchor between the caller's read and this call.
 
     A reinforcing upsert keeps the stored query text, vector, and fingerprint.
     The same question in two scopes keeps independent anchors and edges.
@@ -154,11 +162,10 @@ def upsert_anchor(
     similarity = 0.0
 
     anchor = resolved
-    if (
-        anchor is None
-        or anchor.scope != anchor_scope
-        or anchor.fingerprint != fingerprint
-    ):
+    if anchor is None:
+        if not absent:
+            anchor = store.find_query_anchor(anchor_scope, fingerprint)
+    elif anchor.scope != anchor_scope or anchor.fingerprint != fingerprint:
         anchor = store.find_query_anchor(anchor_scope, fingerprint)
     if anchor is not None:
         matched_by = "fingerprint"
