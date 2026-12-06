@@ -2245,10 +2245,11 @@ class MemoryStore:
         values["updated_at"] = _utc_now()
 
         with self.transaction():
-            self._conn.execute(
-                f"UPDATE nodes SET {', '.join(f'{key} = ?' for key in values)} WHERE id = ?",
+            updated_row = self._conn.execute(
+                f"UPDATE nodes SET {', '.join(f'{key} = ?' for key in values)} "
+                "WHERE id = ? RETURNING *",
                 (*values.values(), node_id),
-            )
+            ).fetchone()
             # Representatives affect clustering, not content search. An unchanged
             # digest with current chunks needs no encoding or chunk replacement.
             if prepared_chunks is not None:
@@ -2263,7 +2264,7 @@ class MemoryStore:
                     f"DELETE FROM {CHUNK_EMBEDDING_TABLE} WHERE node_id = ?",
                     (node_id,),
                 )
-        return self.get_node(node_id)  # type: ignore[return-value]
+        return None if updated_row is None else _node_from_row(updated_row)  # type: ignore[return-value]
 
     def add_correction(
         self,
