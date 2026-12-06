@@ -65,6 +65,7 @@ def _deterministic_server(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LIVING_MEMORY_EMBEDDING_BACKEND", "hash")
     monkeypatch.setenv("LM_AUTO_CONSOLIDATE_POLICY", "off")
     monkeypatch.setenv("LM_DECAY_SWEEP_INTERVAL_SEC", "0")
+    monkeypatch.setattr(storage, "_utc_now", lambda: "2030-01-01T00:00:00Z")
     import living_memory.server as server_module
 
     monkeypatch.setattr(server_module, "_transport_session_id", lambda: TRANSPORT)
