@@ -117,6 +117,7 @@ def upsert_anchor(
     now: str | datetime | None = None,
     *,
     edge_weight: float = ANCHOR_EDGE_WEIGHT,
+    resolved: QueryAnchor | None = None,
 ) -> AnchorUpsert:
     """Create or reinforce the anchor for ``query`` in ``scope``, with edges.
 
@@ -124,6 +125,12 @@ def upsert_anchor(
     query and scope, resolved by an indexed ``UNIQUE(scope, fingerprint)``
     probe. Case, token order, conditions and identifiers remain significant.
     Similarity is used only by :func:`match_anchors` to rank retrieval seeds.
+
+    ``resolved`` may carry an exact-identity row the caller has already read
+    from this store, such as the authoritative revalidation that precedes a
+    feedback write. A reinforcing upsert then reuses that row instead of
+    probing the unique key again; a row for another identity is ignored and
+    resolved normally.
 
     A reinforcing upsert keeps the stored query text, vector, and fingerprint.
     The same question in two scopes keeps independent anchors and edges.
@@ -146,7 +153,13 @@ def upsert_anchor(
     matched_by: str | None = None
     similarity = 0.0
 
-    anchor = store.find_query_anchor(anchor_scope, fingerprint)
+    anchor = resolved
+    if (
+        anchor is None
+        or anchor.scope != anchor_scope
+        or anchor.fingerprint != fingerprint
+    ):
+        anchor = store.find_query_anchor(anchor_scope, fingerprint)
     if anchor is not None:
         matched_by = "fingerprint"
         similarity = 1.0

@@ -1366,7 +1366,9 @@ def _apply_query_feedback(
             anchor = None
             if targets:
                 try:
-                    anchor = upsert_anchor(store, query, event.scope, vector, targets).anchor
+                    anchor = upsert_anchor(
+                        store, query, event.scope, vector, targets, resolved=existing,
+                    ).anchor
                     if anchor.id not in anchor_ids:
                         anchor_ids.append(anchor.id)
                 except Exception:

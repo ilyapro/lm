@@ -438,6 +438,42 @@ def test_exact_repeat_reinforces_the_same_anchor_by_fingerprint(tmp_path: Path) 
         assert list(second.anchor.embedding) == [1.0, 0.0]
 
 
+def test_resolved_anchor_is_reused_and_a_foreign_row_is_ignored(tmp_path: Path) -> None:
+    """A caller-resolved exact identity skips the upsert's second probe.
+
+    Only the row's own ``(scope, fingerprint)`` matters: a resolved row for
+    another identity falls back to the normal probe and leaves that row alone.
+    """
+
+    with _store(tmp_path) as store:
+        used = _trace(store, "runbook")
+        stored = qa.upsert_anchor(store, "как деплоить", SCOPE, [1.0, 0.0], [used.id]).anchor
+
+        statements: list[str] = []
+        store.connection.set_trace_callback(statements.append)
+        try:
+            reused = qa.upsert_anchor(
+                store, "как деплоить", SCOPE, [0.0, 1.0], [used.id], resolved=stored
+            )
+        finally:
+            store.connection.set_trace_callback(None)
+
+        assert not [sql for sql in statements if "FROM query_anchors" in sql]
+        assert reused.anchor.id == stored.id
+        assert reused.reinforced is True and reused.matched_by == "fingerprint"
+        assert reused.anchor.query == stored.query
+        assert reused.anchor.embedding == stored.embedding == (1.0, 0.0)
+        edge, = store.list_query_anchor_edges(anchor_id=stored.id)
+        assert (edge.target_id, edge.hits) == (used.id, 2)
+
+        other = qa.upsert_anchor(store, "другой запрос", SCOPE, [1.0, 0.0]).anchor
+        foreign = qa.upsert_anchor(
+            store, "как деплоить", SCOPE, [1.0, 0.0], resolved=other
+        )
+        assert foreign.anchor.id == stored.id
+        assert store.get_query_anchor(other.id).reinforcement_count == 0
+
+
 @pytest.mark.parametrize("queries", [
     ("Restart is permitted before approval", "Restart is not permitted before approval"),
     ("Restart is allowed before approval", "Restart is forbidden before approval"),

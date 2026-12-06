@@ -61,6 +61,7 @@ from living_memory.storage import (
     RECALL_LOOKUP_EVENT_TABLE,
     MemoryStore,
     QueryAnchor,
+    recall_fingerprint,
 )
 
 SCOPE = "project:lookup-credit"
@@ -350,6 +351,127 @@ def test_lookup_of_three_delivered_nodes_writes_three_edges_without_readbacks(
 
     assert sum("INSERT INTO query_anchor_edges" in sql for sql in statements) == 3
     assert not [sql for sql in statements if "FROM query_anchor_edges" in sql]
+
+
+def _anchor_identity_selects(statements: list[str]) -> tuple[list[str], list[str]]:
+    """Feedback's full exact-identity reads and preparation's presence probes."""
+
+    full = [
+        sql for sql in statements
+        if sql.lstrip().startswith("SELECT * FROM query_anchors")
+        and "WHERE scope =" in sql and "fingerprint =" in sql
+    ]
+    presence = [
+        sql for sql in statements
+        if sql.lstrip().startswith("SELECT 1 FROM query_anchors")
+        and "WHERE scope =" in sql and "fingerprint =" in sql
+    ]
+    return full, presence
+
+
+def test_existing_anchor_lookup_resolves_its_identity_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second lookup with an existing anchor reads the identity once.
+
+    Preparation keeps its payload-free presence probe, and feedback keeps its
+    authoritative revalidation; the reinforcing upsert reuses that row instead
+    of probing the same ``(scope, fingerprint)`` again. The response, ledger,
+    credit and anchor state must be what an independent connection reads.
+    """
+
+    db = tmp_path / "existing-anchor.sqlite3"
+    mcp, store, node_ids, event_id = _seed(db, monkeypatch)
+    first = mcp.tools["memory_lookup"](node_id=node_ids[0])
+    assert "error" not in first
+    anchor, = _anchors(store)
+    assert anchor.reinforcement_count == 0
+    looked_up = node_ids[1:4]
+    before = _snapshot(store, node_ids)
+
+    statements: list[str] = []
+    store.connection.set_trace_callback(statements.append)
+    try:
+        fetched = mcp.tools["memory_lookup"](node_ids=looked_up)
+    finally:
+        store.connection.set_trace_callback(None)
+
+    full, presence = _anchor_identity_selects(statements)
+    assert len(presence) == 1, "preparation keeps its exact-identity presence probe"
+    assert len(full) == 1, "the authoritative read is reused by the reinforcing upsert"
+
+    assert "error" not in fetched
+    assert [entry["id"] for entry in fetched["results"]] == looked_up
+    assert fetched["missing"] == []
+
+    after = _snapshot(store, node_ids)
+    moved = [
+        index
+        for index, (new, old) in enumerate(
+            zip(after["usefulness"], before["usefulness"], strict=True)
+        )
+        if new != old
+    ]
+    assert moved == [1, 2, 3], "only the credited targets may move"
+    assert after["weights"] != before["weights"], "the event scope's weights learned"
+    assert {row[1] for row in after["ledger"]} == {node_ids[0], *looked_up}
+    assert len(after["ledger"]) == 4
+    expected_edges = {
+        node_id: (pytest.approx(ANCHOR_EDGE_WEIGHT), 1)
+        for node_id in [node_ids[0], *looked_up]
+    }
+    assert after["anchors"] == [(anchor.id, 1, expected_edges)]
+
+    with MemoryStore(db) as independent:
+        assert [independent.get_node(node_id).content for node_id in looked_up] == [
+            entry["content"] for entry in fetched["results"]
+        ]
+        reread = independent.find_query_anchor(SCOPE, recall_fingerprint(QUERY, SCOPE))
+        assert reread is not None
+        assert (
+            reread.id, reread.reinforcement_count, _edges(independent, reread.id)
+        ) == after["anchors"][0]
+        assert reread.query == anchor.query == QUERY
+        assert reread.embedding == anchor.embedding
+        assert independent.credited_node_ids(event_id) == {node_ids[0], *looked_up}
+        assert _ledger(independent) == after["ledger"]
+
+
+def test_first_anchor_lookup_keeps_the_creation_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No anchor yet: feedback and the creating upsert both probe and then insert.
+
+    The reuse is limited to an already-resolved existing anchor, so the first
+    lookup still stores the query, its prepared vector, and no reinforcement.
+    """
+
+    mcp, store, node_ids, event_id = _seed(tmp_path / "first-anchor.sqlite3", monkeypatch)
+    looked_up = node_ids[:2]
+
+    statements: list[str] = []
+    store.connection.set_trace_callback(statements.append)
+    try:
+        fetched = mcp.tools["memory_lookup"](node_ids=looked_up)
+    finally:
+        store.connection.set_trace_callback(None)
+
+    full, presence = _anchor_identity_selects(statements)
+    assert len(presence) == 1
+    assert len(full) == 2, "a missing anchor is probed by feedback and by the creating upsert"
+    assert not [
+        sql for sql in statements if sql.lstrip().startswith("UPDATE query_anchors")
+    ], "the creation path must not reinforce"
+
+    assert "error" not in fetched
+    assert [entry["id"] for entry in fetched["results"]] == looked_up
+    anchor, = _anchors(store)
+    assert anchor.query == QUERY and anchor.scope == SCOPE
+    assert anchor.reinforcement_count == 0
+    assert _edges(store, anchor.id) == {
+        node_id: (pytest.approx(ANCHOR_EDGE_WEIGHT), 1) for node_id in looked_up
+    }
+    assert store.credited_node_ids(event_id) == set(looked_up)
 
 
 def test_lookup_credit_equals_grounded_credit_for_the_same_delivery(

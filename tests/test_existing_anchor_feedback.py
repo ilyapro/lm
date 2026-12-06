@@ -89,6 +89,36 @@ def test_native_feedback_encodes_only_missing_identity(runtime, monkeypatch, rou
     asyncio.run(scenario())
 
 
+def test_negative_mark_of_an_existing_anchor_neither_reinforces_nor_writes_edges(runtime):
+    """Negative-only feedback resolves the same identity through its own path.
+
+    Reusing the anchor for a positive write must not leak into negative
+    feedback: the anchor stays at its reinforcement count, gains no edge, and
+    only the query-relative irrelevance row moves.
+    """
+
+    r = runtime
+
+    async def scenario():
+        async with Client(r.mcp) as client:
+            prior = await recall(client)
+            stored = resolve_query_anchor(r.store, QUERY, SCOPE, VECTOR)
+            response = await call(
+                client, "memory_remember",
+                content="Dinner plans are unrelated to that question.",
+                context={"scope": SCOPE}, irrelevant=[r.node.id],
+            )
+            assert response["feedback_marks"] == {"accepted": 1, "dropped": 0, "by_reason": {}}
+            current = anchor_for(r.store)
+            assert current == stored and current.reinforcement_count == 0
+            assert r.store.list_query_anchor_edges(anchor_id=stored.id) == []
+            negative, = list_query_irrelevance(r.store)
+            assert negative["anchor_id"] == stored.id and negative["weight"] == 0.5
+            assert r.store.credited_node_ids(prior["recall_event_id"]) == set()
+
+    asyncio.run(scenario())
+
+
 def test_native_existing_feedback_and_exact_read_finish_while_peer_encodes(runtime):
     r = runtime
 
