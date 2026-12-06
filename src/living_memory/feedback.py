@@ -409,7 +409,11 @@ def apply_retrieval_feedback(
         updated_usefulness = max(-1.0, min(1.0, node.usefulness_score + increment))
         previous_scope = node.scope
         if isinstance(node, Node):
-            updated_node = store.update_node(node.id, stats={"usefulness_score": updated_usefulness})
+            updated_node = store.update_node(
+                node.id,
+                stats={"usefulness_score": updated_usefulness},
+                _existing=node,
+            )
             node_scope = updated_node.scope
         else:
             node_scope = store.update_usefulness(node, updated_usefulness)

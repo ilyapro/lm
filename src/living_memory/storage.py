@@ -2182,13 +2182,38 @@ class MemoryStore:
         stats: Mapping[str, Any] | None = None,
         provenance: Mapping[str, Any] | None = None,
         level: NodeLevel | None = None,  # moves the node, same id and history, to a level
+        _existing: Node | None = None,
     ) -> Node:
-        """Update changed facts atomically, using the vector roles of create_node."""
+        """Update changed facts atomically, using the vector roles of create_node.
 
-        row = self._conn.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
-        if row is None:
-            raise KeyError(node_id)
-        existing = _node_from_row(row)
+        ``_existing`` is a stats-only fast path for a caller that already read
+        this node inside the current transaction: the update reuses that
+        snapshot instead of selecting the row again. Any content or JSON change
+        needs the raw row for byte-exact merging, and outside a transaction the
+        snapshot is ignored because a competing writer may have committed.
+        """
+
+        if _existing is not None and (
+            stats is None
+            or content is not None
+            or context is not None
+            or embedding is not None
+            or representative_embedding is not None
+            or prepared_chunks is not None
+            or provenance is not None
+            or level is not None
+        ):
+            raise ValueError("_existing is only valid for a stats-only update")
+        row = None
+        if _existing is not None and self._conn.in_transaction:
+            if _existing.id != node_id:
+                raise ValueError("_existing must describe the requested node")
+            existing = _existing
+        else:
+            row = self._conn.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
+            if row is None:
+                raise KeyError(node_id)
+            existing = _node_from_row(row)
         if existing.level == "trace" and content is not None and content != existing.content:
             raise ValueError("trace content is append-only and cannot be updated")
 
@@ -2248,7 +2273,9 @@ class MemoryStore:
             json_values["embedding"] = vector
         for key, value in json_values.items():
             encoded = _json_dumps(value)
-            if encoded != row[key]:
+            # A stats-only snapshot has no raw row to compare bytes with; the
+            # decoded context differs, so its canonical encoding is written.
+            if row is None or encoded != row[key]:
                 values[key] = encoded
         values["updated_at"] = _utc_now()
 
