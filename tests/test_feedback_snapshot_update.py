@@ -28,7 +28,7 @@ from living_memory import feedback, storage
 from living_memory.models import Node
 from living_memory.storage import MemoryStore
 from living_memory.server import create_mcp_server
-from test_mcp_server import FakeMCP
+from test_lookup import FakeMCP
 
 SCOPE = "project:feedback-snapshot"
 INTERVENING_SCOPE = "project:feedback-intervening"
