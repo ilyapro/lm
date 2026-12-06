@@ -4092,33 +4092,42 @@ class MemoryStore:
     def mark_recall_event_feedback(
         self, event_id: str, trace_id: str, *, trace_id_only: bool = False,
     ) -> RecallEvent | str | None:
-        """Close an event, returning the full event by default.
+        """Close an event, returning the row its UPDATE persisted.
 
-        Feedback consumers can request only the saved attribution. Read it
-        from SQLite so identity affinity and persisted values match the full
-        result, without decoding the event payload a second time.
+        Feedback consumers can request only the saved attribution; both modes
+        reuse the UPDATE's ``RETURNING`` row instead of reading the event back
+        or decoding the payload a second time. An AFTER trigger can replace the
+        row after that row is formed, so a trigger that changes additional rows
+        keeps the independent readback for the final saved state.
         """
         if not self.get_node_endpoints([trace_id]):
             raise KeyError(trace_id)
         with self.transaction():
-            updated = self._conn.execute(
+            changes_before = self._conn.total_changes
+            row = self._conn.execute(
                 """
                 UPDATE recall_events
                 SET feedback_applied = 1,
                     feedback_trace_id = ?,
                     feedback_applied_at = ?
                 WHERE id = ?
+                RETURNING *
                 """,
                 (trace_id, _utc_now(), event_id),
-            ).rowcount
-            if not updated:
-                raise KeyError(event_id)
-        if trace_id_only:
-            row = self._conn.execute(
-                "SELECT feedback_trace_id FROM recall_events WHERE id = ?", (event_id,)
             ).fetchone()
-            return row["feedback_trace_id"] if row is not None else None
-        return self.get_recall_event(event_id)
+            if row is None:
+                raise KeyError(event_id)
+            triggered = self._conn.total_changes - changes_before > 1
+        if triggered:
+            if trace_id_only:
+                row = self._conn.execute(
+                    "SELECT feedback_trace_id FROM recall_events WHERE id = ?", (event_id,)
+                ).fetchone()
+                return row["feedback_trace_id"] if row is not None else None
+            return self.get_recall_event(event_id)
+        if trace_id_only:
+            return row["feedback_trace_id"]
+        return _recall_event_from_row(row)
 
     # ------------------------------------------------------------------
     # Grounded-usage attestation ledger (schema v8)
