@@ -4233,6 +4233,10 @@ class MemoryStore:
         the attesting client is a gate: the context fields are stamped for
         audit exactly as ``record_recall_event`` stamps a recall's ambient
         context.
+
+        The INSERT's ``RETURNING`` row is the saved state on an ordinary
+        schema. An AFTER trigger that changes further rows runs after that row
+        is formed, so only that case keeps the readback.
         """
 
         ambient = dict(context or {})
@@ -4240,7 +4244,8 @@ class MemoryStore:
         now = _utc_now()
         try:
             with self.transaction():
-                self._conn.execute(
+                changes_before = self._conn.total_changes
+                row = self._conn.execute(
                     """
                     INSERT INTO recall_attestations (
                         id, recall_event_id, evidence_sha256, evidence_items,
@@ -4251,6 +4256,7 @@ class MemoryStore:
                         created_at
                     )
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', 0, 0, 0, NULL, ?, ?, ?, ?, ?, ?)
+                    RETURNING *
                     """,
                     (
                         attestation_id,
@@ -4268,10 +4274,13 @@ class MemoryStore:
                         _optional_str(ambient.get("source_session_key")),
                         now,
                     ),
-                )
+                ).fetchone()
+                triggered = self._conn.total_changes - changes_before > 1
         except sqlite3.IntegrityError:
             return None
-        return self.get_recall_attestation(attestation_id)
+        if triggered or row is None:
+            return self.get_recall_attestation(attestation_id)
+        return _recall_attestation_from_row(row)
 
     def complete_recall_attestation(
         self,
@@ -4283,17 +4292,23 @@ class MemoryStore:
         anchor_ids: Iterable[str] | None = None,
         feedback_trace_id: str | None = None,
     ) -> RecallAttestation:
-        """Record what a claimed attestation actually changed."""
+        """Record what a claimed attestation actually changed.
 
-        if self.get_recall_attestation(attestation_id) is None:
-            raise KeyError(attestation_id)
+        The UPDATE's ``RETURNING`` row serves the ordinary case, and an empty
+        match is the missing-row ``KeyError``. An AFTER trigger that changes
+        further rows runs after that row is formed, so only that case keeps
+        the readback for the final saved state.
+        """
+
         with self.transaction():
-            self._conn.execute(
+            changes_before = self._conn.total_changes
+            row = self._conn.execute(
                 """
                 UPDATE recall_attestations
                 SET credited = ?, closed = ?, closed_by_attestation = ?,
                     anchor_ids = ?, feedback_trace_id = ?
                 WHERE id = ?
+                RETURNING *
                 """,
                 (
                     1 if credited else 0,
@@ -4303,8 +4318,13 @@ class MemoryStore:
                     feedback_trace_id,
                     attestation_id,
                 ),
-            )
-        return self.get_recall_attestation(attestation_id)  # type: ignore[return-value]
+            ).fetchone()
+            if row is None:
+                raise KeyError(attestation_id)
+            triggered = self._conn.total_changes - changes_before > 1
+        if triggered:
+            return self.get_recall_attestation(attestation_id)  # type: ignore[return-value]
+        return _recall_attestation_from_row(row)
 
     def search_content(
         self,
