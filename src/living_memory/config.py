@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+import math
 import tomllib
 
 from living_memory.embeddings import DEFAULT_EMBEDDING_MODEL
@@ -45,6 +46,9 @@ DEFAULT_RETRIEVAL_POLICY_FLOORS: dict[str, RetrievalPolicyFloors] = {
     "session": RetrievalPolicyFloors(bm25_max=0.90, vector_min=0.10, graph_min=0.0, bm25_min=0.10),
 }
 
+DEFAULT_SESSION_RETRIEVAL_WEIGHT_TTL_DAYS: float = 7.0
+
+
 @dataclass(frozen=True, slots=True)
 class MemoryConfig:
     db_path: Path = Path("living_memory.sqlite3")
@@ -58,6 +62,7 @@ class MemoryConfig:
         default_factory=lambda: dict(DEFAULT_RETRIEVAL_POLICY_FLOORS)
     )
     retrieval_skew_thresholds: RetrievalSkewThresholds = DEFAULT_RETRIEVAL_SKEW_THRESHOLDS
+    session_retrieval_weight_ttl_days: float = DEFAULT_SESSION_RETRIEVAL_WEIGHT_TTL_DAYS
 
     @classmethod
     def from_toml(cls, path: str | Path) -> "MemoryConfig":
@@ -130,6 +135,15 @@ def load_config(path: str | Path | None = None) -> MemoryConfig:
         ),
     )
 
+    session_weight_ttl_days = float(
+        storage.get(
+            "session_retrieval_weight_ttl_days",
+            defaults.session_retrieval_weight_ttl_days,
+        )
+    )
+    if not math.isfinite(session_weight_ttl_days):
+        raise ValueError("storage.session_retrieval_weight_ttl_days must be finite")
+
     return MemoryConfig(
         db_path=Path(storage.get("db_path", defaults.db_path)),
         default_scope=str(storage.get("default_scope", defaults.default_scope)),
@@ -149,6 +163,7 @@ def load_config(path: str | Path | None = None) -> MemoryConfig:
         retrieval_weights=retrieval_weights,
         retrieval_policy_floors=retrieval_policy_floors,
         retrieval_skew_thresholds=retrieval_skew_thresholds,
+        session_retrieval_weight_ttl_days=session_weight_ttl_days,
     )
 
 

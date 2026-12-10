@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from argparse import ArgumentParser
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 import json
@@ -14,7 +15,11 @@ from living_memory.config import MemoryConfig, load_config
 from living_memory.health_audit import open_read_only_store
 from living_memory.models import RetrievalPolicyFloors, RetrievalWeights
 from living_memory.scope import scope_family
-from living_memory.storage import MemoryStore, _weights_from_row
+from living_memory.storage import (
+    DEFAULT_SESSION_RETRIEVAL_WEIGHT_PRUNE_BATCH,
+    MemoryStore,
+    _weights_from_row,
+)
 
 _WEIGHT_EPSILON = 1e-12
 
@@ -104,11 +109,102 @@ def _floor_change(store: MemoryStore, before: RetrievalWeights) -> RetrievalFloo
     )
 
 
+def stale_session_retrieval_weights(
+    store: MemoryStore,
+    *,
+    max_age_days: float | None = None,
+    limit: int | None = None,
+    now: datetime | None = None,
+) -> list[RetrievalWeights]:
+    """Preview stale node-less ``session:*`` retrieval weights in one read snapshot."""
+
+    with store.read_snapshot():
+        store.connection.execute("SELECT scope FROM nodes LIMIT 0")
+        store.connection.execute("SELECT scope, updated_at FROM retrieval_weights LIMIT 0")
+        return store.list_stale_session_retrieval_weights(
+            max_age_days=max_age_days,
+            limit=limit,
+            now=now,
+        )
+
+
+def prune_stale_session_retrieval_weights(
+    store: MemoryStore,
+    *,
+    max_age_days: float | None = None,
+    limit: int | None = None,
+    batch_size: int = DEFAULT_SESSION_RETRIEVAL_WEIGHT_PRUNE_BATCH,
+    now: datetime | None = None,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Audit or prune stale node-less ``session:*`` retrieval-weight rows.
+
+    Dry-run mode is the default and performs zero writes. Apply mode drains in
+    bounded batches using :meth:`MemoryStore.prune_stale_session_retrieval_weights`.
+    """
+
+    effective_ttl = (
+        store.config.session_retrieval_weight_ttl_days
+        if max_age_days is None
+        else float(max_age_days)
+    )
+    if not apply:
+        candidates = stale_session_retrieval_weights(
+            store, max_age_days=effective_ttl, limit=limit, now=now,
+        )
+        return {
+            "mode": "dry-run",
+            "applied": False,
+            "max_age_days": effective_ttl,
+            "affected_count": len(candidates),
+            "scopes": [item.scope for item in candidates],
+        }
+
+    step_limit = int(batch_size)
+    if step_limit < 1:
+        raise ValueError("batch_size must be positive")
+    remaining = None if limit is None else int(limit)
+    if remaining is not None and remaining < 1:
+        raise ValueError("limit must be positive")
+
+    deleted_total = 0
+    batches = 0
+    while True:
+        chunk_limit = step_limit if remaining is None else min(step_limit, remaining)
+        if chunk_limit < 1:
+            break
+        deleted = store.prune_stale_session_retrieval_weights(
+            max_age_days=effective_ttl,
+            limit=chunk_limit,
+            now=now,
+        )
+        if deleted == 0:
+            break
+        batches += 1
+        deleted_total += deleted
+        if remaining is not None:
+            remaining -= deleted
+            if remaining <= 0:
+                break
+        if deleted < chunk_limit:
+            break
+
+    return {
+        "mode": "apply",
+        "applied": True,
+        "max_age_days": effective_ttl,
+        "affected_count": deleted_total,
+        "batches": batches,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     if args.command == "reseat-floors":
         return _run_reseat_floors(args)
+    if args.command == "prune-session-weights":
+        return _run_prune_session_weights(args)
     parser.error("missing command")
     return 2
 
@@ -133,6 +229,29 @@ def _run_reseat_floors(args: Any) -> int:
         "affected_count": len(changes),
         "changes": [change.to_dict() for change in changes],
     }
+    print(json.dumps(payload, ensure_ascii=True, sort_keys=True, indent=2))
+    return 0
+
+
+def _run_prune_session_weights(args: Any) -> int:
+    try:
+        config = _resolve_config(db_path=args.db or args.sqlite_file, config_path=args.config)
+        store = (
+            MemoryStore(config)
+            if args.apply
+            else open_read_only_store(config.db_path, config=config)
+        )
+        with store:
+            result = prune_stale_session_retrieval_weights(
+                store,
+                max_age_days=args.max_age_days,
+                limit=args.limit,
+                apply=args.apply,
+            )
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        print(f"prune-session-weights: {exc}", file=sys.stderr)
+        return 2
+    payload = {"command": "prune-session-weights", **result}
     print(json.dumps(payload, ensure_ascii=True, sort_keys=True, indent=2))
     return 0
 
@@ -176,6 +295,45 @@ def _build_parser() -> ArgumentParser:
         "--apply",
         action="store_true",
         help="Write the audited before/after reseats to the SQLite store.",
+    )
+
+    prune = subcommands.add_parser(
+        "prune-session-weights",
+        help="Audit or prune stale node-less session:* retrieval-weight rows.",
+    )
+    prune.add_argument(
+        "sqlite_file",
+        nargs="?",
+        help="SQLite database file. Defaults to the configured path.",
+    )
+    prune.add_argument(
+        "--db",
+        dest="db",
+        help="SQLite database file. Overrides the optional positional path.",
+    )
+    prune.add_argument("--config", help="Optional TOML config path.")
+    prune.add_argument(
+        "--max-age-days",
+        type=float,
+        default=None,
+        help="Retention TTL in days (defaults to config; <= 0 disables pruning).",
+    )
+    prune.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Optional maximum number of rows to preview or delete.",
+    )
+    prune_mode = prune.add_mutually_exclusive_group()
+    prune_mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Audit an existing database read-only, without initialization or migration (default).",
+    )
+    prune_mode.add_argument(
+        "--apply",
+        action="store_true",
+        help="Delete eligible stale session:* retrieval-weight rows in bounded batches.",
     )
     return parser
 

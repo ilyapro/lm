@@ -389,6 +389,9 @@ class ReadOnlyAuditStore(MemoryStore):
     ) -> RetrievalWeights:
         raise RuntimeError("health audit store is read-only")
 
+    def prune_stale_session_retrieval_weights(self, *args: Any, **kwargs: Any) -> int:
+        raise RuntimeError("health audit store is read-only")
+
     def get_retrieval_weights(self, scope: str) -> RetrievalWeights:
         try:
             return super().get_retrieval_weights(scope)
