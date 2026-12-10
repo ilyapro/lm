@@ -14,6 +14,7 @@ Storage owns the additive anchor tables and transactional edge migration hooks.
 from __future__ import annotations
 
 from array import array
+from bisect import bisect_right
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -418,14 +419,19 @@ def _rank_anchors(
         return []
 
     if _np is not None:
-        # A zero-norm anchor has no direction to compare; scoring it 0.0 keeps
-        # the numpy path agreeing with cosine_similarity instead of producing
-        # nan, which would sort unpredictably.
-        scores = _np.where(
-            corpus.nonzero[indices],
-            (corpus.matrix[indices] @ query) / (corpus.safe_norms[indices] * query_norm),
-            0.0,
+        # Contiguous compact selections are already zero-copy and give the
+        # reference BLAS result. Segmented scoring avoids gathering disjoint
+        # scopes or an incremental corpus; ambiguous float32 boundaries are
+        # recomputed against the exact monolithic selection below.
+        segmented = len(corpus.ids) >= 1024 and (
+            corpus._origins is not None or not isinstance(indices, slice)
         )
+        if segmented:
+            scores = corpus._segment_scores(indices, query, query_norm)
+            if corpus._scores_ambiguous(scores, min_similarity, limit):
+                scores = corpus._dense_scores(indices, query, query_norm)
+        else:
+            scores = corpus._dense_scores(indices, query, query_norm)
         surviving = _np.flatnonzero(scores >= min_similarity)
         if surviving.size == 0:
             return []
@@ -472,15 +478,153 @@ def _rank_anchors(
     return candidates[:limit]
 
 
+_INCREMENTAL_MIN_ROWS = 1024
+_INCREMENTAL_DELTA_LIMIT = 512
+_SCORE_BOUNDARY_EPSILON = 1e-5
+
+
+@dataclass(frozen=True, slots=True)
+class _AnchorVectorBlock:
+    """Immutable appended rows; ``start`` is their overlay-linear offset."""
+
+    start: int
+    matrix: Any
+    safe_norms: Any
+    nonzero: Any
+
+
 @dataclass(frozen=True, slots=True)
 class _PreparedAnchorVectors:
-    """One width's ordered corpus, with reusable norms and scope row indices."""
+    """One width's ordered corpus, with reusable norms and scope row indices.
+
+    Large small-delta corpora retain their base arrays and map live scan-order
+    rows to base or appended blocks. ``matrix`` remains the compact matrix for
+    ordinary corpora and the immutable base matrix for incremental ones.
+    """
 
     ids: tuple[str, ...]
     matrix: Any
     safe_norms: Any
     nonzero: Any
     by_scope: dict[str, Any] = field(default_factory=dict)
+    _blocks: tuple[_AnchorVectorBlock, ...] = ()
+    _origins: Any = None
+    _tombstones: int = 0
+
+    @property
+    def _overlay_rows(self) -> int:
+        if not self._blocks:
+            return 0
+        last = self._blocks[-1]
+        return last.start + len(last.matrix)
+
+    def _physical_rows(self, indices: Any) -> Any:
+        if isinstance(indices, slice):
+            positions = _np.arange(len(self.ids), dtype=_np.intp)[indices]
+        else:
+            positions = _np.asarray(indices, dtype=_np.intp)
+        return positions if self._origins is None else self._origins[positions]
+
+    def _iter_runs(self, indices: Any) -> Any:
+        """Yield consecutive physical rows as zero-copy array views."""
+
+        physical = self._physical_rows(indices)
+        if not physical.size:
+            return
+        if physical.size == 1:
+            boundaries = (0, 1)
+        else:
+            base = physical[:-1] >= 0
+            continuous = ((physical[1:] >= 0) == base) & (
+                _np.diff(physical) == _np.where(base, 1, -1)
+            )
+            boundaries = _np.concatenate((
+                _np.asarray((0,), dtype=_np.intp),
+                _np.flatnonzero(~continuous) + 1,
+                _np.asarray((physical.size,), dtype=_np.intp),
+            ))
+        starts = tuple(block.start for block in self._blocks)
+        for first, last in zip(boundaries[:-1], boundaries[1:], strict=True):
+            offset = int(first)
+            stop = int(last)
+            while offset < stop:
+                origin = int(physical[offset])
+                run = stop - offset
+                if origin >= 0:
+                    matrix = self.matrix
+                    norms = self.safe_norms
+                    nonzero = self.nonzero
+                    row = origin
+                else:
+                    linear = -origin - 1
+                    block = self._blocks[bisect_right(starts, linear) - 1]
+                    row = linear - block.start
+                    run = min(run, len(block.matrix) - row)
+                    matrix = block.matrix
+                    norms = block.safe_norms
+                    nonzero = block.nonzero
+                yield offset, matrix[row:row + run], norms[row:row + run], nonzero[row:row + run]
+                offset += run
+
+    def _dense_selection(self, indices: Any) -> tuple[Any, Any, Any]:
+        if self._origins is None:
+            return self.matrix[indices], self.safe_norms[indices], self.nonzero[indices]
+        count = len(range(len(self.ids))[indices]) if isinstance(indices, slice) else len(indices)
+        width = self.matrix.shape[1]
+        matrix = _np.empty((count, width), dtype="<f4")
+        norms = _np.empty(count, dtype="<f4")
+        nonzero = _np.empty(count, dtype=bool)
+        for offset, rows, row_norms, row_nonzero in self._iter_runs(indices):
+            stop = offset + len(rows)
+            matrix[offset:stop] = rows
+            norms[offset:stop] = row_norms
+            nonzero[offset:stop] = row_nonzero
+        return matrix, norms, nonzero
+
+    def _dense_scores(self, indices: Any, query: Any, query_norm: float) -> Any:
+        matrix, norms, nonzero = self._dense_selection(indices)
+        return _np.where(nonzero, (matrix @ query) / (norms * query_norm), 0.0)
+
+    def _segment_scores(self, indices: Any, query: Any, query_norm: float) -> Any:
+        count = len(range(len(self.ids))[indices]) if isinstance(indices, slice) else len(indices)
+        scores = _np.empty(count, dtype="<f4")
+        for offset, rows, norms, nonzero in self._iter_runs(indices):
+            stop = offset + len(rows)
+            scores[offset:stop] = _np.where(
+                nonzero, (rows @ query) / (norms * query_norm), 0.0,
+            )
+        return scores
+
+    @staticmethod
+    def _scores_ambiguous(scores: Any, min_similarity: float, limit: int) -> bool:
+        """Whether segmentation could affect admission, membership or ties."""
+
+        if _np.any(_np.abs(scores - min_similarity) <= _SCORE_BOUNDARY_EPSILON):
+            return True
+        surviving = _np.flatnonzero(scores >= min_similarity)
+        if not surviving.size:
+            return False
+        kept = surviving
+        if surviving.size > limit:
+            kept = surviving[_np.argpartition(-scores[surviving], limit - 1)[:limit]]
+            cutoff = scores[kept].min()
+            near_cutoff = _np.abs(scores[surviving] - cutoff) <= _SCORE_BOUNDARY_EPSILON
+            if _np.count_nonzero(near_cutoff) > _np.count_nonzero(
+                _np.abs(scores[kept] - cutoff) <= _SCORE_BOUNDARY_EPSILON
+            ):
+                return True
+        ordered = _np.sort(scores[kept])
+        return bool(ordered.size > 1 and _np.any(
+            _np.diff(ordered) <= _SCORE_BOUNDARY_EPSILON
+        ))
+
+    def _compact(self) -> _PreparedAnchorVectors:
+        """Materialize live rows only when the bounded overlay needs rebuilding."""
+
+        if self._origins is None:
+            return self
+        matrix, norms, nonzero = self._dense_selection(slice(None))
+        return _PreparedAnchorVectors(self.ids, matrix, norms, nonzero, self.by_scope)
 
     def extend(
         self, prepared: _PreparedAnchorVectors, layout: Sequence[tuple[str, str]],
@@ -492,7 +636,11 @@ class _PreparedAnchorVectors:
         if (
             _np is not None
             and self.ids
+            and len(self.ids) >= _INCREMENTAL_MIN_ROWS
+            and prepared._origins is None
             and len(prepared.ids) <= 64
+            and self._overlay_rows + len(prepared.ids) < _INCREMENTAL_DELTA_LIMIT
+            and self._tombstones < _INCREMENTAL_DELTA_LIMIT
             and len(self.ids) + len(prepared.ids) == len(layout)
         ):
             new_map = {anchor_id: index for index, anchor_id in enumerate(prepared.ids)}
@@ -507,26 +655,30 @@ class _PreparedAnchorVectors:
                 for idx in self.by_scope.get(scope, ())
             ):
                 total = len(layout)
-                matrix = _np.empty((total, prepared.matrix.shape[1]), dtype="<f4")
-                norms = _np.empty(total, dtype="<f4")
-                nonzero = _np.empty(total, dtype=bool)
+                old_origins = (
+                    _np.arange(len(self.ids), dtype=_np.intp)
+                    if self._origins is None else self._origins
+                )
+                origins = _np.empty(total, dtype=_np.intp)
+                overlay_start = self._overlay_rows
                 src = 0
                 dst = 0
                 for pos, prep_idx, _scope in inserts:
                     chunk = pos - dst
                     if chunk:
-                        matrix[dst:pos] = self.matrix[src:src + chunk]
-                        norms[dst:pos] = self.safe_norms[src:src + chunk]
-                        nonzero[dst:pos] = self.nonzero[src:src + chunk]
+                        origins[dst:pos] = old_origins[src:src + chunk]
                         src += chunk
-                    matrix[pos] = prepared.matrix[prep_idx]
-                    norms[pos] = prepared.safe_norms[prep_idx]
-                    nonzero[pos] = prepared.nonzero[prep_idx]
+                    origins[pos] = -(overlay_start + prep_idx) - 1
                     dst = pos + 1
                 if src < len(self.ids):
-                    matrix[dst:] = self.matrix[src:]
-                    norms[dst:] = self.safe_norms[src:]
-                    nonzero[dst:] = self.nonzero[src:]
+                    origins[dst:] = old_origins[src:]
+                blocks = self._blocks + (_AnchorVectorBlock(
+                    overlay_start, prepared.matrix, prepared.safe_norms, prepared.nonzero,
+                ),)
+                ids_list = list(self.ids)
+                for pos, prep_idx, _scope in reversed(inserts):
+                    ids_list.insert(pos, prepared.ids[prep_idx])
+                ids = tuple(ids_list)
                 ins_pos = _np.asarray([pos for pos, _, _ in inserts], dtype=_np.intp)
                 old_thresholds = ins_pos - _np.arange(len(inserts), dtype=_np.intp)
                 first_threshold = int(old_thresholds[0])
@@ -548,9 +700,12 @@ class _PreparedAnchorVectors:
                 for scope, added in ins_by_scope.items():
                     by_scope[scope] = _np.asarray(added, dtype=_np.intp)
                 return _PreparedAnchorVectors(
-                    tuple(anchor_id for anchor_id, _scope in layout),
-                    matrix, norms, nonzero, by_scope,
+                    ids, self.matrix, self.safe_norms, self.nonzero, by_scope,
+                    blocks, origins, self._tombstones,
                 )
+        if _np is not None and (self._origins is not None or prepared._origins is not None):
+            self = self._compact()
+            prepared = prepared._compact()
         available = set(self.ids) | set(prepared.ids)
         rows = [(anchor_id, scope) for anchor_id, scope in layout if anchor_id in available]
         ids = tuple(anchor_id for anchor_id, _scope in rows)
@@ -607,6 +762,21 @@ class _PreparedAnchorVectors:
                 if kept.size:
                     by_scope[scope] = new_pos[kept]
             ids = tuple(anchor_id for anchor_id in self.ids if anchor_id not in removed)
+            if (
+                len(self.ids) >= _INCREMENTAL_MIN_ROWS
+                and len(removed_positions) <= 64
+                and self._tombstones + len(removed_positions) < _INCREMENTAL_DELTA_LIMIT
+            ):
+                origins = (
+                    _np.arange(len(self.ids), dtype=_np.intp)
+                    if self._origins is None else self._origins
+                )
+                return _PreparedAnchorVectors(
+                    ids, self.matrix, self.safe_norms, self.nonzero, by_scope,
+                    self._blocks, origins[mask], self._tombstones + len(removed_positions),
+                )
+            if self._origins is not None:
+                self = self._compact()
             return _PreparedAnchorVectors(
                 ids,
                 self.matrix[mask],
@@ -629,8 +799,8 @@ class _PreparedAnchorVectors:
     def select(self, scopes: Sequence[str] | None) -> Any:
         """Select query scopes in plan order, using a view when contiguous.
 
-        Disjoint rows need a temporary gather to preserve the exact matmul
-        shape. Separate scope matmuls can round differently at thresholds.
+        Large disjoint selections are scored as contiguous physical runs. Small
+        compact selections retain the monolithic gather and exact matmul shape.
         No selected matrix is retained alongside the prepared corpus.
         """
 
