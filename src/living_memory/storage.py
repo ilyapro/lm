@@ -3252,7 +3252,7 @@ class MemoryStore:
         plan: ScopePlan | None,
         use_fast_decode: bool,
     ) -> dict[str, list[Connection]]:
-        """Preserve the type-index reader's per-chunk order with new indexes."""
+        """Stream the legacy type-index plan independently of weight indexes."""
         result: dict[str, list[Connection]] = {node_id: [] for node_id in ids}
         remaining = len(ids)
         seen: set[str] = set()
@@ -3270,17 +3270,26 @@ class MemoryStore:
         semantic_sql = semantic_relation_sql()
         for i in range(0, len(ids), 400):
             chunk = ids[i : i + 400]
-            chunk_set = set(chunk)
-            placeholders = ",".join("?" for _ in chunk)
-            sql = (
-                f"SELECT {_RECALL_CONNECTION_COLUMNS}, {weight} AS checked_weight, rowid AS recall_rowid"
-                f" FROM connections WHERE (source_id IN ({placeholders}) OR target_id IN ({placeholders}))"
-                f"{extra_src} AND {semantic_sql}{admission} ORDER BY checked_weight DESC, created_at DESC"
-            )
-            params = (*chunk, *chunk, *scopes, *scopes)
-            entries: dict[str, list[tuple[Any, ...]]] = {
-                node_id: [] for node_id in ids if len(result[node_id]) < limit
-            }
+            values = ",".join("(?)" for _ in chunk)
+            sql = f"""
+                WITH requested(id) AS (VALUES {values}),
+                source_rows AS (
+                    SELECT {_RECALL_CONNECTION_COLUMNS}, {weight} AS checked_weight
+                    FROM connections INDEXED BY idx_connections_source_type
+                    WHERE source_id IN (SELECT id FROM requested)
+                    {extra_src} AND {semantic_sql}{admission}
+                ),
+                target_rows AS (
+                    SELECT {_RECALL_CONNECTION_COLUMNS}, {weight} AS checked_weight
+                    FROM connections INDEXED BY idx_connections_target_type
+                    WHERE target_id IN (SELECT id FROM requested)
+                    AND source_id NOT IN (SELECT id FROM requested)
+                    {extra_src} AND {semantic_sql}{admission}
+                )
+                SELECT * FROM source_rows UNION ALL SELECT * FROM target_rows
+                ORDER BY checked_weight DESC, created_at DESC
+            """
+            params = (*chunk, *scopes, *scopes, *scopes, *scopes)
             cursor = self._conn.cursor()
             if use_fast_decode:
                 cursor.row_factory = None
@@ -3288,65 +3297,50 @@ class MemoryStore:
             try:
                 for row in cursor:
                     if use_fast_decode:
-                        conn_id, source_id, target_id, conn_type = row[:4]
-                        created_at, checked_weight = row[6], row[8]
+                        (
+                            conn_id, source_id, target_id, conn_type, _raw_weight,
+                            raw_metadata, created_at, updated_at, checked_weight,
+                        ) = row
                     else:
                         conn_id = row["id"]
                         source_id = row["source_id"]
                         target_id = row["target_id"]
                         conn_type = row["type"]
+                        raw_metadata = row["metadata"]
                         created_at = row["created_at"]
+                        updated_at = row["updated_at"]
                         checked_weight = row["checked_weight"]
                     if checked_weight is None or (source_only and checked_weight <= 0):
                         break
                     if conn_id in seen:
                         continue
-                    in_source_pass = source_id in chunk_set
-                    entry = (
-                        checked_weight, created_at,
-                        0 if in_source_pass else 1,
-                        source_id if in_source_pass else target_id,
-                        conn_type,
-                        row[9] if use_fast_decode else row["recall_rowid"],
-                        row,
-                    )
-                    if source_id in entries:
-                        entries[source_id].append(entry)
-                    if target_id != source_id and target_id in entries:
-                        entries[target_id].append(entry)
+                    src_list = result.get(source_id)
+                    take_src = src_list is not None and len(src_list) < limit
+                    if target_id == source_id:
+                        take_tgt = False
+                        tgt_list = None
+                    else:
+                        tgt_list = result.get(target_id)
+                        take_tgt = tgt_list is not None and len(tgt_list) < limit
+                    if not take_src and not take_tgt:
+                        continue
+                    connection = self._decode_recall_connection(
+                        conn_id, source_id, target_id, conn_type,
+                        raw_metadata, created_at, updated_at, checked_weight, meta_cache,
+                    ) if use_fast_decode else _connection_from_row(row)
+                    seen.add(connection.id)
+                    if take_src:
+                        src_list.append(connection)
+                        if len(src_list) == limit:
+                            remaining -= 1
+                    if take_tgt:
+                        tgt_list.append(connection)
+                        if len(tgt_list) == limit:
+                            remaining -= 1
+                    if remaining == 0:
+                        return result
             finally:
                 cursor.close()
-            chunk_seen: set[str] = set()
-            conn_cache: dict[str, Connection] = {}
-            for node_id, node_entries in entries.items():
-                if any(
-                    (left[0], left[1]) == (right[0], right[1])
-                    for left, right in zip(node_entries, node_entries[1:])
-                ):
-                    node_entries.sort(key=lambda item: item[2:6])
-                    node_entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
-                need = limit - len(result[node_id])
-                for _cw, _ca, _pass, _endpoint, _type, _rowid, row in node_entries[:need]:
-                    if use_fast_decode:
-                        conn_id, source_id, target_id, conn_type = row[:4]
-                        raw_metadata, created_at, updated_at, checked_weight = row[5:9]
-                        connection = self._decode_recall_connection(
-                            conn_id, source_id, target_id, conn_type,
-                            raw_metadata, created_at, updated_at, checked_weight,
-                            meta_cache, conn_cache,
-                        )
-                    else:
-                        conn_id = row["id"]
-                        connection = conn_cache.get(conn_id)
-                        if connection is None:
-                            connection = conn_cache[conn_id] = _connection_from_row(row)
-                    result[node_id].append(connection)
-                    chunk_seen.add(connection.id)
-                if len(result[node_id]) == limit:
-                    remaining -= 1
-            seen.update(chunk_seen)
-            if remaining == 0:
-                return result
         return result
 
     def list_recall_connections(
@@ -3515,54 +3509,56 @@ class MemoryStore:
 
                 if lo:
                     lo_set = set(lo)
-                    lph = ",".join("?" for _ in lo)
-                    sql_lo = (
-                        f"SELECT rowid, {_RECALL_CONNECTION_COLUMNS}, {weight} AS checked_weight"
-                        f" FROM connections WHERE (source_id IN ({lph}) OR target_id IN ({lph}))"
-                        f"{extra_src} AND {semantic_sql}{adm_bulk} ORDER BY checked_weight DESC, created_at DESC"
-                    )
-                    lo_rows: dict[str, list[tuple[Any, ...]]] = {u: [] for u in lo}
-                    cursor.execute(sql_lo, (*lo, *lo, *scopes, *scopes))
-                    for row in cursor:
-                        cw = row[9]
+                    values = ",".join("(?)" for _ in lo)
+                    sql_lo = f"""
+                        WITH requested(id) AS (VALUES {values}),
+                        source_rows AS (
+                            SELECT {_RECALL_CONNECTION_COLUMNS}, {weight} AS checked_weight
+                            FROM connections INDEXED BY idx_connections_source_type
+                            WHERE source_id IN (SELECT id FROM requested)
+                            {extra_src} AND {semantic_sql}{adm_bulk}
+                        ),
+                        target_rows AS (
+                            SELECT {_RECALL_CONNECTION_COLUMNS}, {weight} AS checked_weight
+                            FROM connections INDEXED BY idx_connections_target_type
+                            WHERE target_id IN (SELECT id FROM requested)
+                            AND source_id NOT IN (SELECT id FROM requested)
+                            {extra_src} AND {semantic_sql}{adm_bulk}
+                        )
+                        SELECT * FROM source_rows UNION ALL SELECT * FROM target_rows
+                        ORDER BY checked_weight DESC, created_at DESC
+                    """
+                    cursor.execute(sql_lo, (*lo, *scopes, *scopes, *scopes, *scopes))
+                    for (
+                        cid, src, tgt, ctype, _rw, rmeta, ca, ua, cw,
+                    ) in cursor:
                         if cw is None or (source_only and cw <= 0):
                             break
-                        cid, src, tgt = row[1], row[2], row[3]
                         if cid in seen:
                             continue
-                        if src in lo_set:
-                            lo_rows[src].append(row)
-                        if tgt in lo_set and tgt != src:
-                            lo_rows[tgt].append(row)
-
-                    for u, rows in lo_rows.items():
-                        if not rows:
+                        src_list = result.get(src) if src in lo_set else None
+                        take_src = src_list is not None and len(src_list) < limit
+                        if tgt == src:
+                            take_tgt = False
+                            tgt_list = None
+                        else:
+                            tgt_list = result.get(tgt) if tgt in lo_set else None
+                            take_tgt = tgt_list is not None and len(tgt_list) < limit
+                        if not take_src and not take_tgt:
                             continue
-                        if any(
-                            (left[9], left[7]) == (right[9], right[7])
-                            for left, right in pairwise(rows)
-                        ):
-                            rows.sort(
-                                key=lambda r: (
-                                    0 if r[2] in chunk_set else 1,
-                                    r[2] if r[2] in chunk_set else r[3],
-                                    r[4],
-                                    r[0],
-                                )
-                            )
-                            rows.sort(key=lambda r: (r[9], r[7]), reverse=True)
-                        need = limit - len(result[u])
-                        u_list = result[u]
-                        for row in rows[:need]:
-                            _rid, cid, src, tgt, ctype, _rw, rmeta, ca, ua, cw = row
-                            connection = self._decode_recall_connection(
-                                cid, src, tgt, ctype, rmeta, ca, ua, cw,
-                                meta_cache, conn_cache,
-                            )
-                            u_list.append(connection)
-                            chunk_seen.add(connection.id)
-                        if len(u_list) == limit:
-                            remaining -= 1
+                        connection = self._decode_recall_connection(
+                            cid, src, tgt, ctype, rmeta, ca, ua, cw,
+                            meta_cache, conn_cache,
+                        )
+                        chunk_seen.add(connection.id)
+                        if take_src:
+                            src_list.append(connection)
+                            if len(src_list) == limit:
+                                remaining -= 1
+                        if take_tgt:
+                            tgt_list.append(connection)
+                            if len(tgt_list) == limit:
+                                remaining -= 1
 
                 seen.update(chunk_seen)
                 if remaining == 0:

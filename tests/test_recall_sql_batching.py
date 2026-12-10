@@ -50,7 +50,13 @@ def _count_sql(store: MemoryStore) -> Counter[str]:
 
     def trace(sql: str) -> None:
         normalized = " ".join(sql.split())
-        if "FROM connections WHERE (source_id IN" in normalized:
+        if (
+            "FROM connections WHERE (source_id IN" in normalized
+            or (
+                normalized.startswith("WITH requested")
+                and "FROM connections INDEXED BY idx_connections_source_type" in normalized
+            )
+        ):
             counts["connections"] += 1
         if "FROM retrieval_weights" in normalized and normalized.startswith("SELECT "):
             counts["weights"] += 1
