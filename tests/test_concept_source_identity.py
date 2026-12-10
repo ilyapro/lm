@@ -75,8 +75,9 @@ def test_repeated_digest_is_independent_but_its_pass_keeps_its_owner_after_teach
     assert set(second.source_traces) == {reflected.id, fresh.id}
     c.memory_teach(store, a.id, CORRECTION)
     before_repeat = {node.id for node in active(store)}
-    (repeated, created), = materialize(store, [reflected, fresh])
-    assert not created and repeated.id == second.id
+    assert materialize(store, [reflected, fresh]) == []
+    repeated = store.get_node(second.id)
+    assert repeated is not None
     assert {node.id for node in active(store)} == before_repeat
     assert set(repeated.source_traces) == {reflected.id, fresh.id}
     assert CORRECTION in store.get_node(original.id).content
@@ -171,13 +172,13 @@ def test_overlapping_owners_are_never_collapsed_or_given_each_others_sources(sto
                                          "source_traces": [b.id, extra.id]})
     independent = trace(store, "Deploy release checks the signed manifest.")
     outputs = materialize(store, [a, b, extra, independent])
-    assert len(outputs) == 3
+    assert {node.id for node, created in outputs if not created} == {right.id}
     assert set(store.get_node(left.id).source_traces) == {a.id, b.id}
     assert set(store.get_node(right.id).source_traces) == {b.id, extra.id}
     new = next(node for node, created in outputs if created)
     assert new.source_traces == [independent.id]
     again = materialize(store, [a, b, extra, independent])
-    assert not any(created for _, created in again)
+    assert again == []
     assert {node.id for node in active(store)} == {left.id, right.id, new.id}
 
 

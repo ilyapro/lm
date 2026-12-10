@@ -132,10 +132,18 @@ def test_existing_cluster_renders_only_its_current_source_union(store, monkeypat
         return render(members, **kwargs)
 
     monkeypatch.setattr(c, "_synthesize_digest", observe)
-    (updated, created), = c._materialize_cluster(store, group, min_cluster_size=1)
+    assert c._materialize_cluster(store, group, min_cluster_size=1) == []
+    assert rendered == []
+
+    extra = store.append_trace(
+        "Harbor crane records the final ballast log.",
+        {"scope": "project:harbor", "agent": "engineer"},
+    )
+    group_with_new = c._TraceCluster("project:harbor", [*traces[:2], extra], Counter({"harbor": 3}))
+    (updated, created), = c._materialize_cluster(store, group_with_new, min_cluster_size=1)
     assert not created and updated.id == concept.id
-    assert set(updated.source_traces) == {trace.id for trace in traces}
-    assert rendered == [{trace.id for trace in traces}]
+    assert set(updated.source_traces) == {trace.id for trace in [*traces, extra]}
+    assert rendered == [{trace.id for trace in [*traces, extra]}]
 
 
 def test_shared_leaves_prepare_once_and_diamond_consumes_updated_concepts(store, monkeypatch):
@@ -225,5 +233,7 @@ def test_overlapping_owners_share_text_preparation_only_within_one_operation(sto
         best = (max(group, key=lambda member: (c._trace_quality(member), member.id))
                 if materializer == "cluster" else c._highest_confidence_source(group))
         assert current.content == c._synthesize_digest(group, best=best, prepared_sources=prepare(group))
+    for owner in owners:
+        store.update_node(owner.id, content=f"Harbor owner {owner.id} awaiting re-materialization.")
     materialize()
     assert prepared == {member.id: 2 for member in members}
