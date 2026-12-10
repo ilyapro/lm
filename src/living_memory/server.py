@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from functools import wraps
 import inspect
 from pathlib import Path
-from threading import RLock, Timer
+from threading import Event, RLock, Thread, Timer
 from types import CodeType, FunctionType, ModuleType
 from typing import Annotated, Any, Literal
 from uuid import uuid4
@@ -81,7 +81,7 @@ from living_memory import retrieval as retrieval_module
 from living_memory.retrieval import MemoryRecallService, RecallResult
 from living_memory.scope import ScopePlan, normalize_scope, resolve_scope
 from living_memory.score_gate import QueryRelevance
-from living_memory.embeddings import LocalEmbeddingModel
+from living_memory.embeddings import _HASH_BACKENDS
 from living_memory.feedback import (
     ExplicitMark,
     apply_explicit_marks,
@@ -249,6 +249,32 @@ def _track_latency(tool_name: str) -> Any:
     return decorator
 
 
+def _start_background_embedder_warmup(embedder: Any) -> tuple[Event, Thread | None]:
+    """Warm the shared embedder on a daemon thread unless a hash backend is active."""
+
+    done = Event()
+    warmup = getattr(embedder, "warmup", None)
+    backend = getattr(embedder, "_backend", None)
+    if not callable(warmup) or (isinstance(backend, str) and backend.lower() in _HASH_BACKENDS):
+        done.set()
+        return done, None
+
+    def _run_warmup() -> None:
+        try:
+            warmup()
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "background embedding warmup failed",
+                exc_info=True,
+            )
+        finally:
+            done.set()
+
+    thread = Thread(target=_run_warmup, name="lm-embedder-warmup", daemon=True)
+    thread.start()
+    return done, thread
+
+
 def create_mcp_server(
     db_path: str | Path | None = None,
     *,
@@ -277,8 +303,6 @@ def create_mcp_server(
             default_scope=default_scope,
         )
     )
-    # Pre-warm the embedding model so the first query does not pay the cold-start cost.
-    LocalEmbeddingModel(model_name=store.config.embedding_model).warmup()
     mcp_cls = mcp_factory or _load_fastmcp()
     factory_kwargs: dict[str, Any] = {
         # Initialization has no current-work identity. Maps accompany recalls.
@@ -328,6 +352,9 @@ def create_mcp_server(
     )
     if mcp_factory is None:
         install_persistent_http_sessions(mcp, store=store, runtime_lock=runtime_lock)
+    warmup_done, warmup_thread = _start_background_embedder_warmup(recall_service.embedder)
+    _attach(mcp, "embedder_warmup_done", warmup_done)
+    _attach(mcp, "embedder_warmup_thread", warmup_thread)
     return mcp
 
 
@@ -979,6 +1006,20 @@ def create_http_app(
     )
 
 
+def _supports_keyword_arg(func: Any, name: str) -> bool:
+    try:
+        signature = inspect.signature(func)
+    except (TypeError, ValueError):
+        return False
+    params = signature.parameters
+    if name in params:
+        return params[name].kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    return any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+
+
 def run_server(
     db_path: str | Path | None = None,
     *,
@@ -996,10 +1037,13 @@ def run_server(
         default_scope=default_scope,
         auth_token=os.environ.get("LM_AUTH_TOKEN"),
     )
+    run_kwargs: dict[str, Any] = {}
+    if _supports_keyword_arg(mcp.run, "show_banner"):
+        run_kwargs["show_banner"] = False
     if transport == "stdio":
-        mcp.run()
+        mcp.run(**run_kwargs)
         return
-    run_kwargs: dict[str, Any] = {"transport": transport, "host": host, "port": port}
+    run_kwargs.update({"transport": transport, "host": host, "port": port})
     tls_config = _tls_uvicorn_config(tls_cert, tls_key)
     if tls_config is not None:
         run_kwargs["uvicorn_config"] = tls_config
