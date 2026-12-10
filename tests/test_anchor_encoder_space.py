@@ -254,7 +254,9 @@ def test_historical_index_reads_and_nominees_match_full_scan(tmp_path, monkeypat
             for service, expected in ((warm, processed), (reference, admitted)):
                 scans.clear()
                 tokens.clear()
-                result = service.memory_recall("pattern", scope=scope, log_access=False, log_event=False)
+                result = service.memory_recall(
+                    "pattern", scope=scope, repair_pending=False, log_access=False, log_event=False,
+                )
                 assert len(scans) == len(tokens) == expected
                 if service is warm:
                     actual = result
@@ -271,7 +273,7 @@ def test_historical_index_reads_and_nominees_match_full_scan(tmp_path, monkeypat
         with monkeypatch.context() as failure:
             failure.setattr(reader, "iter_foreign_anchor_queries", interrupted)
             with pytest.raises(sqlite3.OperationalError, match="interrupted scope scan"):
-                warm.memory_recall("pattern", log_access=False, log_event=False)
+                warm.memory_recall("pattern", repair_pending=False, log_access=False, log_event=False)
         check(None, 6, 12)
         insert(12, "active", "global")
         check(None, 0, 12)

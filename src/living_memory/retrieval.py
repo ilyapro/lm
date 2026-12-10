@@ -151,6 +151,7 @@ VECTOR_MATCH_THRESHOLD = 0.08
 GRAPH_SEED_LIMIT = 50
 MAX_NEIGHBORS_PER_NODE = 200
 LAZY_CHUNK_NODE_LIMIT = 16
+LAZY_ANCHOR_LIMIT = 32
 LAZY_CHUNK_PLAN_LIMIT = 128
 LEGACY_PASSAGE_MAX_CHARS = 32_768
 LEGACY_PASSAGE_MAX_CHUNKS = 32
@@ -384,6 +385,8 @@ class _AnchorTextCache:
     encoder: str
     scoped_revisions: bool
     by_scope: dict[str, tuple[int | tuple[int, int], _AnchorTextIndex]] = field(default_factory=dict)
+    empty_scopes: dict[str, int | tuple[int, int]] = field(default_factory=dict)
+    empty_all: int | None = None
     checked_at: tuple[int, int] | None = None
     checked_scopes: tuple[str, ...] | None = None
 
@@ -394,21 +397,42 @@ class _AnchorTextCache:
             requested = self.by_scope if scopes is None else scopes
             return [self.by_scope[s][1] for s in requested if s in self.by_scope]
 
+        all_identity = store.foreign_anchor_text_revision(self.encoder) if self.scoped_revisions else None
+        if all_identity is not None and self.empty_all == all_identity:
+            self.checked_at = corpus
+            self.checked_scopes = None
+            return []
+        self.empty_all = None
+
         requested = store.live_anchor_scopes() if scopes is None else scopes
-        selected = {}
+        selected: dict[str, tuple[int | tuple[int, int], _AnchorTextIndex]] = {}
+        empty: dict[str, int | tuple[int, int]] = {}
         for scope in requested:
             identity = store.foreign_anchor_text_revision(self.encoder, scope) if self.scoped_revisions else corpus
+            if self.empty_scopes.get(scope) == identity:
+                empty[scope] = identity
+                continue
             entry = self.by_scope.get(scope)
             if entry is None or entry[0] != identity:
                 entry = (identity, _AnchorTextIndex(store.iter_foreign_anchor_queries(self.encoder, (scope,))))
             if entry[1].texts:
                 selected[scope] = entry
+            else:
+                empty[scope] = identity
         if scopes is None:
             self.by_scope = selected
+            if not selected and all_identity is not None:
+                self.empty_scopes.clear()
+                self.empty_all = all_identity
+            else:
+                self.empty_scopes = empty
         else:
             for scope in scopes:
-                if scope not in selected:
+                if scope in selected:
+                    self.empty_scopes.pop(scope, None)
+                else:
                     self.by_scope.pop(scope, None)
+                    self.empty_scopes[scope] = empty[scope]
             self.by_scope.update(selected)
         self.checked_at = corpus
         self.checked_scopes = scopes
@@ -565,6 +589,12 @@ class MemoryRecallService:
         self._complete_chunk_plans: OrderedDict[
             tuple[str | None, ...], tuple[str | None, tuple[int, ...]]
         ] = OrderedDict()
+        self._pending_anchor_positions: OrderedDict[
+            tuple[str, tuple[str | None, ...]], str
+        ] = OrderedDict()
+        self._complete_anchor_plans: OrderedDict[
+            tuple[str | None, ...], tuple[str, tuple[int, ...]]
+        ] = OrderedDict()
 
     def prepare_query(self, query: str, *, max_results: int = 10) -> _PreparedQuery:
         """Encode immutable input through the shared encoder, without store access."""
@@ -596,6 +626,15 @@ class MemoryRecallService:
         else:
             indexes = [_AnchorTextIndex(self.store.iter_foreign_anchor_queries(encoder, scopes))]
         if sum(len(index.texts) for index in indexes) <= ANCHOR_MATCH_LIMIT:
+            if self._unlabelled_vectors is not None and (
+                (not indexes and (scopes is None or (
+                    isinstance(source, _AnchorVectorCache)
+                    and self._anchor_text_cache is not None
+                    and self._anchor_text_cache.empty_all is not None
+                )))
+                or self.store.unlabelled_anchor_vector_revision() != self._unlabelled_vectors.revision
+            ):
+                self._unlabelled_vectors = None
             return {key: text for index in indexes for key, text in index.texts.items()}
 
         # Neither a lexical hit nor a historical cosine contributes a score.
@@ -623,10 +662,81 @@ class MemoryRecallService:
         texts = ChainMap(*(index.texts for index in indexes))
         return {anchor_id: texts[anchor_id] for anchor_id in candidates if anchor_id in texts}
 
+    def _encode_anchor_batch(
+        self,
+        items: Sequence[tuple[str, str]],
+        encoder: str,
+        *,
+        query: _PreparedQuery | None = None,
+        expected_width: int | None = None,
+        guard: Callable[[], AbstractContextManager[Any]] = nullcontext,
+        persist: bool = False,
+        label: str = "historical",
+    ) -> tuple[dict[str, Sequence[float]], set[str]]:
+        """Resolve, encode outside ``guard``, cache, and optionally persist anchor vectors."""
+        if not items:
+            return {}, set()
+        unique_texts = list(dict.fromkeys(text for _, text in items))
+        vectors: dict[str, Sequence[float]] = {}
+        with guard():
+            for text in unique_texts:
+                if query is not None and query.embedding and text == query.text:
+                    vectors[text] = EncodedVector(query.embedding, encoder)
+                elif (encoder, text) in self._anchor_encodings:
+                    cached = self._anchor_encodings[encoder, text]
+                    if expected_width is None or len(cached) == expected_width:
+                        vectors[text] = cached
+                        self._anchor_encodings.move_to_end((encoder, text))
+        missing = [text for text in unique_texts if text not in vectors]
+        encoded: list[tuple[str, Sequence[float]]] = []
+        if missing:
+            batch = getattr(self.embedder, "embed_batch", None)
+            try:
+                fresh = batch(missing) if batch else [self.embedder.embed(text) for text in missing]
+                encoded = list(zip(missing, fresh, strict=True))
+            except Exception as error:
+                logging.getLogger(__name__).warning(
+                    "%s anchor encoding deferred for %d questions (%s)",
+                    label, len(missing), type(error).__name__,
+                )
+        persisted: set[str] = set()
+        if encoded or (persist and vectors):
+            with guard():
+                for text, vector in encoded:
+                    if (isinstance(vector, EncodedVector) and vector.encoder_id == encoder
+                            and len(vector) > 0
+                            and (expected_width is None or len(vector) == expected_width)):
+                        vectors[text] = vector
+                        self._anchor_encodings[encoder, text] = vector
+                while len(self._anchor_encodings) > 256:
+                    self._anchor_encodings.popitem(last=False)
+                if persist:
+                    updates = [
+                        (anchor_id, text, vectors[text])
+                        for anchor_id, text in items
+                        if text in vectors
+                        and isinstance(vectors[text], EncodedVector)
+                        and vectors[text].encoder_id == encoder
+                        and len(vectors[text]) > 0
+                        and (expected_width is None or len(vectors[text]) == expected_width)
+                    ]
+                    if updates:
+                        try:
+                            persisted = self.store.refresh_query_anchor_embeddings(
+                                updates, encoder_id=encoder,
+                            )
+                        except Exception as error:
+                            logging.getLogger(__name__).warning(
+                                "%s anchor persistence deferred for %d anchors (%s)",
+                                label, len(updates), type(error).__name__,
+                            )
+        return vectors, persisted
+
     def prepare_anchor_history(
         self, query: _PreparedQuery, *, scope: str | None, ambient_context: dict[str, Any] | None,
         depth: int | str | None = 1, for_annotation: bool = False,
         guard: Callable[[], AbstractContextManager[Any]] = nullcontext,
+        repair_pending: bool = False,
     ) -> _PreparedQuery:
         """Re-score a bounded set of historical questions before response selection."""
         encoder = query.encoder_id
@@ -651,34 +761,19 @@ class MemoryRecallService:
                     raise
                 # Query-relative demotion is optional, including its historical read.
                 return replace(query, historical_scores={})
-            vectors = {}
-            for text in dict.fromkeys(texts.values()):
-                if text == query.text:
-                    vectors[text] = query.embedding
-                elif (encoder, text) in self._anchor_encodings:
-                    vectors[text] = self._anchor_encodings[encoder, text]
-                    self._anchor_encodings.move_to_end((encoder, text))
-        missing = [text for text in dict.fromkeys(texts.values()) if text not in vectors]
-        if missing:
-            batch = getattr(self.embedder, "embed_batch", None)
-            try:
-                fresh = batch(missing) if batch else [self.embedder.embed(text) for text in missing]
-                encoded = list(zip(missing, fresh, strict=True))
-            except Exception as error:
-                logging.getLogger(__name__).warning(
-                    "historical anchor encoding deferred for %d questions (%s)", len(missing), type(error).__name__,
-                )
-                encoded = []
-            with guard():
-                for text, vector in encoded:
-                    if (isinstance(vector, EncodedVector) and vector.encoder_id == encoder
-                            and len(vector) == len(query.embedding)):
-                        vectors[text] = vector
-                        self._anchor_encodings[encoder, text] = vector
-                while len(self._anchor_encodings) > 256:
-                    self._anchor_encodings.popitem(last=False)
+        if not texts:
+            return replace(query, historical_scores={})
+        vectors, persisted = self._encode_anchor_batch(
+            list(texts.items()),
+            encoder,
+            query=query,
+            expected_width=len(query.embedding),
+            guard=guard,
+            persist=repair_pending,
+            label="historical",
+        )
         scores = {key: (text, cosine_similarity(query.embedding, vectors[text]))
-                  for key, text in texts.items() if text in vectors}
+                  for key, text in texts.items() if text in vectors and key not in persisted}
         return replace(query, historical_scores=scores)
 
     def memory_recall(
@@ -743,7 +838,6 @@ class MemoryRecallService:
             return
 
         prepared = query if isinstance(query, _PreparedQuery) else self.prepare_query(query)
-        prepared = self.prepare_anchor_history(prepared, scope=scope, ambient_context=ambient_context, depth=depth)
         query = prepared.text
         if not query:
             yield []
@@ -751,6 +845,11 @@ class MemoryRecallService:
 
         if repair_pending:
             self.refresh_pending_chunks(scope=scope, ambient_context=ambient_context, query=prepared)
+            self.refresh_pending_anchors(scope=scope, ambient_context=ambient_context, query=prepared)
+        prepared = self.prepare_anchor_history(
+            prepared, scope=scope, ambient_context=ambient_context, depth=depth,
+            repair_pending=repair_pending,
+        )
 
         with self.store.read_snapshot() if repeatable_selection else nullcontext():
             plan, limited = self._select_recall(
@@ -1013,6 +1112,95 @@ class MemoryRecallService:
                 "lazy chunk indexing deferred for %d/%d nodes (first error: %s); using available index",
                 len(deferred_errors), len(selected), deferred_errors[0],
             )
+
+    def refresh_pending_anchors(
+        self, *, scope: str | None = None,
+        encoder_id: str | None = None,
+        query: _PreparedQuery | None = None,
+        ambient_context: dict[str, Any] | None = None,
+        guard: Callable[[], AbstractContextManager[Any]] = nullcontext,
+        limit: int | None = None,
+    ) -> int:
+        """Advance through foreign/unlabelled live query anchors in bounded batches.
+
+        Mirrors :meth:`refresh_pending_chunks`: pending discovery and guarded
+        writes run under ``guard``, model encoding runs outside it, and once a
+        scope plan drains to zero the scoped foreign revision caches O(1)
+        emptiness across subsequent current-encoder anchor writes.
+        """
+        expected_width: int | None = None
+        if query is not None:
+            encoder_id = query.encoder_id
+            expected_width = len(query.embedding) if query.embedding else None
+        batch_limit = LAZY_ANCHOR_LIMIT if limit is None else int(limit)
+        if not encoder_id or batch_limit <= 0:
+            return 0
+        with guard():
+            plan = self.scope_resolver.resolve(
+                scope=scope, ambient_context=ambient_context, store=self.store,
+            )
+            scopes = plan.search_scopes
+            cursor_key = (encoder_id, scopes)
+            after = self._pending_anchor_positions.get(cursor_key)
+            pending = self._list_pending_anchors(plan, encoder_id, after, limit=batch_limit)
+            if not pending:
+                self._pending_anchor_positions.pop(cursor_key, None)
+                return 0
+            # Advance under the selection guard before model work releases it,
+            # even when a selected anchor fails or changes before application.
+            self._pending_anchor_positions[cursor_key] = pending[-1][0]
+            self._pending_anchor_positions.move_to_end(cursor_key)
+            if len(self._pending_anchor_positions) > LAZY_CHUNK_PLAN_LIMIT:
+                self._pending_anchor_positions.popitem(last=False)
+        _vectors, persisted = self._encode_anchor_batch(
+            pending,
+            encoder_id,
+            query=query,
+            expected_width=expected_width,
+            guard=guard,
+            persist=True,
+            label="lazy",
+        )
+        return len(persisted)
+
+    def _pending_anchor_plan_identity(
+        self, plan: ScopePlan, encoder_id: str,
+    ) -> tuple[int, ...] | None:
+        """Committed foreign-anchor identity for one resolved search scope set."""
+        if not self.store.has_scoped_anchor_text_revisions():
+            return None
+        if not plan.restricted:
+            return (self.store.foreign_anchor_text_revision(encoder_id),)
+        return tuple(
+            self.store.foreign_anchor_text_revision(encoder_id, scope)
+            for scope in plan.scopes
+        )
+
+    def _list_pending_anchors(
+        self, plan: ScopePlan, encoder_id: str, after: str | None, *, limit: int,
+    ) -> list[tuple[str, str]]:
+        """Remember only emptiness proven in the same snapshot as its revisions."""
+        scopes = plan.search_scopes
+        cacheable = not self.store.connection.in_transaction
+        with self.store.read_snapshot():
+            identity = self._pending_anchor_plan_identity(plan, encoder_id) if cacheable else None
+            if identity is not None and self._complete_anchor_plans.get(scopes) == (encoder_id, identity):
+                self._complete_anchor_plans.move_to_end(scopes)
+                return []
+            pending = self.store.list_pending_query_anchors(
+                encoder_id,
+                scopes=plan.scopes if plan.restricted else None,
+                limit=limit,
+                after=after,
+            )
+            if not pending and identity is not None:
+                self._complete_anchor_plans[scopes] = (encoder_id, identity)
+                self._complete_anchor_plans.move_to_end(scopes)
+                if len(self._complete_anchor_plans) > LAZY_CHUNK_PLAN_LIMIT:
+                    self._complete_anchor_plans.popitem(last=False)
+                if not plan.restricted and self._unlabelled_vectors is not None:
+                    self._unlabelled_vectors = None
+            return pending
 
     def _pending_plan_identity(self, plan: ScopePlan) -> tuple[int, ...] | None:
         """Committed pending identity for one resolved search scope set.
