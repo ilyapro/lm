@@ -433,6 +433,7 @@ def test_medoid_preserves_a_one_ulp_lead():
 
 @pytest.mark.parametrize("cap", [3, 200])
 def test_medoid_reuses_pairs_and_preserves_each_ordered_row(monkeypatch, cap):
+    monkeypatch.setattr(recall_map, "_np", None)
     monkeypatch.setattr(recall_map, "MAX_POOL_NODES", cap)
     ids = ("a", "missing", "b", "a", "c", "d")
     members = [

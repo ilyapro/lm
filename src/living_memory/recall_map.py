@@ -29,7 +29,8 @@ from array import array
 from collections import Counter, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from math import log, sqrt
+from functools import lru_cache
+from math import isnan, log, sqrt
 from typing import TYPE_CHECKING, Any
 import hashlib
 import json
@@ -46,6 +47,11 @@ from living_memory.storage import (
     MemoryStore,
     RecallWork,
 )
+
+try:
+    import numpy as _np  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - numpy is a normal runtime dep
+    _np = None  # type: ignore[assignment]
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from living_memory.retrieval import RecallResult
@@ -1105,6 +1111,11 @@ def _selection_gist(node: Any, limit: int) -> str:
     return _shorten(content, limit)
 
 
+@lru_cache(maxsize=8192)
+def _is_content_term(raw: str) -> bool:
+    return bool(tokenize(raw))
+
+
 def _terms(text: str) -> list[str]:
     """Content terms of ``text``, unstemmed, in order.
 
@@ -1116,18 +1127,11 @@ def _terms(text: str) -> list[str]:
     second stop list.
     """
 
-    kept: list[str] = []
-    decided: dict[str, bool] = {}
-    for raw in _TERM_RE.findall(str(text).lower()):
-        if len(raw) < 3:
-            continue
-        verdict = decided.get(raw)
-        if verdict is None:
-            verdict = bool(tokenize(raw))
-            decided[raw] = verdict
-        if verdict:
-            kept.append(raw)
-    return kept
+    return [
+        raw
+        for raw in _TERM_RE.findall(str(text).lower())
+        if len(raw) >= 3 and _is_content_term(raw)
+    ]
 
 
 def _phrase_from_content(content: str, *, words: int = 3) -> str:
@@ -1258,6 +1262,35 @@ def _normalize_vector(values: Sequence[float]) -> list[float] | None:
     return [float(value) / norm for value in values]
 
 
+def _mean_unit_vector_numpy(kept: Sequence[Sequence[float]]) -> list[float] | None:
+    """Compensated mean and L2 normalization in float64 via numpy."""
+
+    arr = _np.asarray(kept, dtype=_np.float64)
+    count = arr.shape[0]
+    if count == 1:
+        mean = arr[0]
+    elif count == 2:
+        mean = (arr[0] + arr[1]) * 0.5
+    else:
+        # Neumaier compensated sum matches Python 3.12+ sum() under cancellation.
+        total = arr[0].copy()
+        comp = _np.zeros_like(total)
+        for index in range(1, count):
+            term = arr[index]
+            updated = total + term
+            comp += _np.where(
+                _np.abs(total) >= _np.abs(term),
+                (total - updated) + term,
+                (term - updated) + total,
+            )
+            total = updated
+        mean = (total + comp) / count
+    norm_sq = float(_np.dot(mean, mean))
+    if norm_sq <= 0.0:
+        return None
+    return (mean / sqrt(norm_sq)).tolist()
+
+
 # ----------------------------------------------------------------------
 # Consumption: was a delivered map followed?
 # ----------------------------------------------------------------------
@@ -1360,6 +1393,7 @@ class RecallMapBuilder:
         #: build, so one read answers all of them.
         self._fts_total: int | None = None
         self._term_df: dict[str, int] = {}
+        self._content_terms: dict[str, list[str]] = {}
         self._df_available = True
 
     # -- public API ----------------------------------------------------
@@ -1600,17 +1634,35 @@ class RecallMapBuilder:
     ) -> list[_Group]:
         """Run the four stages, each over what the previous one left."""
 
-        groups: list[_Group] = []
-        remaining = pool
+        struct_ordered, struct_readables, remaining = self._partition_structural(pool)
+        path_ordered, remaining = self._partition_path(remaining)
+        anchor_groups, remaining = self._stage_anchor(remaining, anchor_assignment)
+        emb_buckets, emb_vectors, _remaining = self._embedding_membership(remaining)
 
-        claimed, remaining = self._stage_structural(remaining)
-        groups.extend(claimed)
-        claimed, remaining = self._stage_path(remaining)
-        groups.extend(claimed)
-        claimed, remaining = self._stage_anchor(remaining, anchor_assignment)
-        groups.extend(claimed)
-        claimed, remaining = self._stage_embedding(remaining)
-        groups.extend(claimed)
+        # Pre-warm corpus document frequencies in one batch for all terms
+        # unconditionally needed across stages 1-4 (structural gate labels,
+        # path/embedding enrichment candidates, and anchor gate labels) without
+        # querying content terms of deliverable structural or non-colliding
+        # anchor groups.
+        if self._df_available:
+            prewarm: list[str] = []
+            for readable in struct_readables:
+                prewarm.extend(_terms(readable))
+            for topic, bucket in path_ordered:
+                prewarm.extend(_terms(normalize_key(topic[1])))
+                prewarm.extend(self._bucket_term_candidates(bucket)[1])
+            for group in anchor_groups:
+                prewarm.extend(_terms(group.label))
+            for bucket in emb_buckets:
+                prewarm.extend(self._bucket_term_candidates(bucket)[1])
+            if prewarm:
+                self._document_frequencies(prewarm)
+
+        groups: list[_Group] = []
+        groups.extend(self._build_structural_groups(struct_ordered, struct_readables))
+        groups.extend(self._build_path_groups(path_ordered))
+        groups.extend(anchor_groups)
+        groups.extend(self._build_embedding_groups(emb_buckets, emb_vectors))
         return self._disambiguate(groups)
 
     def _disambiguate(self, groups: list[_Group]) -> list[_Group]:
@@ -1637,6 +1689,16 @@ class RecallMapBuilder:
         makes anchors work in the first place — pass this pass and collide
         again in the response.
         """
+
+        shortened = [_shorten(group.label, MAX_LABEL_CHARS) for group in groups]
+        counts = Counter(shortened)
+        colliding = [
+            group.members
+            for group, label in zip(groups, shortened, strict=True)
+            if not label or counts[label] > 1
+        ]
+        if colliding:
+            self._prewarm_bucket_terms(colliding)
 
         seen: set[str] = set()
         for group in groups:
@@ -1676,9 +1738,10 @@ class RecallMapBuilder:
                 return candidate
             suffix += 1
 
-    def _stage_structural(
-        self, members: list[_Member]
-    ) -> tuple[list[_Group], list[_Member]]:
+    @staticmethod
+    def _partition_structural(
+        members: list[_Member],
+    ) -> tuple[list[tuple[tuple[str, ...], list[_Member]]], list[str], list[_Member]]:
         buckets: dict[tuple[str, ...], list[_Member]] = {}
         rest: list[_Member] = []
         for member in members:
@@ -1686,18 +1749,39 @@ class RecallMapBuilder:
                 rest.append(member)
                 continue
             buckets.setdefault(member.topic, []).append(member)
+        ordered = sorted(buckets.items())
+        readables = [
+            _phrase_from_content(bucket[0].node.content)
+            if _looks_unreadable(topic[2])
+            else normalize_key(topic[2])
+            for topic, bucket in ordered
+        ]
+        return ordered, readables, rest
+
+    def _build_structural_groups(
+        self,
+        ordered: list[tuple[tuple[str, ...], list[_Member]]],
+        readables: list[str],
+    ) -> list[_Group]:
+        if readables:
+            self._document_frequencies(
+                [term for readable in readables for term in _terms(readable)]
+            )
+        needs_enrichment = [not self._deliverable(readable) for readable in readables]
+        self._prewarm_bucket_terms(
+            [
+                bucket
+                for (_, bucket), enrich in zip(ordered, needs_enrichment, strict=True)
+                if enrich
+            ]
+        )
 
         groups: list[_Group] = []
-        for topic, bucket in sorted(buckets.items()):
-            _, _, raw = topic
-            normalized = normalize_key(raw)
-            if _looks_unreadable(raw):
-                # A hash groups perfectly and names nothing; the medoid does.
-                readable = _phrase_from_content(bucket[0].node.content)
-            else:
-                readable = normalized
+        for (topic, bucket), readable, enrich in zip(
+            ordered, readables, needs_enrichment, strict=True
+        ):
             label, hint = readable, readable
-            if not self._deliverable(readable):
+            if enrich:
                 # A structural value that is one house word is exactly as
                 # undeliverable as a bare directory segment — 6 of the 55
                 # ``server`` clusters in the field window were structural, not
@@ -1715,18 +1799,18 @@ class RecallMapBuilder:
                     members=bucket,
                 )
             )
-        return groups, rest
+        return groups
 
-    def _stage_path(self, members: list[_Member]) -> tuple[list[_Group], list[_Member]]:
-        """Collapse paths to subsystems, then name the subsystem's own content.
+    def _stage_structural(
+        self, members: list[_Member]
+    ) -> tuple[list[_Group], list[_Member]]:
+        ordered, readables, rest = self._partition_structural(members)
+        return self._build_structural_groups(ordered, readables), rest
 
-        The subsystem alone is a directory, and a directory is what the field
-        measured as the dominant failure of this map: enrichment is
-        unconditional here rather than gated on the score, because a path
-        segment is never the cluster's own vocabulary — it is where the files
-        happen to live.
-        """
-
+    @staticmethod
+    def _partition_path(
+        members: list[_Member],
+    ) -> tuple[list[tuple[tuple[str, ...], list[_Member]]], list[_Member]]:
         buckets: dict[tuple[str, ...], list[_Member]] = {}
         rest: list[_Member] = []
         for member in members:
@@ -1734,9 +1818,14 @@ class RecallMapBuilder:
                 rest.append(member)
                 continue
             buckets.setdefault(member.topic, []).append(member)
+        return sorted(buckets.items()), rest
 
+    def _build_path_groups(
+        self, ordered: list[tuple[tuple[str, ...], list[_Member]]]
+    ) -> list[_Group]:
+        self._prewarm_bucket_terms([bucket for _topic, bucket in ordered])
         groups: list[_Group] = []
-        for topic, bucket in sorted(buckets.items()):
+        for topic, bucket in ordered:
             _, subsystem = topic
             label, hint = self._enrich(normalize_key(subsystem), bucket)
             groups.append(
@@ -1748,7 +1837,20 @@ class RecallMapBuilder:
                     members=bucket,
                 )
             )
-        return groups, rest
+        return groups
+
+    def _stage_path(self, members: list[_Member]) -> tuple[list[_Group], list[_Member]]:
+        """Collapse paths to subsystems, then name the subsystem's own content.
+
+        The subsystem alone is a directory, and a directory is what the field
+        measured as the dominant failure of this map: enrichment is
+        unconditional here rather than gated on the score, because a path
+        segment is never the cluster's own vocabulary — it is where the files
+        happen to live.
+        """
+
+        ordered, rest = self._partition_path(members)
+        return self._build_path_groups(ordered), rest
 
     def _anchor_assignment(
         self, members: Sequence[_Member]
@@ -1811,12 +1913,12 @@ class RecallMapBuilder:
             )
         return groups, rest
 
-    def _stage_embedding(
-        self, members: list[_Member]
-    ) -> tuple[list[_Group], list[_Member]]:
-        """Label fresh embedding clusters for a cold or rebuilt map."""
-
-        buckets, vectors, rest = self._embedding_membership(members)
+    def _build_embedding_groups(
+        self,
+        buckets: list[list[_Member]],
+        vectors: dict[str, list[float]],
+    ) -> list[_Group]:
+        self._prewarm_bucket_terms(buckets)
         groups: list[_Group] = []
         for bucket in buckets:
             label = self._ctfidf_label(bucket)
@@ -1833,7 +1935,15 @@ class RecallMapBuilder:
                     vectors={member.node.id: vectors[member.node.id] for member in bucket},
                 )
             )
-        return groups, rest
+        return groups
+
+    def _stage_embedding(
+        self, members: list[_Member]
+    ) -> tuple[list[_Group], list[_Member]]:
+        """Label fresh embedding clusters for a cold or rebuilt map."""
+
+        buckets, vectors, rest = self._embedding_membership(members)
+        return self._build_embedding_groups(buckets, vectors), rest
 
     def _embedding_membership(
         self, members: list[_Member]
@@ -1853,6 +1963,15 @@ class RecallMapBuilder:
                 reduced[node_id] = self._node_vector(chunks)
                 del chunks
 
+        if _np is not None:
+            return self._cluster_leaders_numpy(members, reduced)
+        return self._cluster_leaders_python(members, reduced)
+
+    def _cluster_leaders_python(
+        self,
+        members: list[_Member],
+        reduced: Mapping[str, EncodedVector | None],
+    ) -> tuple[list[list[_Member]], dict[str, list[float]], list[_Member]]:
         # Seed leaders in retrieval order, independent of the storage batch order.
         leaders: list[tuple[EncodedVector, list[_Member]]] = []
         vectors: dict[str, list[float]] = {}
@@ -1881,6 +2000,95 @@ class RecallMapBuilder:
 
         return [bucket for _leader_vector, bucket in leaders], vectors, rest
 
+    def _cluster_leaders_numpy(
+        self,
+        members: list[_Member],
+        reduced: Mapping[str, EncodedVector | None],
+    ) -> tuple[list[list[_Member]], dict[str, list[float]], list[_Member]]:
+        threshold = self.cluster_cosine
+        # Per (encoder_id, dimensions) space:
+        # [unit_matrix, count, global_bucket_indices, leader_vectors].
+        spaces: dict[tuple[str, int], list[Any]] = {}
+        buckets: list[list[_Member]] = []
+        vectors: dict[str, list[float]] = {}
+        rest: list[_Member] = []
+        initial_cap = min(max(len(members), 1), 32)
+        near_eps = 1e-12
+
+        for member in members:
+            vector = reduced.get(member.node.id)
+            if vector is None:
+                rest.append(member)
+                continue
+            vectors[member.node.id] = vector
+            dims = len(vector)
+            space_key = (vector.encoder_id, dims)
+            unit_vec: Any = None
+            if dims > 0:
+                raw = _np.asarray(vector, dtype=_np.float64)
+                norm_sq = float(_np.dot(raw, raw))
+                if norm_sq > 0.0:
+                    unit_vec = raw / sqrt(norm_sq)
+
+            state = spaces.get(space_key)
+            best_global_index = -1
+            if state is not None and unit_vec is not None:
+                mat, count, global_indices, leader_vectors = state
+                sims = mat[:count] @ unit_vec
+                local_idx = int(_np.argmax(sims))
+                best_sim = float(sims[local_idx])
+                if isnan(best_sim):
+                    best_exact = 0.0
+                    for idx, leader_vec in enumerate(leader_vectors):
+                        similarity = cosine_similarity(leader_vec, vector)
+                        if similarity >= threshold and similarity > best_exact:
+                            best_global_index = global_indices[idx]
+                            best_exact = similarity
+                elif best_sim >= threshold - near_eps and best_sim > -near_eps:
+                    ambiguous = (
+                        abs(best_sim - threshold) <= near_eps
+                        or abs(best_sim) <= near_eps
+                        or int(_np.count_nonzero(sims >= best_sim - near_eps)) > 1
+                    )
+                    if ambiguous:
+                        cutoff = max(best_sim, threshold, 0.0) - near_eps
+                        best_exact = 0.0
+                        for idx in _np.flatnonzero(sims >= cutoff):
+                            similarity = cosine_similarity(leader_vectors[int(idx)], vector)
+                            if similarity >= threshold and similarity > best_exact:
+                                best_global_index = global_indices[int(idx)]
+                                best_exact = similarity
+                    elif best_sim >= threshold and best_sim > 0.0:
+                        best_global_index = global_indices[local_idx]
+
+            if best_global_index < 0:
+                global_index = len(buckets)
+                buckets.append([member])
+                row_vec = (
+                    unit_vec
+                    if unit_vec is not None
+                    else _np.zeros(dims, dtype=_np.float64)
+                )
+                if state is None:
+                    mat = _np.empty((initial_cap, dims), dtype=_np.float64)
+                    mat[0] = row_vec
+                    spaces[space_key] = [mat, 1, [global_index], [vector]]
+                else:
+                    mat, count, global_indices, leader_vectors = state
+                    if count == mat.shape[0]:
+                        grown = _np.empty((mat.shape[0] * 2, dims), dtype=_np.float64)
+                        grown[:count] = mat
+                        mat = grown
+                        state[0] = mat
+                    mat[count] = row_vec
+                    state[1] = count + 1
+                    global_indices.append(global_index)
+                    leader_vectors.append(vector)
+            else:
+                buckets[best_global_index].append(member)
+
+        return buckets, vectors, rest
+
     def _node_vector(self, chunks: Sequence[Sequence[float]]) -> EncodedVector | None:
         """Mean of current chunks in the first usable ordinal's encoder space and width."""
 
@@ -1889,9 +2097,43 @@ class RecallMapBuilder:
             return None
         first = rows[0]
         kept = [row for row in rows if row.encoder_id == first.encoder_id and len(row) == len(first)]
+        if _np is not None:
+            unit = _mean_unit_vector_numpy(kept)
+            return EncodedVector(unit, first.encoder_id) if unit is not None else None
         mean = [sum(row[i] for row in kept) / len(kept) for i in range(len(first))]
         unit = _normalize_vector(mean)
         return EncodedVector(unit, first.encoder_id) if unit is not None else None
+
+    def _terms_for(self, text: str) -> list[str]:
+        cached = self._content_terms.get(text)
+        if cached is None:
+            cached = _terms(text)
+            self._content_terms[text] = cached
+        return cached
+
+    def _bucket_term_candidates(
+        self, bucket: list[_Member]
+    ) -> tuple[Counter[str], list[str]]:
+        counted: Counter[str] = Counter()
+        for member in bucket:
+            counted.update(self._terms_for(member.node.content))
+        if not counted:
+            return counted, []
+        candidates = [
+            term
+            for term, _count in sorted(counted.items(), key=lambda item: (-item[1], item[0]))
+        ][:CTFIDF_TERM_BUDGET]
+        return counted, candidates
+
+    def _prewarm_bucket_terms(self, buckets: Sequence[list[_Member]]) -> None:
+        if not buckets or not self._df_available:
+            return
+        terms: list[str] = []
+        for bucket in buckets:
+            _counted, candidates = self._bucket_term_candidates(bucket)
+            terms.extend(candidates)
+        if terms:
+            self._document_frequencies(terms)
 
     def _ctfidf_label(self, bucket: list[_Member]) -> str:
         terms = self._ranked_terms(bucket)
@@ -1918,16 +2160,9 @@ class RecallMapBuilder:
         frequency rather than to nothing.
         """
 
-        counted: Counter[str] = Counter()
-        for member in bucket:
-            counted.update(_terms(member.node.content))
-        if not counted:
+        counted, candidates = self._bucket_term_candidates(bucket)
+        if not candidates:
             return []
-
-        candidates = [
-            term
-            for term, _count in sorted(counted.items(), key=lambda item: (-item[1], item[0]))
-        ][:CTFIDF_TERM_BUDGET]
 
         frequencies = self._document_frequencies(candidates)
         total = self._document_count()
@@ -1998,6 +2233,7 @@ class RecallMapBuilder:
 
         self._fts_total = None
         self._term_df = {}
+        self._content_terms = {}
         self._df_available = True
 
     def _document_count(self) -> int:
@@ -2730,6 +2966,89 @@ class RecallMapBuilder:
         if not vectors or len(group.members) < 2:
             return min(group.members, key=lambda member: member.rank)
         members = [member for member in group.members if member.node.id in vectors]
+        if not members:  # pragma: no cover - defensive
+            return min(group.members, key=lambda member: member.rank)
+        if _np is not None:
+            chosen = RecallMapBuilder._medoid_numpy(members, vectors)
+            if chosen is not None:
+                return chosen
+        return RecallMapBuilder._medoid_python(group, members, vectors)
+
+    @staticmethod
+    def _medoid_numpy(
+        members: list[_Member], vectors: Mapping[str, list[float]]
+    ) -> _Member | None:
+        raw_vecs: list[list[float]] = []
+        dims = -1
+        for member in members:
+            vec = vectors[member.node.id]
+            if vec is None:
+                return None
+            if dims < 0:
+                dims = len(vec)
+                if dims == 0:
+                    return None
+            elif len(vec) != dims:
+                return None
+            raw_vecs.append(vec)
+
+        k = len(members)
+        if k == 1:
+            return members[0]
+        if k == 2:
+            return min(members, key=lambda member: member.rank)
+
+        mat = _np.asarray(raw_vecs, dtype=_np.float64)
+        norms = _np.linalg.norm(mat, axis=1)
+        nonzero = norms > 0.0
+        unit = _np.zeros_like(mat)
+        if nonzero.any():
+            unit[nonzero] = mat[nonzero] / norms[nonzero, None]
+        sim = unit @ unit.T
+        sim = 0.5 * (sim + sim.T)
+
+        node_ids = [member.node.id for member in members]
+        if len(set(node_ids)) == k:
+            means = (sim.sum(axis=1) - _np.diag(sim)) / (k - 1)
+        else:
+            id_groups: dict[str, list[int]] = {}
+            for idx, node_id in enumerate(node_ids):
+                id_groups.setdefault(node_id, []).append(idx)
+            same_mask = _np.zeros((k, k), dtype=bool)
+            for idxs in id_groups.values():
+                ix = _np.asarray(idxs, dtype=_np.intp)
+                same_mask[_np.ix_(ix, ix)] = True
+            sim[same_mask] = 0.0
+            counts = k - same_mask.sum(axis=1)
+            means = _np.where(counts > 0, sim.sum(axis=1) / _np.maximum(counts, 1), 0.0)
+
+        if _np.isnan(means).any():
+            return None
+
+        max_mean = float(_np.max(means))
+        contenders = _np.flatnonzero(means >= max_mean - 1e-12)
+        if len(contenders) == 1:
+            return members[int(contenders[0])]
+
+        scored: list[tuple[float, int, _Member]] = []
+        for idx in contenders:
+            member = members[int(idx)]
+            own = raw_vecs[int(idx)]
+            row = [
+                cosine_similarity(own, raw_vecs[j])
+                for j in range(k)
+                if node_ids[j] != member.node.id
+            ]
+            mean = sum(row) / len(row) if row else 0.0
+            scored.append((-mean, member.rank, member))
+        return min(scored, key=lambda item: item[:2])[2]
+
+    @staticmethod
+    def _medoid_python(
+        group: _Group,
+        members: list[_Member],
+        vectors: Mapping[str, list[float]],
+    ) -> _Member:
         # Earlier members fill each row's prefix in member order. Keep packed
         # scores only inside the ordinary pool bound; an oversized custom pool
         # computes pairs involving later members directly.
@@ -2777,6 +3096,9 @@ def cache_key(
 def _dominant_residual_scope(results: Sequence[Any]) -> str:
     """Fallback scope when a non-empty residual admits no members."""
 
+    map_view = getattr(results, "for_recall_map", None)
+    if map_view is not None:
+        results = map_view()
     counted: Counter[str] = Counter()
     for result in results:
         node = getattr(result, "node", None)
