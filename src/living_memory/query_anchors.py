@@ -489,6 +489,68 @@ class _PreparedAnchorVectors:
 
         if not prepared.ids:
             return self
+        if (
+            _np is not None
+            and self.ids
+            and len(prepared.ids) <= 64
+            and len(self.ids) + len(prepared.ids) == len(layout)
+        ):
+            new_map = {anchor_id: index for index, anchor_id in enumerate(prepared.ids)}
+            inserts = [
+                (pos, new_map[anchor_id], scope)
+                for pos, (anchor_id, scope) in enumerate(layout)
+                if anchor_id in new_map
+            ]
+            if len(inserts) == len(prepared.ids) and not any(
+                self.ids[int(idx)] in new_map
+                for scope in {s for _, _, s in inserts}
+                for idx in self.by_scope.get(scope, ())
+            ):
+                total = len(layout)
+                matrix = _np.empty((total, prepared.matrix.shape[1]), dtype="<f4")
+                norms = _np.empty(total, dtype="<f4")
+                nonzero = _np.empty(total, dtype=bool)
+                src = 0
+                dst = 0
+                for pos, prep_idx, _scope in inserts:
+                    chunk = pos - dst
+                    if chunk:
+                        matrix[dst:pos] = self.matrix[src:src + chunk]
+                        norms[dst:pos] = self.safe_norms[src:src + chunk]
+                        nonzero[dst:pos] = self.nonzero[src:src + chunk]
+                        src += chunk
+                    matrix[pos] = prepared.matrix[prep_idx]
+                    norms[pos] = prepared.safe_norms[prep_idx]
+                    nonzero[pos] = prepared.nonzero[prep_idx]
+                    dst = pos + 1
+                if src < len(self.ids):
+                    matrix[dst:] = self.matrix[src:]
+                    norms[dst:] = self.safe_norms[src:]
+                    nonzero[dst:] = self.nonzero[src:]
+                ins_pos = _np.asarray([pos for pos, _, _ in inserts], dtype=_np.intp)
+                old_thresholds = ins_pos - _np.arange(len(inserts), dtype=_np.intp)
+                first_threshold = int(old_thresholds[0])
+                ins_by_scope: dict[str, list[int]] = {}
+                for pos, _, scope in inserts:
+                    ins_by_scope.setdefault(scope, []).append(pos)
+                by_scope: dict[str, Any] = {}
+                for scope, indices in self.by_scope.items():
+                    if int(indices[-1]) < first_threshold:
+                        shifted = indices
+                    elif len(inserts) == 1 and int(indices[0]) >= first_threshold:
+                        shifted = indices + 1
+                    else:
+                        shifted = indices + _np.searchsorted(old_thresholds, indices, side="right")
+                    added = ins_by_scope.pop(scope, None)
+                    if added is not None:
+                        shifted = _np.sort(_np.concatenate((shifted, _np.asarray(added, dtype=_np.intp))))
+                    by_scope[scope] = shifted
+                for scope, added in ins_by_scope.items():
+                    by_scope[scope] = _np.asarray(added, dtype=_np.intp)
+                return _PreparedAnchorVectors(
+                    tuple(anchor_id for anchor_id, _scope in layout),
+                    matrix, norms, nonzero, by_scope,
+                )
         available = set(self.ids) | set(prepared.ids)
         rows = [(anchor_id, scope) for anchor_id, scope in layout if anchor_id in available]
         ids = tuple(anchor_id for anchor_id, _scope in rows)

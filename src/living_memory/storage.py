@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from array import array
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from dataclasses import dataclass, replace
@@ -1103,33 +1103,31 @@ class QueryAnchorLink:
     decayed: bool
 
 
+_ANCHOR_DELTA_RING_LIMIT = 64
+
+
 @dataclass(frozen=True, slots=True)
-class AnchorRefreshRow:
-    """Committed row transition produced by :meth:`MemoryStore.refresh_query_anchor_embeddings`."""
+class AnchorMutationRow:
+    """One committed live-corpus transition on ``query_anchors``."""
 
     anchor_id: str
     rowid: int
     scope: str
+    query: str
     old_encoder_id: str | None
-    old_dimensions: int
-    new_dimensions: int
-    blob: bytes
+    old_dimensions: int | None
+    new_encoder_id: str | None
+    new_dimensions: int | None
+    blob: bytes | None
 
 
 @dataclass(frozen=True, slots=True)
-class AnchorRefreshDelta:
-    """Exact committed revision delta for in-place synchronization of warm anchor caches."""
+class AnchorCorpusDelta:
+    """One committed transaction's contiguous ``query_anchors`` corpus delta."""
 
-    encoder_id: str
-    rows: tuple[AnchorRefreshRow, ...]
-    pre_query_revision: int | None
-    post_query_revision: int | None
-    pre_unlabelled_revision: int | None
-    post_unlabelled_revision: int | None
-    pre_all_foreign_text_revision: int | None
-    post_all_foreign_text_revision: int | None
-    pre_scope_text_revisions: dict[str, int]
-    post_scope_text_revisions: dict[str, int]
+    pre_query_revision: int
+    post_query_revision: int
+    rows: tuple[AnchorMutationRow, ...]
 
 
 @dataclass(frozen=True)
@@ -1230,6 +1228,8 @@ class MemoryStore:
     """
 
     _owns_read_snapshot = False
+    _anchor_delta_frames: list[list[AnchorCorpusDelta]] | None = None
+    _anchor_delta_ring: deque[AnchorCorpusDelta] | None = None
 
     def __init__(
         self,
@@ -1266,6 +1266,8 @@ class MemoryStore:
         # way an on-disk schema probe can.
         self._fts_term_tokenizer_ready = False
         self._savepoint_serial = 0
+        self._anchor_delta_frames = []
+        self._anchor_delta_ring = deque(maxlen=_ANCHOR_DELTA_RING_LIMIT)
         if str(self.db_path) != ":memory:":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1321,27 +1323,105 @@ class MemoryStore:
     @contextmanager
     def transaction(self, *, immediate: bool = False) -> Iterator[None]:
         """Compose reads/writes; optionally reserve an outer writer."""
+        frames = self._anchor_delta_frames
+        if frames is None or (not frames and self._conn.in_transaction):
+            tracking = False
+            outer_owned = False
+        else:
+            tracking = True
+            outer_owned = not frames
+            frames.append([])
 
         if immediate and not self._conn.in_transaction:
             self._conn.execute("BEGIN IMMEDIATE")
+            committed = False
             try:
                 yield
                 self._conn.commit()
+                committed = True
             except BaseException:
                 self._conn.rollback()
                 raise
+            finally:
+                if tracking and frames is not None:
+                    staged = frames.pop() if frames else []
+                    if outer_owned:
+                        frames.clear()
+                        if committed and staged and not self._conn.in_transaction:
+                            self._commit_anchor_deltas(staged)
             return
 
         self._savepoint_serial = getattr(self, "_savepoint_serial", 0) + 1
         name = f"memory_write_{self._savepoint_serial}"
         self._conn.execute(f"SAVEPOINT {name}")
+        rolled_back = False
+        released = False
         try:
             yield
         except BaseException:
+            rolled_back = True
             self._conn.execute(f"ROLLBACK TO {name}")
             raise
         finally:
-            self._conn.execute(f"RELEASE {name}")
+            try:
+                self._conn.execute(f"RELEASE {name}")
+                released = True
+            finally:
+                if tracking and frames is not None:
+                    staged = frames.pop() if frames else []
+                    if outer_owned:
+                        frames.clear()
+                        if not rolled_back and released and staged and not self._conn.in_transaction:
+                            self._commit_anchor_deltas(staged)
+                    elif not rolled_back and released and staged and frames:
+                        frames[-1].extend(staged)
+
+    def _stage_anchor_delta(self, delta: AnchorCorpusDelta) -> None:
+        frames = self._anchor_delta_frames
+        if frames:
+            frames[-1].append(delta)
+
+    def _commit_anchor_deltas(self, staged: list[AnchorCorpusDelta]) -> None:
+        ring = self._anchor_delta_ring
+        if not staged or ring is None:
+            return
+        group_pre = staged[0].pre_query_revision
+        group_post = staged[0].post_query_revision
+        group_rows: list[AnchorMutationRow] = list(staged[0].rows)
+        for step in staged[1:]:
+            if step.pre_query_revision == group_post:
+                group_post = step.post_query_revision
+                group_rows.extend(step.rows)
+            else:
+                ring.append(AnchorCorpusDelta(group_pre, group_post, tuple(group_rows)))
+                group_pre = step.pre_query_revision
+                group_post = step.post_query_revision
+                group_rows = list(step.rows)
+        ring.append(AnchorCorpusDelta(group_pre, group_post, tuple(group_rows)))
+
+    def anchor_deltas_since(
+        self, since_revision: int, target_revision: int,
+    ) -> tuple[AnchorCorpusDelta, ...] | None:
+        """Return contiguous committed anchor deltas covering ``since_revision -> target_revision``."""
+        if target_revision <= since_revision:
+            return () if target_revision == since_revision else None
+        ring = self._anchor_delta_ring
+        if not ring:
+            return None
+        matched: list[AnchorCorpusDelta] = []
+        expected = since_revision
+        for delta in ring:
+            if delta.post_query_revision <= expected:
+                continue
+            if delta.pre_query_revision != expected:
+                return None
+            matched.append(delta)
+            expected = delta.post_query_revision
+            if expected == target_revision:
+                return tuple(matched)
+            if expected > target_revision:
+                return None
+        return None
 
     def nodes_referencing_source(self, source_id: str) -> list[Node]:
         return self.nodes_referencing_sources([source_id])[source_id]
@@ -6331,6 +6411,10 @@ class MemoryStore:
             raise ValueError("anchor embedding must not be empty")
         stamp = now or _utc_now()
         new_id = str(anchor_id) if anchor_id else new_ulid()
+        normalized_scope = normalize_scope(scope)
+        query_text = str(query)
+        packed = pack_chunk_embedding(vector)
+        encoder_id = embedding.encoder_id if isinstance(embedding, EncodedVector) else None
         with self.transaction():
             row = self._conn.execute(
                 f"""
@@ -6340,16 +6424,17 @@ class MemoryStore:
                     first_seen, last_matched_at, created_at, updated_at
                 )
                 VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 0, NULL, ?, ?, ?, ?)
-                RETURNING *
+                RETURNING *, rowid AS _delta_rowid,
+                    (SELECT CAST(value AS INTEGER) FROM metadata WHERE key = 'query_anchor_revision') AS _delta_pre_rev
                 """,
                 (
                     new_id,
-                    normalize_scope(scope),
-                    str(query),
+                    normalized_scope,
+                    query_text,
                     str(fingerprint),
                     len(vector),
-                    pack_chunk_embedding(vector),
-                    embedding.encoder_id if isinstance(embedding, EncodedVector) else None,
+                    packed,
+                    encoder_id,
                     float(usefulness_score),
                     stamp,
                     stamp,
@@ -6357,6 +6442,27 @@ class MemoryStore:
                     stamp,
                 ),
             ).fetchone()
+            if row is not None and row["_delta_pre_rev"] is not None:
+                pre_rev = int(row["_delta_pre_rev"])
+                self._stage_anchor_delta(
+                    AnchorCorpusDelta(
+                        pre_query_revision=pre_rev,
+                        post_query_revision=pre_rev + 1,
+                        rows=(
+                            AnchorMutationRow(
+                                anchor_id=new_id,
+                                rowid=int(row["_delta_rowid"]),
+                                scope=normalized_scope,
+                                query=query_text,
+                                old_encoder_id=None,
+                                old_dimensions=None,
+                                new_encoder_id=encoder_id,
+                                new_dimensions=len(vector),
+                                blob=packed,
+                            ),
+                        ),
+                    )
+                )
         if row is None:  # pragma: no cover - insert just succeeded
             raise RuntimeError("query anchor insert failed")
         return _query_anchor_from_row(row)
@@ -6378,6 +6484,7 @@ class MemoryStore:
             return None
         stamp = now or _utc_now()
         with self.transaction():
+            changes_before = self._conn.total_changes
             row = self._conn.execute(
                 f"""
                 UPDATE {QUERY_ANCHOR_TABLE}
@@ -6388,10 +6495,36 @@ class MemoryStore:
                     last_matched_at = ?,
                     updated_at = ?
                 WHERE id = ?
-                RETURNING *
+                RETURNING *, rowid AS _delta_rowid,
+                    (SELECT CAST(value AS INTEGER) FROM metadata WHERE key = 'query_anchor_revision') AS _delta_pre_rev
                 """,
                 (float(usefulness_delta), stamp, stamp, str(anchor_id)),
             ).fetchone()
+            if (
+                row is not None
+                and self._conn.total_changes - changes_before >= 2
+                and row["_delta_pre_rev"] is not None
+            ):
+                pre_rev = int(row["_delta_pre_rev"])
+                self._stage_anchor_delta(
+                    AnchorCorpusDelta(
+                        pre_query_revision=pre_rev,
+                        post_query_revision=pre_rev + 1,
+                        rows=(
+                            AnchorMutationRow(
+                                anchor_id=str(row["id"]),
+                                rowid=int(row["_delta_rowid"]),
+                                scope=str(row["scope"]),
+                                query=str(row["query"]),
+                                old_encoder_id=None,
+                                old_dimensions=None,
+                                new_encoder_id=_row_value(row, "encoder_id"),
+                                new_dimensions=int(row["dimensions"]),
+                                blob=bytes(row["embedding"]),
+                            ),
+                        ),
+                    )
+                )
         return None if row is None else _query_anchor_from_row(row)
 
     def decay_query_anchor(
@@ -6403,15 +6536,42 @@ class MemoryStore:
             return None
         stamp = now or _utc_now()
         with self.transaction():
+            changes_before = self._conn.total_changes
             row = self._conn.execute(
                 f"""
                 UPDATE {QUERY_ANCHOR_TABLE}
                 SET decayed = 1, decay_reason = ?, updated_at = ?
                 WHERE id = ?
-                RETURNING *
+                RETURNING *, rowid AS _delta_rowid,
+                    (SELECT CAST(value AS INTEGER) FROM metadata WHERE key = 'query_anchor_revision') AS _delta_pre_rev
                 """,
                 (str(reason), stamp, str(anchor_id)),
             ).fetchone()
+            if (
+                row is not None
+                and self._conn.total_changes - changes_before >= 2
+                and row["_delta_pre_rev"] is not None
+            ):
+                pre_rev = int(row["_delta_pre_rev"])
+                self._stage_anchor_delta(
+                    AnchorCorpusDelta(
+                        pre_query_revision=pre_rev,
+                        post_query_revision=pre_rev + 1,
+                        rows=(
+                            AnchorMutationRow(
+                                anchor_id=str(row["id"]),
+                                rowid=int(row["_delta_rowid"]),
+                                scope=str(row["scope"]),
+                                query=str(row["query"]),
+                                old_encoder_id=_row_value(row, "encoder_id"),
+                                old_dimensions=int(row["dimensions"]),
+                                new_encoder_id=None,
+                                new_dimensions=None,
+                                blob=None,
+                            ),
+                        ),
+                    )
+                )
         return None if row is None else _query_anchor_from_row(row)
 
     def list_query_anchors(
@@ -6561,7 +6721,6 @@ class MemoryStore:
         *,
         encoder_id: str,
         now: str | None = None,
-        _delta: list[AnchorRefreshDelta] | None = None,
     ) -> set[str]:
         """Persist refreshed vectors for active, unchanged foreign/unlabelled anchors."""
         if not updates or not encoder_id or not self._anchor_tables_present() or not self._anchor_has_encoder():
@@ -6579,19 +6738,11 @@ class MemoryStore:
         if not prepared:
             return set()
         updated: set[str] = set()
-        capture_delta = _delta is not None and not self._conn.in_transaction
-        applied_rows: list[AnchorRefreshRow] = []
-        pre_query_rev: int | None = None
-        post_query_rev: int | None = None
-        pre_unlabelled_rev: int | None = None
-        post_unlabelled_rev: int | None = None
-        pre_all_foreign_rev: int | None = None
-        post_all_foreign_rev: int | None = None
-        pre_scope_revs: dict[str, int] = {}
-        post_scope_revs: dict[str, int] = {}
         with self.transaction(immediate=True):
+            capture_delta = bool(self._anchor_delta_frames)
             existing: dict[str, tuple[int, str, str | None, int]] = {}
-            has_scoped = False
+            pre_query_rev: int | None = None
+            applied_rows: list[AnchorMutationRow] = []
             if capture_delta:
                 candidate_ids = list(dict.fromkeys(item[0] for item in prepared))
                 step = self._variable_batch_size()
@@ -6610,14 +6761,6 @@ class MemoryStore:
                             int(row[4]),
                         )
                 pre_query_rev = self.query_anchor_revision()
-                pre_unlabelled_rev = self.unlabelled_anchor_vector_revision()
-                has_scoped = self.has_scoped_anchor_text_revisions()
-                if has_scoped:
-                    pre_all_foreign_rev = self.foreign_anchor_text_revision(encoder)
-                    for candidate_scope in {meta[1] for meta in existing.values()}:
-                        pre_scope_revs[candidate_scope] = self.foreign_anchor_text_revision(
-                            encoder, candidate_scope,
-                        )
             for anchor_id, expected_query, dimensions, blob in prepared:
                 cursor = self._conn.execute(
                     f"""
@@ -6634,40 +6777,28 @@ class MemoryStore:
                         meta = existing.get(anchor_id)
                         if meta is not None:
                             applied_rows.append(
-                                AnchorRefreshRow(
+                                AnchorMutationRow(
                                     anchor_id=anchor_id,
                                     rowid=meta[0],
                                     scope=meta[1],
+                                    query=expected_query,
                                     old_encoder_id=meta[2],
                                     old_dimensions=meta[3],
+                                    new_encoder_id=encoder,
                                     new_dimensions=dimensions,
                                     blob=blob,
                                 )
                             )
-            if capture_delta and applied_rows:
+            if capture_delta and applied_rows and pre_query_rev is not None:
                 post_query_rev = self.query_anchor_revision()
-                post_unlabelled_rev = self.unlabelled_anchor_vector_revision()
-                if has_scoped:
-                    post_all_foreign_rev = self.foreign_anchor_text_revision(encoder)
-                    for affected_scope in {row.scope for row in applied_rows}:
-                        post_scope_revs[affected_scope] = self.foreign_anchor_text_revision(
-                            encoder, affected_scope,
+                if post_query_rev == pre_query_rev + len(applied_rows):
+                    self._stage_anchor_delta(
+                        AnchorCorpusDelta(
+                            pre_query_revision=pre_query_rev,
+                            post_query_revision=post_query_rev,
+                            rows=tuple(applied_rows),
                         )
-        if capture_delta and applied_rows and _delta is not None:
-            _delta.append(
-                AnchorRefreshDelta(
-                    encoder_id=encoder,
-                    rows=tuple(applied_rows),
-                    pre_query_revision=pre_query_rev,
-                    post_query_revision=post_query_rev,
-                    pre_unlabelled_revision=pre_unlabelled_rev,
-                    post_unlabelled_revision=post_unlabelled_rev,
-                    pre_all_foreign_text_revision=pre_all_foreign_rev,
-                    post_all_foreign_text_revision=post_all_foreign_rev,
-                    pre_scope_text_revisions=pre_scope_revs,
-                    post_scope_text_revisions=post_scope_revs,
-                )
-            )
+                    )
         return updated
 
     def query_anchor_vector_layout(

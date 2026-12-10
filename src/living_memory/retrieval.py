@@ -75,8 +75,8 @@ from living_memory.scope import (
 )
 from living_memory.score_gate import QueryRelevance, REFERENCE_WEIGHTS, apply_score_gate, min_score_from_env, passes_gate
 from living_memory.storage import (
-    AnchorRefreshDelta,
-    AnchorRefreshRow,
+    AnchorCorpusDelta,
+    AnchorMutationRow,
     CHUNK_EMBEDDING_DTYPE,
     CHUNK_EMBEDDING_ITEMSIZE,
     MemoryStore,
@@ -367,12 +367,18 @@ class _AnchorTextIndex:
         self.term_counts: dict[str, int] = {}
         self.postings: dict[str, list[str]] = defaultdict(list)
         for anchor_id, text in rows:
-            self.texts[anchor_id] = text
-            terms = set(tokenize(text, evidence=True))
-            self.term_counts[anchor_id] = len(terms)
-            for term in terms:
-                self.postings[term].append(anchor_id)
-            self.postings["=" + " ".join(text.split())].append(anchor_id)
+            self.add(anchor_id, text)
+
+    def add(self, anchor_id: str, text: str) -> None:
+        """Insert or replace one foreign question in O(terms)."""
+        if anchor_id in self.texts:
+            self.remove_ids((anchor_id,))
+        self.texts[anchor_id] = text
+        terms = set(tokenize(text, evidence=True))
+        self.term_counts[anchor_id] = len(terms)
+        for term in terms:
+            self.postings[term].append(anchor_id)
+        self.postings["=" + " ".join(text.split())].append(anchor_id)
 
     def scores(self, terms: set[str], exact: str) -> dict[str, float]:
         overlap = Counter(key for term in terms for key in self.postings.get(term, ()))
@@ -424,6 +430,19 @@ class _AnchorTextCache:
             requested = self.by_scope if scopes is None else scopes
             return [self.by_scope[s][1] for s in requested if s in self.by_scope]
 
+        if (
+            self.scoped_revisions
+            and self.checked_at is not None
+            and self.checked_at[1] == 0
+            and corpus[1] == 0
+            and corpus[0] > self.checked_at[0]
+        ):
+            deltas = store.anchor_deltas_since(self.checked_at[0], corpus[0])
+            if deltas is not None and self.apply_deltas(store, deltas, new_revision=corpus[0]):
+                if self.checked_scopes is None or scopes == self.checked_scopes:
+                    requested = self.by_scope if scopes is None else scopes
+                    return [self.by_scope[s][1] for s in requested if s in self.by_scope]
+
         all_identity = store.foreign_anchor_text_revision(self.encoder) if self.scoped_revisions else None
         if all_identity is not None and self.empty_all == all_identity:
             self.checked_at = corpus
@@ -465,49 +484,108 @@ class _AnchorTextCache:
         self.checked_scopes = scopes
         return [index for _, index in selected.values()]
 
-    def apply_refresh(self, delta: AnchorRefreshDelta) -> bool:
-        """Advance warm scope postings for a committed refresh. Returns True if all scopes emptied."""
-        if self.encoder != delta.encoder_id or not self.scoped_revisions or not delta.rows:
-            return self.empty_all is not None
-        ids_by_scope: dict[str, list[str]] = defaultdict(list)
-        for row in delta.rows:
-            ids_by_scope[row.scope].append(row.anchor_id)
-        all_checked_synced = True
-        for scope, anchor_ids in ids_by_scope.items():
-            pre_rev = delta.pre_scope_text_revisions.get(scope)
-            post_rev = delta.post_scope_text_revisions.get(scope)
-            expected_delta = pre_rev is not None and post_rev == pre_rev + len(anchor_ids)
-            entry = self.by_scope.get(scope)
-            if entry is not None:
-                cached_rev, index = entry
-                if expected_delta and cached_rev == pre_rev:
-                    index.remove_ids(anchor_ids)
-                    if index.texts:
-                        self.by_scope[scope] = (post_rev, index)
-                    else:
-                        self.by_scope.pop(scope, None)
-                        self.empty_scopes[scope] = post_rev
-                else:
-                    all_checked_synced = False
-            elif scope in self.empty_scopes or self.checked_scopes is None or scope in self.checked_scopes:
-                all_checked_synced = False
+    def _reset(self) -> None:
+        self.by_scope.clear()
+        self.empty_scopes.clear()
+        self.empty_all = None
+        self.checked_at = None
+        self.checked_scopes = None
+
+    def apply_deltas(
+        self,
+        store: MemoryStore,
+        deltas: Sequence[AnchorCorpusDelta],
+        *,
+        new_revision: int,
+    ) -> bool:
+        """Advance warm scope postings across committed deltas. Returns False to fall back."""
         if (
-            all_checked_synced
-            and delta.pre_query_revision is not None
-            and delta.post_query_revision == delta.pre_query_revision + len(delta.rows)
-            and self.checked_at == (delta.pre_query_revision, 0)
+            not self.scoped_revisions
+            or self.checked_at is None
+            or self.checked_at[1] != 0
         ):
-            self.checked_at = (delta.post_query_revision, 0)
-            if (
-                self.checked_scopes is None
-                and not self.by_scope
-                and delta.pre_all_foreign_text_revision is not None
-                and delta.post_all_foreign_text_revision
-                == delta.pre_all_foreign_text_revision + len(delta.rows)
-            ):
-                self.empty_scopes.clear()
-                self.empty_all = delta.post_all_foreign_text_revision
-        return self.empty_all is not None
+            return False
+        if not deltas:
+            return self.checked_at[0] == new_revision
+        if deltas[0].pre_query_revision != self.checked_at[0] or deltas[-1].post_query_revision != new_revision:
+            return False
+
+        checked_scope_set = None if self.checked_scopes is None else set(self.checked_scopes)
+        need_scope_rev: set[str] = set()
+        for delta in deltas:
+            for row in delta.rows:
+                was_foreign = row.old_dimensions is not None and row.old_encoder_id != self.encoder
+                is_foreign = row.new_dimensions is not None and row.new_encoder_id != self.encoder
+                if not was_foreign and not is_foreign:
+                    continue
+                scope = row.scope
+                tracked = checked_scope_set is None or scope in checked_scope_set
+                if was_foreign and not is_foreign:
+                    entry = self.by_scope.get(scope)
+                    if entry is not None:
+                        cached_rev, index = entry
+                        if not index.remove_ids((row.anchor_id,)):
+                            self._reset()
+                            return False
+                        next_rev = cached_rev + 1 if isinstance(cached_rev, int) else cached_rev
+                        if index.texts:
+                            self.by_scope[scope] = (next_rev, index)
+                        else:
+                            self.by_scope.pop(scope, None)
+                            self.empty_scopes[scope] = next_rev
+                    elif tracked:
+                        self._reset()
+                        return False
+                    else:
+                        self.empty_scopes.pop(scope, None)
+                elif not was_foreign and is_foreign:
+                    if self.empty_all is not None:
+                        self.empty_all = None
+                        self.by_scope[scope] = (0, _AnchorTextIndex(((row.anchor_id, row.query),)))
+                        need_scope_rev.add(scope)
+                    elif scope in self.by_scope:
+                        cached_rev, index = self.by_scope[scope]
+                        index.add(row.anchor_id, row.query)
+                        next_rev = cached_rev + 1 if isinstance(cached_rev, int) else cached_rev
+                        self.by_scope[scope] = (next_rev, index)
+                    elif scope in self.empty_scopes:
+                        cached_rev = self.empty_scopes.pop(scope)
+                        next_rev = cached_rev + 1 if isinstance(cached_rev, int) else cached_rev
+                        self.by_scope[scope] = (next_rev, _AnchorTextIndex(((row.anchor_id, row.query),)))
+                    elif tracked:
+                        self.by_scope[scope] = (0, _AnchorTextIndex(((row.anchor_id, row.query),)))
+                        need_scope_rev.add(scope)
+                else:
+                    entry = self.by_scope.get(scope)
+                    if entry is not None:
+                        cached_rev, index = entry
+                        next_rev = cached_rev + 2 if isinstance(cached_rev, int) else cached_rev
+                        self.by_scope[scope] = (next_rev, index)
+                    elif tracked:
+                        self._reset()
+                        return False
+
+        for scope in need_scope_rev:
+            actual_rev = store.foreign_anchor_text_revision(self.encoder, scope)
+            if scope in self.by_scope:
+                self.by_scope[scope] = (actual_rev, self.by_scope[scope][1])
+            elif scope in self.empty_scopes:
+                self.empty_scopes[scope] = actual_rev
+
+        if self.checked_scopes is None and not self.by_scope and self.empty_all is None:
+            self.empty_scopes.clear()
+            self.empty_all = store.foreign_anchor_text_revision(self.encoder)
+
+        self.checked_at = (new_revision, 0)
+        return True
+
+
+def _unlabelled_revision_steps(row: AnchorMutationRow) -> int:
+    """Revision increment ``anchor_text_revision:`` receives from one row transition."""
+    return 1 if (
+        (row.old_dimensions is not None and row.old_encoder_id is None)
+        or (row.new_dimensions is not None and row.new_encoder_id is None)
+    ) else 0
 
 
 _AnchorBlockKey = tuple[int, tuple[str | None, bool] | None]
@@ -541,7 +619,7 @@ def _detect_layout_order_mode(
 def _merge_layout_rows(
     layout: list[tuple[str, str]],
     rowids: list[int],
-    entering: Sequence[AnchorRefreshRow],
+    entering: Sequence[AnchorMutationRow],
     order_mode: str,
 ) -> tuple[list[tuple[str, str]], list[int]]:
     if order_mode == "scope_rowid":
@@ -604,6 +682,7 @@ class _AnchorVectorCache:
     by_width: dict[_AnchorBlockKey, _PreparedAnchorVectors]
     has_anchors: bool
     encoder_id: str | None = None
+    corpus_revision: int | None = None
     layouts: dict[_AnchorBlockKey, list[tuple[str, str]]] = field(default_factory=dict)
     pending: dict[_AnchorBlockKey, set[str]] = field(default_factory=dict)
     rowids: dict[_AnchorBlockKey, list[int]] = field(default_factory=dict)
@@ -658,10 +737,28 @@ class _AnchorVectorCache:
             self.by_width[key] = corpus
         return corpus
 
-    def with_refresh(
-        self, delta: AnchorRefreshDelta, *, new_revision: int,
+    def with_deltas(
+        self,
+        deltas: Sequence[AnchorCorpusDelta],
+        *,
+        new_revision: int,
+        new_corpus_revision: int | None = None,
     ) -> _AnchorVectorCache | None:
-        """Apply a committed refresh delta in scan order, or return None to reload."""
+        """Apply contiguous committed deltas in scan order, or return None to reload."""
+        if not deltas:
+            return self if self.revision == new_revision else None
+
+        first_old: dict[str, tuple[str | None, int | None]] = {}
+        final_new: dict[str, AnchorMutationRow] = {}
+        for delta in deltas:
+            for row in delta.rows:
+                if row.anchor_id not in first_old:
+                    first_old[row.anchor_id] = (row.old_encoder_id, row.old_dimensions)
+                final_new[row.anchor_id] = row
+
+        new_has_anchors = self.has_anchors or any(
+            row.new_dimensions is not None for row in final_new.values()
+        )
         new_by_width: dict[_AnchorBlockKey, _PreparedAnchorVectors] = {}
         new_layouts: dict[_AnchorBlockKey, list[tuple[str, str]]] = {}
         new_pending: dict[_AnchorBlockKey, set[str]] = {}
@@ -676,25 +773,24 @@ class _AnchorVectorCache:
             order_mode = self.order_modes.get(key)
 
             leaving_ids: set[str] = set()
-            entering: list[AnchorRefreshRow] = []
+            entering: list[AnchorMutationRow] = []
             if space is None:
-                for row in delta.rows:
-                    if row.old_dimensions == width:
-                        leaving_ids.add(row.anchor_id)
+                for anchor_id, (_old_enc, old_dim) in first_old.items():
+                    if old_dim == width:
+                        leaving_ids.add(anchor_id)
+                    row = final_new[anchor_id]
                     if row.new_dimensions == width:
                         entering.append(row)
             else:
                 target_encoder, compatible = space
                 if not compatible:
                     return None
-                if target_encoder == delta.encoder_id:
-                    for row in delta.rows:
-                        if row.new_dimensions == width:
-                            entering.append(row)
-                else:
-                    for row in delta.rows:
-                        if row.old_encoder_id == target_encoder and row.old_dimensions == width:
-                            leaving_ids.add(row.anchor_id)
+                for anchor_id, (old_enc, old_dim) in first_old.items():
+                    if old_dim == width and old_enc == target_encoder:
+                        leaving_ids.add(anchor_id)
+                    row = final_new[anchor_id]
+                    if row.new_dimensions == width and row.new_encoder_id == target_encoder:
+                        entering.append(row)
 
             if not leaving_ids and not entering:
                 new_layouts[key] = layout
@@ -741,6 +837,7 @@ class _AnchorVectorCache:
                         (
                             (row.anchor_id, row.scope, row.new_dimensions, row.blob)
                             for row in to_materialize
+                            if row.new_dimensions is not None and row.blob is not None
                         ),
                         width,
                         index_scopes=True,
@@ -761,6 +858,8 @@ class _AnchorVectorCache:
         return replace(
             self,
             revision=new_revision,
+            corpus_revision=self.corpus_revision if new_corpus_revision is None else new_corpus_revision,
+            has_anchors=new_has_anchors,
             by_width=new_by_width,
             layouts=new_layouts,
             pending=new_pending,
@@ -914,16 +1013,9 @@ class MemoryRecallService:
         ranked = ((-score, key) for index in indexes for key, score in index.scores(terms, exact).items())
         candidates = [key for _, key in nsmallest(ANCHOR_MATCH_LIMIT, ranked)]
         if isinstance(source, _AnchorVectorCache):
-            read_revision = self.store.unlabelled_anchor_vector_revision
-            vector_revision = read_revision()
-            if vector_revision is not None:
-                cached_vectors = self._unlabelled_vectors
-                key = (len(query.embedding), (None, True))
-                if (cached_vectors is None or cached_vectors.revision != vector_revision
-                        or key not in cached_vectors.by_width):
-                    cached_vectors = _AnchorVectorCache(vector_revision, read_revision, self.store, {}, True)
-                    self._unlabelled_vectors = cached_vectors
-                source = cached_vectors
+            unlabelled_source = self._unlabelled_vector_source(source.revision, len(query.embedding))
+            if unlabelled_source is not None:
+                source = unlabelled_source
         nominations = _rank_anchors(
             source, query.embedding, scopes, min_similarity=ANCHOR_MATCH_COSINE_THRESHOLD,
             limit=ANCHOR_MATCH_LIMIT, space=(None, True),
@@ -991,10 +1083,9 @@ class MemoryRecallService:
                         and (expected_width is None or len(vectors[text]) == expected_width)
                     ]
                     if updates:
-                        delta: list[AnchorRefreshDelta] = []
                         try:
                             persisted = self.store.refresh_query_anchor_embeddings(
-                                updates, encoder_id=encoder, _delta=delta,
+                                updates, encoder_id=encoder,
                             )
                         except Exception as error:
                             logging.getLogger(__name__).warning(
@@ -1002,48 +1093,103 @@ class MemoryRecallService:
                                 label, len(updates), type(error).__name__,
                             )
                         else:
-                            if delta:
-                                self._apply_anchor_refresh_delta(delta[0])
+                            if persisted:
+                                self._sync_anchor_caches(encoder)
         return vectors, persisted
 
-    def _apply_anchor_refresh_delta(self, delta: AnchorRefreshDelta) -> None:
-        """Synchronize warm anchor caches in O(K) when no external write intervened."""
-        count = len(delta.rows)
-        if not count:
+    def _advance_unlabelled_vectors(
+        self, corpus_revision: int, unlabelled_rev: int,
+    ) -> _AnchorVectorCache | None:
+        """Advance cached unlabelled vectors across committed deltas, or return None on gap."""
+        cached = self._unlabelled_vectors
+        if cached is None:
+            return None
+        if cached.revision == unlabelled_rev:
+            if cached.corpus_revision != corpus_revision:
+                cached = replace(cached, corpus_revision=corpus_revision)
+                self._unlabelled_vectors = cached
+            return cached
+        if cached.corpus_revision is None:
+            return None
+        deltas = self.store.anchor_deltas_since(cached.corpus_revision, corpus_revision)
+        if deltas is None:
+            return None
+        steps = sum(_unlabelled_revision_steps(row) for delta in deltas for row in delta.rows)
+        if cached.revision + steps != unlabelled_rev:
+            return None
+        return cached.with_deltas(
+            deltas, new_revision=unlabelled_rev, new_corpus_revision=corpus_revision,
+        )
+
+    def _unlabelled_vector_source(
+        self, corpus_revision: int, width: int,
+    ) -> _AnchorVectorCache | None:
+        read_revision = self.store.unlabelled_anchor_vector_revision
+        vector_revision = read_revision()
+        if vector_revision is None:
+            return None
+        key = (width, (None, True))
+        updated = self._advance_unlabelled_vectors(corpus_revision, vector_revision)
+        if updated is not None and key in updated.by_width:
+            self._unlabelled_vectors = updated
+            return updated
+        cached = _AnchorVectorCache(
+            vector_revision, read_revision, self.store, {}, True,
+            corpus_revision=corpus_revision,
+        )
+        self._unlabelled_vectors = cached
+        return cached
+
+    def _sync_anchor_caches(self, encoder: str) -> None:
+        """Advance warm anchor caches across committed store deltas, or invalidate on gaps."""
+        if (
+            self._anchor_vectors is None
+            and self._unlabelled_vectors is None
+            and self._anchor_text_cache is None
+        ):
             return
-        unlabelled_count = sum(1 for row in delta.rows if row.old_encoder_id is None)
-        all_foreign_empty = False
-        if self._anchor_text_cache is not None and self._anchor_text_cache.encoder == delta.encoder_id:
-            all_foreign_empty = self._anchor_text_cache.apply_refresh(delta)
-        if self._unlabelled_vectors is not None:
-            if all_foreign_empty:
-                self._unlabelled_vectors = None
-            elif (
-                delta.pre_unlabelled_revision is not None
-                and delta.post_unlabelled_revision == delta.pre_unlabelled_revision + unlabelled_count
-                and self._unlabelled_vectors.revision == delta.pre_unlabelled_revision
+        if not self.store.cacheable_read:
+            return
+        with self.store.read_snapshot():
+            revision = self.store.query_anchor_revision()
+            if revision is None:
+                return
+            all_foreign_empty = False
+            text_cache = self._anchor_text_cache
+            if (
+                text_cache is not None
+                and text_cache.encoder == encoder
+                and text_cache.scoped_revisions
+                and text_cache.checked_at is not None
+                and text_cache.checked_at[1] == 0
             ):
-                if unlabelled_count > 0:
-                    updated = self._unlabelled_vectors.with_refresh(
-                        delta, new_revision=delta.post_unlabelled_revision,
+                if text_cache.checked_at[0] < revision:
+                    deltas = self.store.anchor_deltas_since(text_cache.checked_at[0], revision)
+                    if deltas is not None:
+                        text_cache.apply_deltas(self.store, deltas, new_revision=revision)
+                all_foreign_empty = text_cache.empty_all is not None
+
+            if self._unlabelled_vectors is not None:
+                if all_foreign_empty:
+                    self._unlabelled_vectors = None
+                else:
+                    unlabelled_rev = self.store.unlabelled_anchor_vector_revision()
+                    updated = (
+                        None if unlabelled_rev is None
+                        else self._advance_unlabelled_vectors(revision, unlabelled_rev)
                     )
                     if updated is None or (updated.layouts and not any(updated.layouts.values())):
                         self._unlabelled_vectors = None
                     else:
                         self._unlabelled_vectors = updated
-            elif unlabelled_count > 0:
-                self._unlabelled_vectors = None
-        if self._anchor_vectors is not None:
-            if (
-                delta.pre_query_revision is not None
-                and delta.post_query_revision == delta.pre_query_revision + count
-                and self._anchor_vectors.revision == delta.pre_query_revision
-            ):
-                self._anchor_vectors = self._anchor_vectors.with_refresh(
-                    delta, new_revision=delta.post_query_revision,
-                )
-            else:
-                self._anchor_vectors = None
+
+            vectors = self._anchor_vectors
+            if vectors is not None and vectors.revision != revision:
+                deltas = self.store.anchor_deltas_since(vectors.revision, revision)
+                if deltas is not None:
+                    self._anchor_vectors = vectors.with_deltas(deltas, new_revision=revision)
+                else:
+                    self._anchor_vectors = None
 
     def prepare_anchor_history(
         self, query: _PreparedQuery, *, scope: str | None, ambient_context: dict[str, Any] | None,
@@ -2292,12 +2438,20 @@ class MemoryRecallService:
             self._anchor_vectors = None
             return self.store
         cached = self._anchor_vectors
-        if cached is None or cached.revision != revision or (encoder_id and cached.encoder_id != encoder_id):
-            cached = _AnchorVectorCache(
-                revision, self.store.query_anchor_revision, self.store, {},
-                self.store.has_live_query_anchors(), encoder_id,
-            )
-            self._anchor_vectors = cached
+        if cached is not None and (not encoder_id or cached.encoder_id == encoder_id):
+            if cached.revision == revision:
+                return cached if cached.has_anchors else None
+            deltas = self.store.anchor_deltas_since(cached.revision, revision)
+            if deltas is not None:
+                updated = cached.with_deltas(deltas, new_revision=revision)
+                if updated is not None:
+                    self._anchor_vectors = updated
+                    return updated if updated.has_anchors else None
+        cached = _AnchorVectorCache(
+            revision, self.store.query_anchor_revision, self.store, {},
+            self.store.has_live_query_anchors(), encoder_id,
+        )
+        self._anchor_vectors = cached
         return cached if cached.has_anchors else None
 
     def _admit_anchor_seeds(
