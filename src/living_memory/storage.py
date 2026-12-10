@@ -3028,7 +3028,7 @@ class MemoryStore:
 
     def _has_connection_weight_indexes(self) -> bool:
         schema_version = int(self._conn.execute("PRAGMA schema_version").fetchone()[0])
-        cached = self._connection_weight_indexes_cache
+        cached = getattr(self, "_connection_weight_indexes_cache", None)
         if cached is not None and cached[0] == schema_version:
             return cached[1]
         expected = (
