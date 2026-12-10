@@ -89,6 +89,7 @@ from living_memory.feedback import (
     prepared_feedback,
     prepared_read_feedback,
 )
+from living_memory.http_sessions import install_persistent_http_sessions
 from living_memory import storage as storage_module
 from living_memory.storage import MemoryStore
 from living_memory.temporal import parse_timestamp
@@ -291,6 +292,7 @@ def create_mcp_server(
     auth_state = _AuthTokenState(token_value, auth_provider)
     runtime_lock = RLock()
     _attach(mcp, "memory_store", store)
+    _attach(mcp, "runtime_lock", runtime_lock)
     _attach(mcp, "auth_token_state", auth_state)
     if expose_attest is None:
         expose_attest = os.environ.get("LM_EXPOSE_ATTEST", "") == "1"
@@ -318,6 +320,8 @@ def create_mcp_server(
         default_scope=store.config.default_scope,
         code_identity=_loaded_code_identity(),
     )
+    if mcp_factory is None:
+        install_persistent_http_sessions(mcp, store=store, runtime_lock=runtime_lock)
     return mcp
 
 
@@ -937,6 +941,34 @@ class _SessionlessNotificationShim:
         await self.app(scope, replay, send)
 
 
+def _http_middleware(mount_path: str = "/mcp") -> list[Any]:
+    """Return ASGI middleware applied to the HTTP/SSE MCP app."""
+
+    try:
+        from starlette.middleware import Middleware
+    except ImportError:
+        return []
+    return [Middleware(_SessionlessNotificationShim, mount_path=mount_path)]
+
+
+def create_http_app(
+    mcp: Any,
+    *,
+    transport: str = "http",
+    mount_path: str = "/mcp",
+    middleware: Sequence[Any] | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Build the ASGI HTTP application for a Living Memory FastMCP instance."""
+
+    combined_middleware = [*_http_middleware(mount_path), *(middleware or ())]
+    return mcp.http_app(
+        transport=transport,
+        middleware=combined_middleware,
+        **kwargs,
+    )
+
+
 def run_server(
     db_path: str | Path | None = None,
     *,
@@ -965,15 +997,11 @@ def run_server(
     # fires notifications/roots/list_changed before it has threaded the session id
     # (e.g. agy over a higher-latency path) gets 202 instead of a fatal 400. Going
     # through FastMCP's run() (rather than serving uvicorn by hand) keeps its proper
-    # signal/lifespan shutdown handling.
-    try:
-        from starlette.middleware import Middleware
-
-        run_kwargs["middleware"] = [
-            Middleware(_SessionlessNotificationShim, mount_path="/mcp")
-        ]
-    except ImportError:
-        pass
+    # signal/lifespan shutdown handling, while mcp.http_app() provides persistent
+    # Streamable HTTP sessions across restarts.
+    middleware = _http_middleware("/mcp")
+    if middleware:
+        run_kwargs["middleware"] = middleware
     mcp.run(**run_kwargs)
 
 
