@@ -237,7 +237,10 @@ def test_native_disabled_sections_skip_preparation_and_recall(runtime, monkeypat
     def unexpected(*args, **kwargs):
         pytest.fail("disabled prompt sections started retrieval work")
 
-    for name in ("prepare_query", "refresh_pending_chunks", "prepare_anchor_history", "memory_recall"):
+    for name in (
+        "prepare_query", "refresh_pending_chunks", "refresh_pending_anchors",
+        "prepare_anchor_history", "memory_recall",
+    ):
         monkeypatch.setattr(MemoryRecallService, name, unexpected)
 
     async def scenario():

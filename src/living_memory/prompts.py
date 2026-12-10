@@ -91,7 +91,11 @@ def retrieval_context_prompt(
         prepared = task if isinstance(task, _PreparedQuery) else service.prepare_query(query)
         if repair_pending:
             service.refresh_pending_chunks(query=prepared, scope=scope, ambient_context=ambient, guard=guard)
-        task = service.prepare_anchor_history(prepared, scope=scope, ambient_context=ambient, guard=guard)
+            service.refresh_pending_anchors(query=prepared, scope=scope, ambient_context=ambient, guard=guard)
+        task = service.prepare_anchor_history(
+            prepared, scope=scope, ambient_context=ambient, guard=guard,
+            repair_pending=repair_pending,
+        )
     else:
         task = query
 

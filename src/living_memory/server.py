@@ -1331,8 +1331,12 @@ def _register_tools(
             recall_service.refresh_pending_chunks(
                 query=prepared_query, scope=scope, ambient_context=ambient_context, guard=lambda: runtime_lock,
             )
+            recall_service.refresh_pending_anchors(
+                query=prepared_query, scope=scope, ambient_context=ambient_context, guard=lambda: runtime_lock,
+            )
         prepared_query = recall_service.prepare_anchor_history(
             prepared_query, scope=scope, ambient_context=ambient_context, depth=depth, guard=lambda: runtime_lock,
+            repair_pending=True,
         )
 
         def form_response(

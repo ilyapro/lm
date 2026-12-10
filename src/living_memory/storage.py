@@ -6074,13 +6074,20 @@ class MemoryStore:
             "SELECT 1 FROM metadata WHERE key = ?", (_ANCHOR_TEXT_SCOPED,)
         ).fetchone() is not None
 
-    def foreign_anchor_text_revision(self, encoder: str, scope: str) -> int:
-        """Probe only this scope's counters, excluding the encoder used by the reader."""
+    def foreign_anchor_text_revision(self, encoder: str, scope: str | None = None) -> int:
+        """Probe scoped counters excluding ``encoder`` (one scope or all scopes)."""
+        if scope is not None:
+            return self._conn.execute(
+                """WITH partition(prefix) AS (SELECT ? || hex(?))
+                   SELECT COALESCE(SUM(value), 0) FROM partition CROSS JOIN metadata
+                   WHERE key >= prefix || ':' AND key < prefix || ';' AND key != prefix || '::' || ?""",
+                (_ANCHOR_TEXT_SCOPED, scope, encoder),
+            ).fetchone()[0]
         return self._conn.execute(
-            """WITH partition(prefix) AS (SELECT ? || hex(?))
-               SELECT COALESCE(SUM(value), 0) FROM partition CROSS JOIN metadata
-               WHERE key >= prefix || ':' AND key < prefix || ';' AND key != prefix || '::' || ?""",
-            (_ANCHOR_TEXT_SCOPED, scope, encoder),
+            """SELECT COALESCE(SUM(value), 0) FROM metadata
+               WHERE key >= ? AND key < ?
+                 AND NOT (instr(key, '::') > 0 AND substr(key, instr(key, '::') + 2) = ?)""",
+            (_ANCHOR_TEXT_SCOPED, _ANCHOR_TEXT_PREFIX + "0", encoder),
         ).fetchone()[0]
 
     def unlabelled_anchor_vector_revision(self) -> int | None:
@@ -6118,6 +6125,82 @@ class MemoryStore:
             (*params, *(scopes or ())),
         ):
             yield anchor_id, text
+
+    def list_pending_query_anchors(
+        self,
+        encoder_id: str,
+        *,
+        scopes: Sequence[str] | None = None,
+        limit: int = 32,
+        after: str | None = None,
+    ) -> list[tuple[str, str]]:
+        """Live anchors needing an embedding in ``encoder_id``, as ``(id, query)``."""
+        if not encoder_id or limit <= 0 or not self._anchor_tables_present() or not self._anchor_has_encoder():
+            return []
+        clauses = ["decayed = 0", "encoder_id IS NOT ?"]
+        params: list[Any] = [str(encoder_id)]
+        if scopes is not None:
+            scope_list = [normalize_scope(scope) for scope in scopes]
+            if not scope_list:
+                return []
+            placeholders = ",".join("?" for _ in scope_list)
+            clauses.append(f"scope IN ({placeholders})")
+            params.extend(scope_list)
+
+        def fetch(extra: str, extra_params: tuple[Any, ...], remaining: int) -> list[tuple[str, str]]:
+            where = " AND ".join((*clauses, extra)) if extra else " AND ".join(clauses)
+            return [
+                (str(row[0]), str(row[1]))
+                for row in self._conn.execute(
+                    f"SELECT id, query FROM {QUERY_ANCHOR_TABLE} WHERE {where} ORDER BY id ASC LIMIT ?",
+                    (*params, *extra_params, remaining),
+                )
+            ]
+
+        if after is None:
+            return fetch("", (), int(limit))
+        rows = fetch("id > ?", (str(after),), int(limit))
+        if len(rows) < int(limit):
+            rows.extend(fetch("id <= ?", (str(after),), int(limit) - len(rows)))
+        return rows
+
+    def refresh_query_anchor_embeddings(
+        self,
+        updates: Sequence[tuple[str, str, Sequence[float]]],
+        *,
+        encoder_id: str,
+        now: str | None = None,
+    ) -> set[str]:
+        """Persist refreshed vectors for active, unchanged foreign/unlabelled anchors."""
+        if not updates or not encoder_id or not self._anchor_tables_present() or not self._anchor_has_encoder():
+            return set()
+        encoder = str(encoder_id)
+        stamp = now or _utc_now()
+        prepared: list[tuple[str, str, int, bytes]] = []
+        for anchor_id, expected_query, embedding in updates:
+            if not (isinstance(embedding, EncodedVector) and embedding.encoder_id == encoder):
+                continue
+            vector = [float(value) for value in embedding]
+            if not vector:
+                continue
+            prepared.append((str(anchor_id), str(expected_query), len(vector), pack_chunk_embedding(vector)))
+        if not prepared:
+            return set()
+        updated: set[str] = set()
+        with self.transaction(immediate=True):
+            for anchor_id, expected_query, dimensions, blob in prepared:
+                cursor = self._conn.execute(
+                    f"""
+                    UPDATE {QUERY_ANCHOR_TABLE}
+                    SET embedding = ?, dimensions = ?, encoder_id = ?, updated_at = ?
+                    WHERE id = ? AND query = ? AND decayed = 0
+                      AND (encoder_id IS NULL OR encoder_id != ?)
+                    """,
+                    (blob, dimensions, encoder, stamp, anchor_id, expected_query, encoder),
+                )
+                if cursor.rowcount > 0:
+                    updated.add(anchor_id)
+        return updated
 
     def query_anchor_vector_layout(
         self, dimensions: int, *, space: tuple[str | None, bool] | None = None,
