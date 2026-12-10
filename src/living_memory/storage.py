@@ -7878,10 +7878,14 @@ def _duplicate_nodes_batch(
         return result
     identities: dict[str, tuple[str, Any]] = {}
     for batch in _node_read_batches(matched_endpoints, batch_size=900):
-        placeholders = ",".join("?" for _ in batch)
-        for row in connection.execute(
-            f"SELECT * FROM nodes WHERE id IN ({placeholders})", batch,
-        ).fetchall():
+        if len(batch) == 1:
+            node_rows = connection.execute("SELECT * FROM nodes WHERE id = ?", (batch[0],)).fetchall()
+        else:
+            placeholders = ",".join("?" for _ in batch)
+            node_rows = connection.execute(
+                f"SELECT * FROM nodes WHERE id IN ({placeholders})", batch,
+            ).fetchall()
+        for row in node_rows:
             original = _node_from_row(row)
             # Correction history changes validity, not the source of an exact copy.
             # Keep its lineage so a later teach can refresh owners of the prior copy.

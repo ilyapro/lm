@@ -1341,16 +1341,19 @@ def _materialize_procedural_schemas(
             # The pass can yield between loading its snapshot and writing this
             # group. A committed correction and the group's current sources
             # are authoritative at the write boundary.
-            observation = _SourceObservation(store, (existing.id,) if existing is not None else ())
             if existing is not None:
-                existing = observation.get_node(existing.id)
+                existing = store.get_node(existing.id)
                 if (
                     existing is None or existing.decayed or existing.corrections
                     or existing.materializer != "procedural"
                     or (existing.scope, _schema_group_id(existing)) != (group_scope, group_id)
-                    or _is_superseded(observation, existing.id)
+                    or _is_superseded(store, existing.id)
                 ):
                     continue
+            observation = _SourceObservation(store, ())
+            if existing is not None and _can_prime(observation):
+                observation.nodes[existing.id] = existing
+                observation.edges[(None, existing.id, "supersedes")] = []
             assessment = _current_derivation(
                 store, existing, additional=by_id.values(), observation=observation,
             )
@@ -2141,10 +2144,13 @@ def _materialize_cluster(
                 with step():
                     nested = store.connection.in_transaction
                     with store.transaction():
-                        observation = _SourceObservation(store, (owner_id,))
-                        owner = observation.get_node(owner_id)
-                        if owner is None or not _active_cluster_owner(observation, owner, cluster.scope):
+                        owner = store.get_node(owner_id)
+                        if owner is None or not _active_cluster_owner(store, owner, cluster.scope):
                             break
+                        observation = _SourceObservation(store, ())
+                        if _can_prime(observation):
+                            observation.nodes[owner.id] = owner
+                            observation.edges[(None, owner.id, "supersedes")] = []
                         inputs = _cluster_owner_inputs(
                             store, cluster, owner, other_id, observation=observation,
                         )
