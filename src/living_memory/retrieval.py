@@ -1583,23 +1583,23 @@ class MemoryRecallService:
                 after=after,
             )
             if not pending and identity is not None:
+                if (
+                    not plan.restricted
+                    and self._anchor_text_cache is not None
+                    and self._anchor_text_cache.encoder == encoder_id
+                    and self._anchor_text_cache.scoped_revisions
+                ):
+                    self._anchor_text_cache.by_scope.clear()
+                    self._anchor_text_cache.empty_scopes.clear()
+                    self._anchor_text_cache.empty_all = identity[0]
+                    self._anchor_text_cache.checked_at = None
+                    self._anchor_text_cache.checked_scopes = None
                 self._complete_anchor_plans[scopes] = (encoder_id, identity)
                 self._complete_anchor_plans.move_to_end(scopes)
                 if len(self._complete_anchor_plans) > LAZY_CHUNK_PLAN_LIMIT:
                     self._complete_anchor_plans.popitem(last=False)
-                if not plan.restricted:
-                    if self._unlabelled_vectors is not None:
-                        self._unlabelled_vectors = None
-                    if (
-                        self._anchor_text_cache is not None
-                        and self._anchor_text_cache.encoder == encoder_id
-                        and self._anchor_text_cache.scoped_revisions
-                    ):
-                        self._anchor_text_cache.by_scope.clear()
-                        self._anchor_text_cache.empty_scopes.clear()
-                        self._anchor_text_cache.empty_all = identity[0]
-                        self._anchor_text_cache.checked_at = None
-                        self._anchor_text_cache.checked_scopes = None
+                if not plan.restricted and self._unlabelled_vectors is not None:
+                    self._unlabelled_vectors = None
             return pending
 
     def _pending_plan_identity(self, plan: ScopePlan) -> tuple[int, ...] | None:

@@ -589,4 +589,3 @@ def test_background_drain_stops_on_stalled_encoder_and_mid_drain_shutdown(tmp_pa
     finally:
         mcp2.auto_consolidation.close()
         mcp2.memory_store.close()
-
