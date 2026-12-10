@@ -366,6 +366,7 @@ class _NodeAdjacency:
     tied_incoming_in_frontier: tuple[tuple[str, bool], ...]
     source_edges: tuple[Connection, ...] | None = None
     source_neighbors: list[tuple[str, float]] | None = None
+    source_tied_incoming_in_frontier: tuple[tuple[str, bool], ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2848,18 +2849,19 @@ class MemoryRecallService:
             reusable: dict[str, list[tuple[str, float]]] = {}
             for node_id in requested_set:
                 cached = node_observations.get(node_id)
-                if cached is None or not all(
-                    (src in requested_set) == in_frontier
-                    for src, in_frontier in cached.tied_incoming_in_frontier
-                ):
+                if cached is None:
                     continue
                 if source_only:
                     if cached.source_clean:
-                        reusable[node_id] = cached.neighbors
+                        tied_incoming = cached.tied_incoming_in_frontier
                     elif cached.source_neighbors is not None:
-                        reusable[node_id] = cached.source_neighbors
+                        if cached.source_tied_incoming_in_frontier is None:
+                            continue
+                        tied_incoming = cached.source_tied_incoming_in_frontier
                     elif cached.source_edges is not None:
-                        projected: list[tuple[float, str, tuple[str, float]]] = []
+                        projected: list[
+                            tuple[float, str, Connection, tuple[str, float]]
+                        ] = []
                         for edge in cached.source_edges:
                             sw = source_relation_weight(edge.type, edge.weight, edge.metadata)
                             if sw <= 0.0:
@@ -2870,11 +2872,42 @@ class MemoryRecallService:
                                 decision_mode=decision_mode,
                             )
                             if trav is not None:
-                                projected.append((sw, edge.created_at, trav))
+                                projected.append((sw, edge.created_at, edge, trav))
                         projected.sort(key=lambda item: (item[0], item[1]), reverse=True)
-                        cached.source_neighbors = [item[2] for item in projected]
+                        source_tied_incoming: dict[str, bool] = {}
+                        for index, (sw, created_at, edge, _) in enumerate(projected):
+                            prev_tie = (
+                                index > 0
+                                and (projected[index - 1][0], projected[index - 1][1])
+                                == (sw, created_at)
+                            )
+                            next_tie = (
+                                index + 1 < len(projected)
+                                and (projected[index + 1][0], projected[index + 1][1])
+                                == (sw, created_at)
+                            )
+                            if (prev_tie or next_tie) and edge.target_id == node_id and edge.source_id != node_id:
+                                source_tied_incoming[edge.source_id] = edge.source_id in requested_set
+                        cached.source_neighbors = [item[3] for item in projected]
+                        cached.source_tied_incoming_in_frontier = tuple(source_tied_incoming.items())
+                        tied_incoming = cached.source_tied_incoming_in_frontier
+                    else:
+                        continue
+                    if not all(
+                        (src in requested_set) == in_frontier
+                        for src, in_frontier in tied_incoming
+                    ):
+                        continue
+                    if cached.source_clean:
+                        reusable[node_id] = cached.neighbors
+                    elif cached.source_neighbors is not None:
                         reusable[node_id] = cached.source_neighbors
                 else:
+                    if not all(
+                        (src in requested_set) == in_frontier
+                        for src, in_frontier in cached.tied_incoming_in_frontier
+                    ):
+                        continue
                     reusable[node_id] = cached.neighbors
 
             if len(reusable) == len(requested_set):
@@ -2899,28 +2932,34 @@ class MemoryRecallService:
             connections = self.store.list_recall_connections(
                 query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
             )
-            if optimistic_source_partial and any(
-                len(edges) >= MAX_NEIGHBORS_PER_NODE for edges in connections.values()
-            ):
-                query_ids = node_ids
-                query_frontier = requested_set
-                optimistic_source_partial = False
-                connections = self.store.list_recall_connections(
-                    query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
-                )
+            if optimistic_source_partial:
+                reusable_targets = frozenset().union(*(
+                    node_observations[node_id].outgoing_targets for node_id in reusable
+                ))
+                if any(
+                    node_id in reusable_targets and len(edges) >= MAX_NEIGHBORS_PER_NODE
+                    for node_id, edges in connections.items()
+                ):
+                    query_ids = node_ids
+                    query_frontier = requested_set
+                    optimistic_source_partial = False
+                    connections = self.store.list_recall_connections(
+                        query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
+                    )
             fetched: dict[str, list[tuple[str, float]]] = {node_id: [] for node_id in connections}
             batch_needs_projection = False
             for node_id, edges in connections.items():
                 node_needs_projection = False
                 node_has_file_evidence = False
                 for edge in edges:
-                    if not source_only:
+                    if not source_only and needs_source_projection(
+                        edge.type, edge.weight, edge.metadata
+                    ):
+                        historical_edges = True
+                        batch_needs_projection = True
+                        node_needs_projection = True
                         if edge.type == "related" and has_file_evidence(edge.metadata):
                             node_has_file_evidence = True
-                        if needs_source_projection(edge.type, edge.weight, edge.metadata):
-                            historical_edges = True
-                            batch_needs_projection = True
-                            node_needs_projection = True
                     traversal = _traversal(
                         edge, node_id, causal_mode=causal_mode,
                         decision_mode=decision_mode,
