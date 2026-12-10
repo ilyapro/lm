@@ -38,7 +38,9 @@ def _recall_signature(results):
     ]
 
 
-@pytest.mark.parametrize("mode", ["repair-false", "read-only-store", "old-read-only-schema"])
+@pytest.mark.parametrize(
+    "mode", ["repair-false", "read-only-store", "read-only-borrowed", "old-read-only-schema"],
+)
 def test_read_only_contracts_never_write_anchors(tmp_path, mode):
     model = LocalEmbeddingModel(backend="hash")
     path = tmp_path / "ro.db"
@@ -67,6 +69,17 @@ def test_read_only_contracts_never_write_anchors(tmp_path, mode):
                 DROP TRIGGER query_anchor_corpus_update;
                 ALTER TABLE query_anchors DROP COLUMN encoder_id;
             """)
+        if mode == "read-only-borrowed":
+            with ReadOnlyAuditStore.from_store(store) as reader:
+                before = list(reader.connection.iterdump())
+                service = MemoryRecallService(reader, embedder=model)
+                results = service.memory_recall(
+                    "legacy migration question", scope="global", depth=1,
+                    repair_pending=True, log_access=False, log_event=False,
+                )
+                assert [r.node_id for r in results] == ["n1"]
+                assert list(reader.connection.iterdump()) == before
+            return
 
     opener = MemoryStore if mode == "repair-false" else ReadOnlyAuditStore.open_path
     with opener(path) as reader:
