@@ -363,7 +363,15 @@ def test_partition_gather_preserves_order_width_and_normalization(tmp_path, monk
                        if block.dimension == len(query)]
             assert len(gathered) == len(scanned) == 1
             query_array = retrieval._as_query_array(query)
-            assert resolved_scores(gathered[0], query, query_array) == resolved_scores(scanned[0], query, query_array)
+            actual = resolved_scores(gathered[0], query, query_array)
+            expected = resolved_scores(scanned[0], query, query_array)
+            if numpy:
+                assert [(nid, cid) for _, nid, cid in actual] == [(nid, cid) for _, nid, cid in expected]
+                assert [score for score, _, _ in actual] == pytest.approx(
+                    [score for score, _, _ in expected], abs=1e-7, rel=1e-7,
+                )
+            else:
+                assert actual == expected
         assert recall(warm) == recall(service(store))
 
 

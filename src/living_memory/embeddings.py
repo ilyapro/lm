@@ -265,6 +265,7 @@ _SYNONYMS = {
 }
 
 _TOKEN_RE = re.compile(r"\w+", flags=re.UNICODE)
+_CAMEL_CASE_RE = re.compile(r"([a-z])([A-Z])")
 
 # ---------------------------------------------------------------------------
 # Russian light stemmer (Snowball-Russian endings) for Cyrillic tokens.
@@ -555,7 +556,7 @@ def cyrillic_prefix_terms(text: str) -> list[str]:
 
     if not cyrillic_stem_enabled():
         return []
-    separated = re.sub(r"([a-z])([A-Z])", r"\1 \2", text)
+    separated = _CAMEL_CASE_RE.sub(r"\1 \2", text)
     separated = separated.replace("_", " ").replace("-", " ").replace("/", " ").replace(".", " ")
     terms: dict[str, None] = {}
     for raw in _TOKEN_RE.findall(separated.lower()):
@@ -976,7 +977,7 @@ def distinct_evidence_tokens(text: str) -> set[str]:
 
 
 def _raw_tokens(text: str) -> list[str]:
-    separated = re.sub(r"([a-z])([A-Z])", r"\1 \2", text)
+    separated = _CAMEL_CASE_RE.sub(r"\1 \2", text)
     separated = separated.replace("_", " ").replace("-", " ").replace("/", " ").replace(".", " ")
     normalized = separated.lower().replace("ё", "е")
     return _TOKEN_RE.findall(normalized)
@@ -984,10 +985,23 @@ def _raw_tokens(text: str) -> list[str]:
 
 def _canonical_tokens(raw_tokens: Iterable[str], *, evidence: bool) -> Iterator[str]:
     stop_words = _EVIDENCE_STOP_WORDS if evidence else _STOP_WORDS
+    canonical_fn = _canonical_token
+    if canonical_fn is _DEFAULT_CANONICAL_TOKEN:
+        cyrillic = cyrillic_stem_enabled()
+        cached = _canonical_token_cached
+        uncached = cached.__wrapped__
+        max_len = _CANONICAL_TOKEN_MAX_LENGTH
+        for token in raw_tokens:
+            if token in stop_words or (not evidence and token.isdigit()):
+                continue
+            canonical = cached(token, cyrillic) if len(token) <= max_len else uncached(token, cyrillic)
+            if canonical and canonical not in stop_words:
+                yield canonical
+        return
     for token in raw_tokens:
         if token in stop_words or (not evidence and token.isdigit()):
             continue
-        canonical = _canonical_token(token)
+        canonical = canonical_fn(token)
         if canonical and canonical not in stop_words:
             yield canonical
 
@@ -1065,16 +1079,20 @@ def _embed_hash(text: str, dimensions: int) -> list[float]:
 _CANONICAL_TOKEN_MAX_LENGTH = 128
 
 
+def _canonical_token_for_policy(token: str, cyrillic: bool) -> str:
+    if len(token) <= _CANONICAL_TOKEN_MAX_LENGTH:
+        return _canonical_token_cached(token, cyrillic)
+    return _canonical_token_cached.__wrapped__(token, cyrillic)
+
+
 def _canonical_token(token: str) -> str:
-    normalize = (
-        _canonical_token_cached
-        if len(token) <= _CANONICAL_TOKEN_MAX_LENGTH
-        else _canonical_token_cached.__wrapped__
-    )
-    return normalize(token, cyrillic_stem_enabled())
+    return _canonical_token_for_policy(token, cyrillic_stem_enabled())
 
 
-@lru_cache(maxsize=4096)
+_DEFAULT_CANONICAL_TOKEN = _canonical_token
+
+
+@lru_cache(maxsize=16384)
 def _canonical_token_cached(token: str, cyrillic: bool) -> str:
     """Canonical form under an explicit policy, independent of environment."""
 

@@ -51,8 +51,25 @@ def full_pool_oracle(blocks, query):
             q = retrieval._as_query_array(query)
             if q is None:
                 continue
-            rows = block.rows / block.norms[:, None] if block.needs_normalization else block.rows
-            similarities = rows @ q
+            if block.rows is None and block.gather_plan is not None:
+                plan = block.gather_plan
+                normalize = block.needs_normalization
+                per_block = [
+                    (src.rows / src.norms[:, None] if normalize else src.rows) @ q
+                    for src in plan.blocks
+                ]
+                similarities = np.concatenate([
+                    per_block[int(block_idx)][
+                        int(plan.blocks[int(block_idx)].starts[int(local_idx)]):
+                        (int(plan.blocks[int(block_idx)].starts[int(local_idx) + 1])
+                         if int(local_idx) + 1 < len(plan.blocks[int(block_idx)].starts)
+                         else plan.blocks[int(block_idx)].row_count)
+                    ]
+                    for block_idx, local_idx in zip(plan.node_block_idx, plan.node_local_idx)
+                ])
+            else:
+                rows = block.rows / block.norms[:, None] if block.needs_normalization else block.rows
+                similarities = rows @ q
             maxima = np.maximum.reduceat(similarities, block.starts)
             scores = np.clip(maxima, 0.0, None)
             scores -= retrieval.LENGTH_BIAS_LOG2_COEFFICIENT * block.log2_chunk_counts

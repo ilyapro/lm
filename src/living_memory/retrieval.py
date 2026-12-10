@@ -28,13 +28,20 @@ from operator import itemgetter
 from math import log2, sqrt
 from typing import Any, Callable
 
+from living_memory import embeddings as _embeddings
 from living_memory.consolidation import memory_connect
 from living_memory.edge_derivation import CONTENT_REFERENCE_KIND, DERIVED_FROM_KIND
 from living_memory.embeddings import (
+    _CYRILLIC_STEM_SYNONYMS,
+    _DEFAULT_CANONICAL_TOKEN,
+    _EVIDENCE_STOP_WORDS,
+    _SYNONYMS,
     EncodedVector,
     LocalEmbeddingModel,
+    _canonical_token_for_policy,
     cosine_similarity,
     cyrillic_prefix_terms,
+    cyrillic_stem_enabled,
     distinct_evidence_tokens,
     repair_search_terms,
     tokenize,
@@ -323,6 +330,7 @@ class _ChunkBlock:
     source_versions: tuple[str, ...] = ()
     chunk_ids: tuple[str, ...] = ()
     encoder_id: str | None = None
+    gather_plan: _ChunkGatherPlan | None = None
 
     @property
     def needs_normalization(self) -> bool:
@@ -341,22 +349,19 @@ class _ScopeChunkIndex:
 
 @dataclass(frozen=True, slots=True)
 class _ChunkGatherPlan:
-    """Reusable row placement and pooling metadata, without a second matrix."""
+    """Reusable node-order and pooling metadata for zero-copy broad scoring."""
 
     blocks: tuple[_ChunkBlock, ...]
-    positions: tuple[Any, ...]
+    node_positions: tuple[Any, ...]
+    node_block_idx: Any
+    node_local_idx: Any
     template: _ChunkBlock
 
-    def gather(self) -> _ChunkBlock:
-        if not self.positions:
+    def view(self) -> _ChunkBlock:
+        if not self.node_positions:
             # Scalar rows are references to the immutable per-scope tuples.
             return self.template
-        rows = _np.empty(
-            (self.template.row_count, self.template.dimension), dtype=CHUNK_EMBEDDING_DTYPE,
-        )
-        for block, positions in zip(self.blocks, self.positions, strict=True):
-            rows[positions] = block.rows
-        return replace(self.template, rows=rows)
+        return replace(self.template, gather_plan=self)
 
 
 class _AnchorTextIndex:
@@ -889,11 +894,12 @@ class _PromptDiscovery:
     plan: ScopePlan
     by_limit: dict[int, dict[str, _Candidate]]
     coverage: dict[str, float]
+    matcher: _LexicalMatcher
 
-    def lexical_support(self, query_terms: set[str], content: str) -> float:
+    def lexical_support(self, content: str) -> float:
         version = _content_fingerprint(content)
         if version not in self.coverage:
-            self.coverage[version] = _lexical_support(query_terms, content)
+            self.coverage[version] = self.matcher.support(content)
         return self.coverage[version]
 
 
@@ -1369,6 +1375,7 @@ class MemoryRecallService:
         """Prepare bounded seeds for the active selectors within their shared snapshot."""
         groups: dict[int, dict[str, _Candidate]] = {}
         matched_by_version: dict[str, set[str]] = {}
+        matcher = _LexicalMatcher(_lexical_terms(query.text))
         scope_limits = {limit: _bm25_scope_limit(limit) for limit in limits}
         shared_nodes: dict[str, Node] | None = {} if len(scope_limits) > 1 else None
         rows = {}
@@ -1380,7 +1387,7 @@ class MemoryRecallService:
             candidates = groups[limit] = {}
             self._collect_bm25(query.text, plan, candidates, max_results=limit,
                                matched_by_version=matched_by_version, rows=rows.get(per_scope),
-                               shared_nodes=shared_nodes)
+                               shared_nodes=shared_nodes, matcher=matcher)
         del rows
         if query.encoder_id is not None:
             lexical_ids = set().union(*(group.keys() for group in groups.values()))
@@ -1393,9 +1400,9 @@ class MemoryRecallService:
                 keep = _vector_keep_n(plan, limit)
                 winners = discovery[:keep] if keep < len(discovery) else discovery
                 self._admit_vector(plan, candidates, winners, lexical, shared_nodes=shared_nodes)
-        term_count = len(_lexical_terms(query.text))
+        term_count = matcher.term_count
         coverage = {version: len(matched) / term_count for version, matched in matched_by_version.items()}
-        return replace(query, prompt_discovery=_PromptDiscovery(plan, groups, coverage))
+        return replace(query, prompt_discovery=_PromptDiscovery(plan, groups, coverage, matcher))
 
     def _select_recall(
         self, prepared: _PreparedQuery, *, scope: str | None,
@@ -1409,12 +1416,13 @@ class MemoryRecallService:
             store=self.store,
         )
         discovery = prepared.prompt_discovery
-        lexical_support = _lexical_support
         if discovery is not None and discovery.plan == plan and max_results in discovery.by_limit:
             lexical_support = discovery.lexical_support
             # Graph walks and trigger collection mutate evidence independently for each depth.
             candidates = {key: replace(seed) for key, seed in discovery.by_limit[max_results].items()}
         else:
+            matcher = _LexicalMatcher(_lexical_terms(query))
+            lexical_support = matcher.support
             candidates = {}
             self._collect_bm25(query, plan, candidates, max_results=max_results)
             self._collect_vector(query_embedding, plan, candidates, max_results=max_results,
@@ -1423,10 +1431,9 @@ class MemoryRecallService:
         if not by_name:
             self._collect_schema_triggers(query, plan, candidates)
 
-        query_terms = _lexical_terms(query)
         for candidate in candidates.values():
             if not candidate.lexical_score_prepared:
-                candidate.lexical_score = lexical_support(query_terms, candidate.node.content)
+                candidate.lexical_score = lexical_support(candidate.node.content)
         lexical_ids = set(candidates)
 
         graph_depth, causal_mode = _parse_depth(depth, query)
@@ -1456,7 +1463,7 @@ class MemoryRecallService:
 
         for node_id in candidates.keys() - lexical_ids:
             candidate = candidates[node_id]
-            candidate.lexical_score = lexical_support(query_terms, candidate.node.content)
+            candidate.lexical_score = lexical_support(candidate.node.content)
 
         demotions = _merge_demotions(
             self._collect_query_demotions(plan, query_embedding, matches=anchor_matches, encoder_id=prepared.encoder_id,
@@ -2104,8 +2111,11 @@ class MemoryRecallService:
         matched_by_version: dict[str, set[str]] | None = None,
         rows: Iterable[tuple[str, float]] | None = None,
         shared_nodes: dict[str, Node] | None = None,
+        matcher: _LexicalMatcher | None = None,
     ) -> None:
-        query_terms = _lexical_terms(query)
+        if matcher is None:
+            matcher = _LexicalMatcher(_lexical_terms(query))
+        term_count = matcher.term_count
         # FTS order selects the bounded discovery set. Score admitted sources
         # by query coverage, independently of that order or corpus statistics.
         # Named scopes retain their own discovery limits; a whole-store plan
@@ -2131,19 +2141,19 @@ class MemoryRecallService:
             # Task terms extend discovery after content qualification is fixed.
             score = 0.0
             candidate.lexical_score = 0.0
-            if query_terms:
+            if term_count:
                 content = candidate.node.content
                 if matched_by_version is None:
-                    matched = query_terms.intersection(_lexical_terms(content))
+                    matched = matcher.matched_terms(content)
                 else:
                     version = _content_fingerprint(content)
                     if version not in matched_by_version:
-                        matched_by_version[version] = query_terms.intersection(_lexical_terms(content))
+                        matched_by_version[version] = matcher.matched_terms(content)
                     matched = matched_by_version[version]
-                candidate.lexical_score = len(matched) / len(query_terms)
+                candidate.lexical_score = len(matched) / term_count
                 if candidate.node.task:
-                    matched = matched.union(query_terms.intersection(_lexical_terms(candidate.node.task)))
-                score = len(matched) / len(query_terms)
+                    matched = matched.union(matcher.matched_terms(candidate.node.task))
+                score = len(matched) / term_count
             candidate.lexical_score_prepared = True
             candidate.bm25_score = max(candidate.bm25_score, score)
 
@@ -2226,10 +2236,11 @@ class MemoryRecallService:
         An outer caller transaction may contain writes that roll back, so its
         rows are never retained. MCP selection shares its snapshot with this read.
 
-        Broad queries temporarily gather rows in node/chunk order. Keeping the
-        full width block's normalization and matmul shape preserves scores and
-        stable candidate ties. Row placement is retained until its source blocks
-        change; there is no second persistent corpus matrix.
+        Broad queries score the cached per-scope blocks directly in exact
+        node/chunk order without copying a merged corpus matrix. Keeping the
+        full width block's normalization rule preserves scores and stable
+        candidate ties; the node layout is retained until its source blocks
+        change, with no second persistent corpus matrix.
         """
 
         with self.store.read_snapshot():
@@ -2258,7 +2269,7 @@ class MemoryRecallService:
                 gather = _prepare_chunk_gather(blocks)
                 if cacheable:
                     self._chunk_gathers[dimension] = gather
-            return (gather.gather(),)
+            return (gather.view(),)
         return blocks
 
     def _scope_chunk_index(
@@ -3143,6 +3154,51 @@ def _is_causal_query(query: str) -> bool:
 
 
 _LEXICAL_IDENTIFIER_RE = re.compile(r"\w+(?:[-/._]\w+)+")
+_IDENTIFIER_SEPARATORS = ("-", "/", ".", "_")
+_IDENTIFIER_NON_UNDERSCORE_SEPS = "-/."
+
+
+def _has_maximal_identifier(content: str, folded: str, ident: str) -> bool:
+    """Whether ``ident`` appears as a maximal ``_LEXICAL_IDENTIFIER_RE`` match."""
+    length = len(content)
+    ilen = len(ident)
+    pos = folded.find(ident)
+    while pos != -1:
+        end = pos + ilen
+        left_ok = pos == 0
+        if not left_ok:
+            prev = content[pos - 1]
+            if not (prev.isalnum() or prev == "_"):
+                if prev in _IDENTIFIER_NON_UNDERSCORE_SEPS and pos >= 2:
+                    prev2 = content[pos - 2]
+                    left_ok = not (prev2.isalnum() or prev2 == "_")
+                else:
+                    left_ok = True
+        if left_ok:
+            right_ok = end == length
+            if not right_ok:
+                nxt = content[end]
+                if not (nxt.isalnum() or nxt == "_"):
+                    if nxt in _IDENTIFIER_NON_UNDERSCORE_SEPS and end + 1 < length:
+                        nxt2 = content[end + 1]
+                        right_ok = not (nxt2.isalnum() or nxt2 == "_")
+                    else:
+                        right_ok = True
+            if right_ok and _LEXICAL_IDENTIFIER_RE.fullmatch(content, pos, end) is not None:
+                return True
+        pos = folded.find(ident, pos + 1)
+    return False
+
+
+def _invert_synonym_map(mapping: Mapping[str, str]) -> dict[str, tuple[str, ...]]:
+    grouped: dict[str, list[str]] = defaultdict(list)
+    for key, value in mapping.items():
+        grouped[value].append(key)
+    return {value: tuple(keys) for value, keys in grouped.items()}
+
+
+_SYNONYM_KEYS_BY_CANONICAL = _invert_synonym_map(_SYNONYMS)
+_CYRILLIC_STEM_KEYS_BY_CANONICAL = _invert_synonym_map(_CYRILLIC_STEM_SYNONYMS)
 
 
 def _lexical_terms(text: str) -> set[str]:
@@ -3158,12 +3214,175 @@ def _lexical_terms(text: str) -> set[str]:
     return terms
 
 
+_DEFAULT_LEXICAL_TERMS = _lexical_terms
+
+
+class _LexicalMatcher:
+    """Query-targeted matcher with exact parity to ``_lexical_terms``."""
+
+    __slots__ = (
+        "query_terms",
+        "term_count",
+        "_fallback",
+        "_cyrillic",
+        "_use_default_canonical",
+        "_identifier_terms",
+        "_identifier_set",
+        "_prefix_targets",
+        "_token_terms",
+        "_token_cache",
+    )
+
+    def __init__(self, query_terms: Collection[str]) -> None:
+        terms = frozenset(query_terms)
+        self.query_terms = terms
+        self.term_count = len(terms)
+        self._token_cache: dict[str, str] = {}
+        if not terms or _lexical_terms is not _DEFAULT_LEXICAL_TERMS:
+            self._fallback = bool(terms)
+            self._cyrillic = False
+            self._use_default_canonical = True
+            self._identifier_terms: tuple[str, ...] = ()
+            self._identifier_set: frozenset[str] = frozenset()
+            self._prefix_targets: tuple[tuple[str, frozenset[str]], ...] = ()
+            self._token_terms: frozenset[str] = frozenset()
+            return
+
+        self._fallback = False
+        cyrillic = cyrillic_stem_enabled()
+        self._cyrillic = cyrillic
+        self._use_default_canonical = _embeddings._canonical_token is _DEFAULT_CANONICAL_TOKEN
+
+        identifiers: list[str] = []
+        token_terms: set[str] = set()
+        for term in terms:
+            if not term:
+                continue
+            if any(sep in term for sep in _IDENTIFIER_SEPARATORS):
+                if term == term.casefold():
+                    identifiers.append(term)
+            elif (
+                term not in _EVIDENCE_STOP_WORDS
+                and term == term.lower()
+                and "ё" not in term
+                and all(ch.isalnum() for ch in term)
+            ):
+                token_terms.add(term)
+
+        self._identifier_terms = tuple(identifiers)
+        self._identifier_set = frozenset(identifiers)
+        self._token_terms = frozenset(token_terms)
+
+        raw_prefixes: dict[str, set[str]] = {}
+        for term in token_terms:
+            raw_prefixes.setdefault(term, set()).add(term)
+            for key in _SYNONYM_KEYS_BY_CANONICAL.get(term, ()):
+                raw_prefixes.setdefault(key, set()).add(term)
+            if cyrillic:
+                for stem in _CYRILLIC_STEM_KEYS_BY_CANONICAL.get(term, ()):
+                    raw_prefixes.setdefault(stem, set()).add(term)
+
+        minimal: dict[str, set[str]] = {}
+        for prefix in sorted(raw_prefixes, key=len):
+            targets = raw_prefixes[prefix]
+            for existing in minimal:
+                if prefix.startswith(existing):
+                    minimal[existing].update(targets)
+                    break
+            else:
+                minimal[prefix] = set(targets)
+
+        ordered = sorted(
+            minimal.items(),
+            key=lambda item: (item[0] not in token_terms, -len(item[0]), item[0]),
+        )
+        self._prefix_targets = tuple((prefix, frozenset(targets)) for prefix, targets in ordered)
+
+    def matched_terms(self, content: str) -> set[str]:
+        if not self.term_count or not content:
+            return set()
+        if self._fallback:
+            return set(self.query_terms.intersection(_lexical_terms(content)))
+
+        is_ascii = content.isascii()
+        low = content.lower()
+        if not is_ascii and (len(low) != len(content) or "Σ" in content):
+            return set(self.query_terms.intersection(_lexical_terms(content)))
+
+        matched: set[str] = set()
+        if self._identifier_terms:
+            folded = low if is_ascii else content.casefold()
+            if len(folded) == len(content):
+                for ident in self._identifier_terms:
+                    if _has_maximal_identifier(content, folded, ident):
+                        matched.add(ident)
+            elif any(ident in folded for ident in self._identifier_terms):
+                ident_set = self._identifier_set
+                for found in _LEXICAL_IDENTIFIER_RE.findall(content):
+                    cf = found.casefold()
+                    if cf in ident_set:
+                        matched.add(cf)
+
+        if not self._prefix_targets or len(matched) == self.term_count:
+            return matched
+
+        low_norm = low if is_ascii or "ё" not in low else low.replace("ё", "е")
+        length = len(low_norm)
+        token_terms = self._token_terms
+        token_cache = self._token_cache
+        cyrillic = self._cyrillic
+        stop_words = _EVIDENCE_STOP_WORDS
+        use_default_canonical = self._use_default_canonical
+        canonical_override = _embeddings._canonical_token
+        term_count = self.term_count
+
+        for prefix, targets in self._prefix_targets:
+            if targets <= matched:
+                continue
+            plen = len(prefix)
+            pos = low_norm.find(prefix)
+            while pos != -1:
+                if pos > 0 and low_norm[pos - 1].isalnum():
+                    if not ("a" <= content[pos - 1] <= "z" and "A" <= content[pos] <= "Z"):
+                        pos = low_norm.find(prefix, pos + 1)
+                        continue
+                end = pos + 1
+                while end < length and low_norm[end].isalnum():
+                    if "a" <= content[end - 1] <= "z" and "A" <= content[end] <= "Z":
+                        break
+                    end += 1
+                if end - pos >= plen:
+                    raw = low_norm[pos:end]
+                    if raw not in stop_words:
+                        canonical = token_cache.get(raw)
+                        if canonical is None:
+                            canonical = (
+                                _canonical_token_for_policy(raw, cyrillic)
+                                if use_default_canonical
+                                else canonical_override(raw)
+                            )
+                            token_cache[raw] = canonical
+                        if canonical in token_terms:
+                            matched.add(canonical)
+                            if len(matched) == term_count:
+                                return matched
+                            if targets <= matched:
+                                break
+                pos = low_norm.find(prefix, end)
+        return matched
+
+    def support(self, content: str) -> float:
+        if not self.term_count or not content:
+            return 0.0
+        return len(self.matched_terms(content)) / self.term_count
+
+
 def _lexical_support(query_terms: set[str], content: str) -> float:
     """Query coverage by source terms, without corpus counts or discovery rank."""
 
-    if not query_terms:
+    if not query_terms or not content:
         return 0.0
-    return len(query_terms.intersection(_lexical_terms(content))) / len(query_terms)
+    return _LexicalMatcher(query_terms).support(content)
 
 
 def _expanded_query(query: str) -> str:
@@ -3570,60 +3789,64 @@ class _BlockAccumulator:
 
 
 def _prepare_chunk_gather(blocks: tuple[_ChunkBlock, ...]) -> _ChunkGatherPlan:
-    """Prepare the storage scan's exact row order once for these source blocks."""
+    """Prepare the storage scan's exact node/chunk order once for these source blocks."""
 
     runs = sorted(
-        (node_id, block, index)
-        for block in blocks for index, node_id in enumerate(block.node_ids)
+        (node_id, block_idx, index)
+        for block_idx, block in enumerate(blocks) for index, node_id in enumerate(block.node_ids)
     )
     node_ids = tuple(node_id for node_id, _, _ in runs)
-    versions = tuple(block.source_versions[index] for _, block, index in runs)
+    versions = tuple(blocks[block_idx].source_versions[index] for _, block_idx, index in runs)
     counts = [
-        (int(block.starts[index + 1]) if index + 1 < len(block.node_ids) else block.row_count)
-        - int(block.starts[index])
-        for _, block, index in runs
+        (int(blocks[block_idx].starts[index + 1]) if index + 1 < len(blocks[block_idx].node_ids) else blocks[block_idx].row_count)
+        - int(blocks[block_idx].starts[index])
+        for _, block_idx, index in runs
     ]
     row_count = sum(counts)
     dimension = blocks[0].dimension
     chunk_ids = tuple(
         chunk_id
-        for (_, block, index), count in zip(runs, counts, strict=True)
-        for chunk_id in block.chunk_ids[int(block.starts[index]):int(block.starts[index]) + count]
+        for (_, block_idx, index), count in zip(runs, counts, strict=True)
+        for chunk_id in blocks[block_idx].chunk_ids[
+            int(blocks[block_idx].starts[index]):int(blocks[block_idx].starts[index]) + count
+        ]
     )
     if _np is not None and isinstance(blocks[0].rows, _np.ndarray):
         starts = _np.cumsum([0, *counts[:-1]], dtype=_np.intp)
-        destinations = dict(zip(node_ids, starts, strict=True))
-        norms = _np.empty(row_count, dtype=_np.float32)
-        placements = []
+        destinations = dict(zip(node_ids, range(len(node_ids)), strict=True))
+        node_positions = []
         for block in blocks:
-            offsets = _np.asarray([destinations[node_id] for node_id in block.node_ids])
-            shifts = offsets - block.starts
-            if _np.all(shifts == shifts[0]):
-                positions = slice(int(shifts[0]), int(shifts[0]) + block.row_count)
+            offsets = _np.asarray([destinations[node_id] for node_id in block.node_ids], dtype=_np.intp)
+            if (
+                len(offsets) > 0
+                and offsets[-1] - offsets[0] == len(offsets) - 1
+                and _np.all(offsets == offsets[0] + _np.arange(len(offsets), dtype=_np.intp))
+            ):
+                node_positions.append(slice(int(offsets[0]), int(offsets[0]) + len(offsets)))
             else:
-                lengths = _np.diff(_np.append(block.starts, block.row_count))
-                positions = _np.repeat(shifts, lengths) + _np.arange(block.row_count)
-            placements.append(positions)
-            norms[positions] = block.norms
+                node_positions.append(offsets)
+        node_block_idx = _np.asarray([block_idx for _, block_idx, _ in runs], dtype=_np.int32)
+        node_local_idx = _np.asarray([index for _, _, index in runs], dtype=_np.int32)
         template = _ChunkBlock(
             dimension, node_ids, starts, None, row_count,
-            _np.asarray([block.log2_chunk_counts[index] for _, block, index in runs]),
-            norms, float(_np.max([block.norm_deviation for block in blocks])),
+            _np.asarray([blocks[block_idx].log2_chunk_counts[index] for _, block_idx, index in runs]),
+            None, float(_np.max([block.norm_deviation for block in blocks])),
             source_versions=versions, chunk_ids=chunk_ids, encoder_id=blocks[0].encoder_id,
         )
-        return _ChunkGatherPlan(blocks, tuple(placements), template)
+        return _ChunkGatherPlan(blocks, tuple(node_positions), node_block_idx, node_local_idx, template)
     starts_list = []
     scalar_rows = []
-    for (_, block, index), count in zip(runs, counts, strict=True):
+    for (_, block_idx, index), count in zip(runs, counts, strict=True):
+        block = blocks[block_idx]
         starts_list.append(len(scalar_rows))
         start = block.starts[index]
         scalar_rows.extend(block.rows[start:start + count])
     template = _ChunkBlock(
         dimension, node_ids, tuple(starts_list), tuple(scalar_rows), row_count,
-        tuple(block.log2_chunk_counts[index] for _, block, index in runs),
+        tuple(blocks[block_idx].log2_chunk_counts[index] for _, block_idx, index in runs),
         source_versions=versions, chunk_ids=chunk_ids, encoder_id=blocks[0].encoder_id,
     )
-    return _ChunkGatherPlan(blocks, (), template)
+    return _ChunkGatherPlan(blocks, (), None, None, template)
 
 
 def _pooled_contenders(
@@ -3722,6 +3945,37 @@ def _pooled_chunk_similarities(
     q_arr: Any,
 ) -> tuple[_np.ndarray | Iterable[tuple[float, int]], Callable[[int], str | None]]:
     """Return pooled scores with positions that resolve in this block."""
+    if _np is not None and block.gather_plan is not None:
+        if q_arr is None:
+            return (), block.chunk_ids.__getitem__
+        plan = block.gather_plan
+        normalize = block.needs_normalization
+        pooled = _np.empty(len(block.node_ids), dtype=CHUNK_EMBEDDING_DTYPE)
+        sims_by_block = []
+        for src, node_positions in zip(plan.blocks, plan.node_positions, strict=True):
+            rows = src.rows / src.norms[:, None] if normalize else src.rows
+            sims = rows @ q_arr
+            sims_by_block.append(sims)
+            maxima = _np.maximum.reduceat(sims, src.starts)
+            block_pooled = _np.clip(maxima, 0.0, None)
+            if LENGTH_BIAS_LOG2_COEFFICIENT:
+                block_pooled -= LENGTH_BIAS_LOG2_COEFFICIENT * src.log2_chunk_counts
+                _np.clip(block_pooled, 0.0, None, out=block_pooled)
+            pooled[node_positions] = block_pooled
+
+        def gathered_chunk_id(index: int) -> str | None:
+            block_idx = int(plan.node_block_idx[index])
+            local_idx = int(plan.node_local_idx[index])
+            src = plan.blocks[block_idx]
+            sims = sims_by_block[block_idx]
+            src_start = int(src.starts[local_idx])
+            src_end = int(src.starts[local_idx + 1]) if local_idx + 1 < len(src.starts) else src.row_count
+            offset = 0 if src_end == src_start + 1 else int(sims[src_start:src_end].argmax())
+            sim = sims[src_start + offset]
+            return None if sim != sim else block.chunk_ids[int(block.starts[index]) + offset]
+
+        return pooled, gathered_chunk_id
+
     if _np is not None and isinstance(block.rows, _np.ndarray):
         if q_arr is None:
             return (), block.chunk_ids.__getitem__
