@@ -2041,8 +2041,9 @@ class MemoryRecallService:
             batch_weights = getattr(self.store, "get_retrieval_weights_map", None)
             if (
                 batch_weights is not None
-                and "get_retrieval_weights" not in vars(self.store)
-                and getattr(type(self.store), "get_retrieval_weights", None) is MemoryStore.get_retrieval_weights
+                and getattr(
+                    self.store.get_retrieval_weights, "__func__", None
+                ) is MemoryStore.get_retrieval_weights
             ):
                 weights_by_scope = {
                     scope: weights.normalized()
