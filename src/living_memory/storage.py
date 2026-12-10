@@ -3278,7 +3278,9 @@ class MemoryStore:
                 f"{extra_src} AND {semantic_sql}{admission} ORDER BY checked_weight DESC, created_at DESC"
             )
             params = (*chunk, *chunk, *scopes, *scopes)
-            entries: list[tuple[Any, ...]] = []
+            entries: dict[str, list[tuple[Any, ...]]] = {
+                node_id: [] for node_id in ids if len(result[node_id]) < limit
+            }
             cursor = self._conn.cursor()
             if use_fast_decode:
                 cursor.row_factory = None
@@ -3300,56 +3302,51 @@ class MemoryStore:
                     if conn_id in seen:
                         continue
                     in_source_pass = source_id in chunk_set
-                    entries.append((
+                    entry = (
                         checked_weight, created_at,
                         0 if in_source_pass else 1,
                         source_id if in_source_pass else target_id,
                         conn_type,
                         row[9] if use_fast_decode else row["recall_rowid"],
                         row,
-                    ))
+                    )
+                    if source_id in entries:
+                        entries[source_id].append(entry)
+                    if target_id != source_id and target_id in entries:
+                        entries[target_id].append(entry)
             finally:
                 cursor.close()
-            entries.sort(key=lambda item: item[2:6])
-            entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
-            for _cw, _ca, _pass, _endpoint, _type, _rowid, row in entries:
-                if use_fast_decode:
-                    conn_id, source_id, target_id, conn_type = row[:4]
-                    raw_metadata, created_at, updated_at, checked_weight = row[5:9]
-                else:
-                    conn_id = row["id"]
-                    source_id = row["source_id"]
-                    target_id = row["target_id"]
-                    conn_type = row["type"]
-                    raw_metadata = row["metadata"]
-                    created_at = row["created_at"]
-                    updated_at = row["updated_at"]
-                    checked_weight = row["checked_weight"]
-                src_list = result.get(source_id)
-                take_src = src_list is not None and len(src_list) < limit
-                if target_id == source_id:
-                    take_tgt = False
-                    tgt_list = None
-                else:
-                    tgt_list = result.get(target_id)
-                    take_tgt = tgt_list is not None and len(tgt_list) < limit
-                if not take_src and not take_tgt:
-                    continue
-                connection = self._decode_recall_connection(
-                    conn_id, source_id, target_id, conn_type,
-                    raw_metadata, created_at, updated_at, checked_weight, meta_cache,
-                ) if use_fast_decode else _connection_from_row(row)
-                seen.add(connection.id)
-                if take_src:
-                    src_list.append(connection)
-                    if len(src_list) == limit:
-                        remaining -= 1
-                if take_tgt:
-                    tgt_list.append(connection)
-                    if len(tgt_list) == limit:
-                        remaining -= 1
-                if remaining == 0:
-                    return result
+            chunk_seen: set[str] = set()
+            conn_cache: dict[str, Connection] = {}
+            for node_id, node_entries in entries.items():
+                if any(
+                    (left[0], left[1]) == (right[0], right[1])
+                    for left, right in zip(node_entries, node_entries[1:])
+                ):
+                    node_entries.sort(key=lambda item: item[2:6])
+                    node_entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                need = limit - len(result[node_id])
+                for _cw, _ca, _pass, _endpoint, _type, _rowid, row in node_entries[:need]:
+                    if use_fast_decode:
+                        conn_id, source_id, target_id, conn_type = row[:4]
+                        raw_metadata, created_at, updated_at, checked_weight = row[5:9]
+                        connection = self._decode_recall_connection(
+                            conn_id, source_id, target_id, conn_type,
+                            raw_metadata, created_at, updated_at, checked_weight,
+                            meta_cache, conn_cache,
+                        )
+                    else:
+                        conn_id = row["id"]
+                        connection = conn_cache.get(conn_id)
+                        if connection is None:
+                            connection = conn_cache[conn_id] = _connection_from_row(row)
+                    result[node_id].append(connection)
+                    chunk_seen.add(connection.id)
+                if len(result[node_id]) == limit:
+                    remaining -= 1
+            seen.update(chunk_seen)
+            if remaining == 0:
+                return result
         return result
 
     def list_recall_connections(
