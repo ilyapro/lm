@@ -15,7 +15,36 @@ from living_memory.health_audit import ReadOnlyAuditStore
 from living_memory.recall_map import RecallMapBuilder
 from living_memory.retrieval import MemoryRecallService
 from living_memory.storage import MemoryStore, recall_fingerprint
-from test_mcp_server import FakeMCP
+
+
+class _FakeMCP:
+    def __init__(self, name: str, instructions: str | None = None) -> None:
+        self.name = name
+        self.instructions = instructions
+        self.tools: dict = {}
+        self.resources: dict = {}
+        self.prompts: dict = {}
+
+    def tool(self, func=None, **kwargs):
+        def decorate(inner):
+            self.tools[str(kwargs.get("name") or inner.__name__)] = inner
+            return inner
+
+        return decorate if func is None else decorate(func)
+
+    def resource(self, uri: str, **_kwargs):
+        def decorate(inner):
+            self.resources[uri] = inner
+            return inner
+
+        return decorate
+
+    def prompt(self, func=None, **kwargs):
+        def decorate(inner):
+            self.prompts[str(kwargs.get("name") or inner.__name__)] = inner
+            return inner
+
+        return decorate if func is None else decorate(func)
 
 
 def _count_foreign(store: MemoryStore, encoder_id: str) -> int:
@@ -357,7 +386,7 @@ def test_server_background_drain_nonblocking_unlocks_embed_and_zero_idle_io(tmp_
     # First verify LM_BACKGROUND_ANCHOR_REFRESH=0 disables background drain and
     # foreground memory_recall / prompt do NOT call refresh_pending_anchors.
     monkeypatch.setenv("LM_BACKGROUND_ANCHOR_REFRESH", "0")
-    mcp_off = server.create_mcp_server(path, mcp_factory=FakeMCP)
+    mcp_off = server.create_mcp_server(path, mcp_factory=_FakeMCP)
     try:
         backlog_calls = []
         monkeypatch.setattr(
@@ -408,7 +437,7 @@ def test_server_background_drain_nonblocking_unlocks_embed_and_zero_idle_io(tmp_
 
     monkeypatch.setattr(LocalEmbeddingModel, "embed_batch", gated_embed_batch)
 
-    mcp = server.create_mcp_server(path, mcp_factory=FakeMCP)
+    mcp = server.create_mcp_server(path, mcp_factory=_FakeMCP)
     store = mcp.memory_store
     try:
         assert entered.wait(5), "background drain did not start at server boot"
@@ -546,7 +575,7 @@ def test_background_drain_stops_on_stalled_encoder_and_mid_drain_shutdown(tmp_pa
         "embed_batch",
         lambda self, texts: [EncodedVector([1.0, 0.0], "wrong:encoder") for _ in texts],
     )
-    mcp = server.create_mcp_server(path, mcp_factory=FakeMCP)
+    mcp = server.create_mcp_server(path, mcp_factory=_FakeMCP)
     try:
         assert mcp.auto_consolidation.wait_anchor_drain_idle(timeout=5)
         status = mcp.auto_consolidation.anchor_drain_status()
@@ -578,7 +607,7 @@ def test_background_drain_stops_on_stalled_encoder_and_mid_drain_shutdown(tmp_pa
         return orig_batch(self, texts)
 
     monkeypatch.setattr(LocalEmbeddingModel, "embed_batch", signal_batch)
-    mcp2 = server.create_mcp_server(path, mcp_factory=FakeMCP)
+    mcp2 = server.create_mcp_server(path, mcp_factory=_FakeMCP)
     try:
         assert first_batch.wait(5)
         started = time.perf_counter()
