@@ -188,6 +188,76 @@ def test_segmented_rank_matches_monolithic_boundaries_ties_and_zero_rows():
     assert qa._rank_anchors(store, [0.0] * width, None, min_similarity=-1.0, limit=100) == []
 
 
+@pytest.mark.parametrize("batch", [2, 3, 4, 8, 16, 64])
+def test_batch_extend_matches_independent_monolithic_reference(batch):
+    base_layout = [(str(index), "global") for index in range(2048)]
+    vectors = {anchor_id: np.asarray([1.0, 0.0], dtype="<f4") for anchor_id, _scope in base_layout}
+    corpus = prepared(
+        [(anchor_id, scope, vectors[anchor_id]) for anchor_id, scope in base_layout], 2,
+    )
+    base_matrix = corpus.matrix
+    total = len(base_layout) + batch
+    if batch == 2:
+        positions = [0, 2]
+    else:
+        positions = [0, 2, *np.linspace(3, total - 2, batch - 3, dtype=int).tolist(), total - 1]
+    additions = []
+    for index, position in enumerate(positions):
+        anchor_id = ("X", "Y")[index] if batch == 2 else f"x{index:02d}"
+        scope = "global" if batch == 2 or index % 2 == 0 else "project:alpha"
+        vector = (
+            np.asarray(([0.0, 1.0] if index == 0 else [-1.0, 0.0]), dtype="<f4")
+            if batch == 2 else np.asarray([float(index + 1), 1.0], dtype="<f4")
+        )
+        vectors[anchor_id] = vector
+        additions.append((position, (anchor_id, scope, vector)))
+    layout = list(base_layout)
+    for position, (anchor_id, scope, _vector) in additions:
+        layout.insert(position, (anchor_id, scope))
+    extended = corpus.extend(
+        prepared([(anchor_id, scope, vector) for _position, (anchor_id, scope, vector)
+                  in reversed(additions)], 2),
+        layout,
+    )
+    reference = prepared(
+        [(anchor_id, scope, vectors[anchor_id]) for anchor_id, scope in layout], 2,
+    )
+    assert extended.matrix is base_matrix
+    assert_layout(extended, layout)
+    np.testing.assert_array_equal(extended._dense_selection(slice(None))[0], reference.matrix)
+    np.testing.assert_array_equal(extended._dense_selection(slice(None))[1], reference.safe_norms)
+
+    anchors = {
+        anchor_id: SimpleNamespace(
+            id=anchor_id, scope=scope, query=anchor_id, decayed=False, encoder_id=None,
+        )
+        for anchor_id, scope in layout
+    }
+
+    class Store:
+        def __init__(self, selected):
+            self.selected = selected
+
+        def query_anchor_corpus(self, *_args, **_kwargs):
+            return self.selected
+
+        def get_query_anchor(self, anchor_id):
+            return anchors[anchor_id]
+
+    for scopes in (["global"], ["project:alpha", "global"], None):
+        for limit in (1, 5, 100):
+            assert qa._rank_anchors(
+                Store(extended), [0.0, 1.0], scopes, min_similarity=-1.0, limit=limit,
+            ) == qa._rank_anchors(
+                Store(reference), [0.0, 1.0], scopes, min_similarity=-1.0, limit=limit,
+            )
+            assert qa.match_anchors(
+                Store(extended), [0.0, 1.0], scopes, min_similarity=-1.0, limit=limit,
+            ) == qa.match_anchors(
+                Store(reference), [0.0, 1.0], scopes, min_similarity=-1.0, limit=limit,
+            )
+
+
 def test_pure_python_incremental_api_fallback(monkeypatch):
     width = 3
     rows = [
