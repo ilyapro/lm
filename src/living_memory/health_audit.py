@@ -303,6 +303,9 @@ class ReadOnlyAuditStore(MemoryStore):
     def refresh_query_anchor_embeddings(self, *args: Any, **kwargs: Any) -> set[str]:
         return set()
 
+    def anchor_deltas_since(self, since_revision: int, target_revision: int) -> None:
+        return None
+
     def update_usefulness(self, *args: Any, **kwargs: Any) -> str:
         raise RuntimeError("health audit latency probe is read-only")
 
