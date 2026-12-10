@@ -632,6 +632,7 @@ class MemoryRecallService:
                     and self._anchor_text_cache is not None
                     and self._anchor_text_cache.empty_all is not None
                 )))
+                or not any(self._unlabelled_vectors.layouts.values())
                 or self.store.unlabelled_anchor_vector_revision() != self._unlabelled_vectors.revision
             ):
                 self._unlabelled_vectors = None
