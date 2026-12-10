@@ -14,6 +14,7 @@ from threading import RLock
 from typing import Any, Literal, TypeVar
 import hashlib
 import json
+import math
 import re
 import secrets
 import sqlite3
@@ -54,6 +55,9 @@ from living_memory.scope import ALL_SCOPES, ScopePlan, normalize_scope, resolve_
 from living_memory.temporal import parse_timestamp
 
 SCHEMA_VERSION = 8
+DEFAULT_SESSION_RETRIEVAL_WEIGHT_PRUNE_BATCH = 500
+_SESSION_SCOPE_PREFIX = "session:"
+_SESSION_SCOPE_UPPER = "session;"
 
 # Keep malformed edge metadata in the candidate set. The reader's json_extract
 # must still raise for a matching endpoint, while index creation and unrelated
@@ -5809,6 +5813,12 @@ class MemoryStore:
                 raise LookupError("default retrieval weights are missing")
         return resolved
 
+    @property
+    def session_weight_write_count(self) -> int:
+        """Monotonic count of ``session:*`` retrieval-weight writes on this store."""
+
+        return int(getattr(self, "_session_weight_writes", 0))
+
     def set_retrieval_weights(
         self,
         scope: str,
@@ -5834,7 +5844,234 @@ class MemoryStore:
                 """,
                 (scope, float(bm25), float(vector), float(graph), float(learning_rate), now),
             ).fetchone()
+        if _is_session_instance_scope(scope):
+            self._session_weight_writes = getattr(self, "_session_weight_writes", 0) + 1
         return _weights_from_row(row)
+
+    def _resolve_session_weight_cutoff(
+        self,
+        max_age_days: float | None,
+        now: datetime | None,
+    ) -> tuple[float, datetime, datetime] | None:
+        ttl = (
+            self.config.session_retrieval_weight_ttl_days
+            if max_age_days is None
+            else float(max_age_days)
+        )
+        if not math.isfinite(ttl):
+            raise ValueError("max_age_days must be finite")
+        if ttl <= 0.0:
+            return None
+        current = now if now is not None else datetime.now(UTC)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=UTC)
+        else:
+            current = current.astimezone(UTC)
+        return ttl, current, current - timedelta(days=ttl)
+
+    def _occupied_session_scopes(self) -> set[str]:
+        rows = self._conn.execute(
+            "SELECT DISTINCT scope FROM nodes WHERE scope > ? AND scope < ?",
+            (_SESSION_SCOPE_PREFIX, _SESSION_SCOPE_UPPER),
+        ).fetchall()
+        return {str(row[0]) for row in rows}
+
+    def has_expired_session_retrieval_weights(
+        self,
+        *,
+        max_age_days: float | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        """Fast PK-range check for any ``session:*`` weight row older than TTL.
+
+        Does not scan ``nodes``; callers use this to decide whether a background
+        prune step is worth waking.
+        """
+
+        resolved = self._resolve_session_weight_cutoff(max_age_days, now)
+        if resolved is None:
+            return False
+        _, _, cutoff = resolved
+        rows = self._conn.execute(
+            """
+            SELECT updated_at
+            FROM retrieval_weights
+            WHERE scope > ? AND scope < ?
+            """,
+            (_SESSION_SCOPE_PREFIX, _SESSION_SCOPE_UPPER),
+        ).fetchall()
+        for row in rows:
+            parsed = parse_timestamp(row["updated_at"])
+            if parsed is not None and parsed < cutoff:
+                return True
+        return False
+
+    def next_session_retrieval_weight_prune_delay(
+        self,
+        *,
+        max_age_days: float | None = None,
+        now: datetime | None = None,
+    ) -> float | None:
+        """Seconds until the next prunable ``session:*`` weight row becomes due.
+
+        Returns ``0.0`` when prunable stale rows exist now, a positive delay for
+        the earliest active ``session:*`` row, or ``None`` when no active or
+        prunable ``session:*`` rows exist (so idle servers perform zero I/O).
+        """
+
+        resolved = self._resolve_session_weight_cutoff(max_age_days, now)
+        if resolved is None:
+            return None
+        ttl, current, cutoff = resolved
+        rows = self._conn.execute(
+            """
+            SELECT scope, updated_at
+            FROM retrieval_weights
+            WHERE scope > ? AND scope < ?
+            """,
+            (_SESSION_SCOPE_PREFIX, _SESSION_SCOPE_UPPER),
+        ).fetchall()
+        if not rows:
+            return None
+        expired_scopes: list[str] = []
+        earliest_active: datetime | None = None
+        for row in rows:
+            parsed = parse_timestamp(row["updated_at"])
+            if parsed is None:
+                continue
+            if parsed < cutoff:
+                expired_scopes.append(str(row["scope"]))
+            elif earliest_active is None or parsed < earliest_active:
+                earliest_active = parsed
+        if expired_scopes:
+            occupied = self._occupied_session_scopes()
+            if any(scope not in occupied for scope in expired_scopes):
+                return 0.0
+        if earliest_active is not None:
+            delay = (earliest_active + timedelta(days=ttl) - current).total_seconds()
+            return max(0.0, delay)
+        return None
+
+    def list_stale_session_retrieval_weights(
+        self,
+        *,
+        max_age_days: float | None = None,
+        limit: int | None = None,
+        now: datetime | None = None,
+    ) -> list[RetrievalWeights]:
+        """Return prunable ``session:*`` weight rows in deterministic order.
+
+        A row is prunable only when its scope is a ``session:*`` instance, its
+        ``updated_at`` is strictly older than ``now - max_age_days``, and no
+        row in ``nodes`` (active or decayed) belongs to that scope.
+        """
+
+        batch_limit: int | None = None
+        if limit is not None:
+            batch_limit = int(limit)
+            if batch_limit < 1:
+                raise ValueError("limit must be positive")
+        resolved = self._resolve_session_weight_cutoff(max_age_days, now)
+        if resolved is None:
+            return []
+        _, _, cutoff = resolved
+        rows = self._conn.execute(
+            """
+            SELECT scope, bm25, vector, graph, learning_rate, updated_at
+            FROM retrieval_weights
+            WHERE scope > ? AND scope < ?
+            ORDER BY updated_at, scope
+            """,
+            (_SESSION_SCOPE_PREFIX, _SESSION_SCOPE_UPPER),
+        ).fetchall()
+        expired = [
+            row
+            for row in rows
+            if (parsed := parse_timestamp(row["updated_at"])) is not None and parsed < cutoff
+        ]
+        if not expired:
+            return []
+        occupied = self._occupied_session_scopes()
+        candidates = [
+            _weights_from_row(row)
+            for row in expired
+            if str(row["scope"]) not in occupied
+        ]
+        if batch_limit is not None:
+            return candidates[:batch_limit]
+        return candidates
+
+    def prune_stale_session_retrieval_weights(
+        self,
+        *,
+        max_age_days: float | None = None,
+        limit: int = DEFAULT_SESSION_RETRIEVAL_WEIGHT_PRUNE_BATCH,
+        now: datetime | None = None,
+    ) -> int:
+        """Delete a bounded batch of stale, node-less ``session:*`` weight rows.
+
+        Probes read-only first so empty/clean stores perform zero write I/O.
+        Re-verifies both ``updated_at < cutoff`` and absence of any ``nodes``
+        row (active or decayed) inside ``BEGIN IMMEDIATE`` so concurrent
+        session feedback or node creation is never lost.
+        """
+
+        batch_limit = int(limit)
+        if batch_limit < 1:
+            raise ValueError("limit must be positive")
+        resolved = self._resolve_session_weight_cutoff(max_age_days, now)
+        if resolved is None:
+            return 0
+        _, _, cutoff = resolved
+
+        candidates = self.list_stale_session_retrieval_weights(
+            max_age_days=resolved[0],
+            limit=batch_limit,
+            now=resolved[1],
+        )
+        if not candidates:
+            return 0
+
+        candidate_scopes = [item.scope for item in candidates]
+        deleted = 0
+        batch_size = max(1, self._variable_batch_size() - 2)
+        with self.transaction(immediate=True):
+            still_expired: list[str] = []
+            for offset in range(0, len(candidate_scopes), batch_size):
+                chunk = candidate_scopes[offset : offset + batch_size]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"""
+                    SELECT scope, updated_at
+                    FROM retrieval_weights
+                    WHERE scope IN ({placeholders})
+                      AND scope > ? AND scope < ?
+                    """,
+                    (*chunk, _SESSION_SCOPE_PREFIX, _SESSION_SCOPE_UPPER),
+                ).fetchall()
+                for row in rows:
+                    parsed = parse_timestamp(row["updated_at"])
+                    if parsed is not None and parsed < cutoff:
+                        still_expired.append(str(row["scope"]))
+            if not still_expired:
+                return 0
+            occupied = self._occupied_session_scopes()
+            to_delete = [scope for scope in still_expired if scope not in occupied]
+            if not to_delete:
+                return 0
+            for offset in range(0, len(to_delete), batch_size):
+                chunk = to_delete[offset : offset + batch_size]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = self._conn.execute(
+                    f"""
+                    DELETE FROM retrieval_weights
+                    WHERE scope IN ({placeholders})
+                      AND scope > ? AND scope < ?
+                    """,
+                    (*chunk, _SESSION_SCOPE_PREFIX, _SESSION_SCOPE_UPPER),
+                )
+                deleted += int(cur.rowcount or 0)
+        return deleted
 
     def update_retrieval_weights(
         self,
@@ -7897,6 +8134,10 @@ def _scope_family(scope: str) -> str:
     if ":" in scope:
         return scope.split(":", 1)[0]
     return scope
+
+
+def _is_session_instance_scope(scope: str) -> bool:
+    return scope > _SESSION_SCOPE_PREFIX and scope < _SESSION_SCOPE_UPPER
 
 
 def _json_dumps(value: Any) -> str:

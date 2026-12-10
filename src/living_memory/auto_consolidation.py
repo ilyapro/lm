@@ -111,6 +111,8 @@ class AutoConsolidationScheduler:
         drain_anchors: Callable[[], str] | None = None,
         anchor_handoff_seconds: float = 0.01,
         max_anchor_stalls: int = 2,
+        prune_session_weights: Callable[[], tuple[str, float | None] | str] | None = None,
+        session_weight_handoff_seconds: float = 0.01,
     ) -> None:
         self._run_pass = run_pass
         self._load_pending = load_pending
@@ -123,6 +125,8 @@ class AutoConsolidationScheduler:
         self._drain_anchors = drain_anchors
         self._anchor_handoff_seconds = max(0.0, float(anchor_handoff_seconds))
         self._max_anchor_stalls = max(1, int(max_anchor_stalls))
+        self._prune_session_weights = prune_session_weights
+        self._session_weight_handoff_seconds = max(0.0, float(session_weight_handoff_seconds))
         self._cond = threading.Condition()
         # Accepted readiness and unsaved request time; insertion order is FIFO.
         self._queue: dict[str, _QueuedPass] = {}
@@ -142,6 +146,13 @@ class AutoConsolidationScheduler:
         self._anchor_drain_batches = 0
         self._anchor_drain_stalls = 0
         self._anchor_drain_last_outcome: str | None = None
+        self._session_weight_prune_needed = False
+        self._session_weight_prune_running = False
+        self._session_weight_prune_generation = 0
+        self._session_weight_prune_next_at: float | None = None
+        self._session_weight_prune_scheduled_at: float | None = None
+        self._session_weight_prune_batches = 0
+        self._session_weight_prune_last_outcome: str | None = None
         self._thread: threading.Thread | None = None
         self._closed = False
 
@@ -276,6 +287,45 @@ class AutoConsolidationScheduler:
             self._cond.notify_all()
             return started
 
+    def request_session_weight_prune(self) -> bool:
+        """Wake the shared worker to drain stale ``session:*`` weights in batches."""
+
+        if self._prune_session_weights is None:
+            return False
+        with self._cond:
+            if self._closed:
+                return False
+            self._session_weight_prune_generation += 1
+            self._session_weight_prune_needed = True
+            self._session_weight_prune_next_at = None
+            self._session_weight_prune_scheduled_at = None
+            started = self._ensure_worker()
+            self._cond.notify_all()
+            return started
+
+    def schedule_session_weight_prune(self, delay_seconds: float) -> bool:
+        """Schedule a future background check for stale ``session:*`` weights."""
+
+        if self._prune_session_weights is None:
+            return False
+        delay = max(0.0, float(delay_seconds))
+        if delay <= 0.0:
+            return self.request_session_weight_prune()
+        with self._cond:
+            if self._closed:
+                return False
+            if self._session_weight_prune_needed:
+                return self._ensure_worker()
+            target = self._clock() + delay
+            if (
+                self._session_weight_prune_scheduled_at is None
+                or target < self._session_weight_prune_scheduled_at
+            ):
+                self._session_weight_prune_scheduled_at = target
+            started = self._ensure_worker()
+            self._cond.notify_all()
+            return started
+
     # -- observation -----------------------------------------------------
 
     def status(self) -> dict[str, Any]:
@@ -297,6 +347,16 @@ class AutoConsolidationScheduler:
                 "last_outcome": self._anchor_drain_last_outcome,
             }
 
+    def session_weight_prune_status(self) -> dict[str, Any]:
+        with self._cond:
+            return {
+                "running": self._session_weight_prune_running,
+                "needed": self._session_weight_prune_needed,
+                "scheduled": self._session_weight_prune_scheduled_at is not None,
+                "batches_completed": self._session_weight_prune_batches,
+                "last_outcome": self._session_weight_prune_last_outcome,
+            }
+
     def last_result(self, scope: str) -> dict[str, Any] | None:
         with self._cond:
             entry = self._last.get(scope)
@@ -309,6 +369,19 @@ class AutoConsolidationScheduler:
         with self._cond:
             while True:
                 if not self._anchor_drain_running and not self._anchor_drain_needed:
+                    return True
+                remaining = None if deadline is None else deadline - self._clock()
+                if remaining is not None and remaining <= 0:
+                    return False
+                self._cond.wait(timeout=remaining if remaining is not None else 1.0)
+
+    def wait_session_weight_prune_idle(self, timeout: float | None = None) -> bool:
+        """Block until active background ``session:*`` weight draining is quiescent."""
+
+        deadline = None if timeout is None else self._clock() + timeout
+        with self._cond:
+            while True:
+                if not self._session_weight_prune_running and not self._session_weight_prune_needed:
                     return True
                 remaining = None if deadline is None else deadline - self._clock()
                 if remaining is not None and remaining <= 0:
@@ -379,7 +452,7 @@ class AutoConsolidationScheduler:
         return True
 
     def _next_work(self) -> tuple[str, Any] | None:
-        """Return the next ready consolidation scope or anchor-drain batch; None once closed."""
+        """Return the next ready consolidation, anchor-drain, or session-weight task."""
 
         with self._cond:
             while not self._closed:
@@ -395,6 +468,23 @@ class AutoConsolidationScheduler:
                     if self._anchor_drain_next_at is None or self._anchor_drain_next_at <= now:
                         self._anchor_drain_running = True
                         return ("anchors", self._anchor_drain_generation)
+                if self._prune_session_weights is not None:
+                    if self._session_weight_prune_needed:
+                        if (
+                            self._session_weight_prune_next_at is None
+                            or self._session_weight_prune_next_at <= now
+                        ):
+                            self._session_weight_prune_running = True
+                            return ("session_weights", self._session_weight_prune_generation)
+                    elif (
+                        self._session_weight_prune_scheduled_at is not None
+                        and self._session_weight_prune_scheduled_at <= now
+                    ):
+                        self._session_weight_prune_scheduled_at = None
+                        self._session_weight_prune_needed = True
+                        self._session_weight_prune_next_at = None
+                        self._session_weight_prune_running = True
+                        return ("session_weights", self._session_weight_prune_generation)
                 wake_times = [
                     queued.ready_at for queued in self._queue.values() if queued.ready_at is not None
                 ]
@@ -404,6 +494,17 @@ class AutoConsolidationScheduler:
                     and self._anchor_drain_next_at is not None
                 ):
                     wake_times.append(self._anchor_drain_next_at)
+                if self._prune_session_weights is not None:
+                    if (
+                        self._session_weight_prune_needed
+                        and self._session_weight_prune_next_at is not None
+                    ):
+                        wake_times.append(self._session_weight_prune_next_at)
+                    elif (
+                        not self._session_weight_prune_needed
+                        and self._session_weight_prune_scheduled_at is not None
+                    ):
+                        wake_times.append(self._session_weight_prune_scheduled_at)
                 wake = min(wake_times, default=None)
                 self._cond.wait(timeout=None if wake is None else max(0.0, wake - now))
             return None
@@ -425,6 +526,21 @@ class AutoConsolidationScheduler:
                 else:
                     self._finish_anchor_batch(outcome, payload)
                 continue
+            if kind == "session_weights":
+                assert self._prune_session_weights is not None
+                try:
+                    result = self._prune_session_weights()
+                except Exception:
+                    if not self._closed:
+                        _LOG.warning("background session retrieval-weight prune failed", exc_info=True)
+                    self._finish_session_weight_batch("error", None, payload)
+                else:
+                    if isinstance(result, tuple):
+                        outcome, next_delay = result
+                    else:
+                        outcome, next_delay = result, None
+                    self._finish_session_weight_batch(outcome, next_delay, payload)
+                continue
             scope = payload
             started = self._clock()
             started_at = _utc_now()
@@ -435,6 +551,36 @@ class AutoConsolidationScheduler:
                 self._finish_failed(scope, exc, started, started_at)
             else:
                 self._finish_ok(scope, summary, started, started_at)
+
+    def _finish_session_weight_batch(
+        self, outcome: str, next_delay: float | None, generation: int,
+    ) -> None:
+        with self._cond:
+            self._session_weight_prune_running = False
+            self._session_weight_prune_last_outcome = outcome
+            if outcome == "more":
+                self._session_weight_prune_batches += 1
+                self._session_weight_prune_next_at = (
+                    self._clock() + self._session_weight_handoff_seconds
+                    if self._session_weight_handoff_seconds > 0.0
+                    else None
+                )
+            else:
+                if outcome == "done":
+                    self._session_weight_prune_batches += 1
+                if self._session_weight_prune_generation == generation:
+                    self._session_weight_prune_needed = False
+                    self._session_weight_prune_next_at = None
+                    if next_delay is not None:
+                        target = self._clock() + max(0.0, float(next_delay))
+                        if (
+                            self._session_weight_prune_scheduled_at is None
+                            or target < self._session_weight_prune_scheduled_at
+                        ):
+                            self._session_weight_prune_scheduled_at = target
+                else:
+                    self._session_weight_prune_next_at = None
+            self._cond.notify_all()
 
     def _finish_anchor_batch(self, outcome: str, generation: int) -> None:
         with self._cond:

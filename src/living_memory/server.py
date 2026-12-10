@@ -19,6 +19,7 @@ import hashlib
 import json
 import logging
 import marshal
+import math
 import os
 import secrets
 import sys
@@ -92,7 +93,10 @@ from living_memory.feedback import (
 )
 from living_memory.http_sessions import install_persistent_http_sessions
 from living_memory import storage as storage_module
-from living_memory.storage import MemoryStore
+from living_memory.storage import (
+    DEFAULT_SESSION_RETRIEVAL_WEIGHT_PRUNE_BATCH,
+    MemoryStore,
+)
 from living_memory.temporal import parse_timestamp
 from living_memory.validity import correction_references, read_validity
 
@@ -1054,6 +1058,7 @@ def _register_tools(
     background_anchor_refresh = _background_anchor_refresh_enabled()
     if background_anchor_refresh and recall_service.has_pending_anchors(guard=lambda: runtime_lock):
         scheduler.request_anchor_drain()
+    _schedule_initial_session_weight_prune(store, runtime_lock, scheduler)
     # Read once per server, like every description: the experiment switches
     # arms by restarting a sandbox server with LM_EXPLICIT_FEEDBACK_PROMPT.
     prompt_arm = _explicit_feedback_prompt_arm()
@@ -1105,13 +1110,17 @@ def _register_tools(
         )
         prepared = _prepare_trace_indices(store, contents)
         context = _with_transport_identity(context)
+        stale_session_weights_due = False
+        session_weight_written = False
         with prepared_feedback(
             store, guard=lambda: runtime_lock, used=used, irrelevant=irrelevant,
             transport_session_id=_context_transport(context),
             trace_content=content, trace_context=context,
             context=context,
         ) as feedback_preparation:
+            before_session_writes = store.session_weight_write_count
             auto_decay = _maybe_decay_sweep(store)
+            stale_session_weights_due = _session_weight_prune_due_after_sweep(store, auto_decay)
             # Knowledge and required recall feedback have one durable outcome.
             # Optional marks remain nonfatal, but roll back with a failed write.
             with store.transaction():
@@ -1158,6 +1167,7 @@ def _register_tools(
             except Exception:
                 pass
             scheduled = _schedule_auto_consolidation(auto_consolidation, node.scope, due)
+            session_weight_written = store.session_weight_write_count > before_session_writes
             response = {
                 "node": _remember_node_confirmation(node),
                 "implicit_feedback": _implicit_feedback_to_dict(implicit_feedback),
@@ -1170,7 +1180,13 @@ def _register_tools(
                 response["feedback_marks"] = marks.summary()
             if indexing is not None:
                 response["indexing"] = indexing
-            return response
+        _schedule_session_weight_prune_if_needed(
+            store,
+            scheduler,
+            stale_due=stale_session_weights_due,
+            session_weight_written=session_weight_written,
+        )
+        return response
 
     @mcp.tool(description=protocol_texts["memory_teach"])
     @mark_fields
@@ -1201,12 +1217,14 @@ def _register_tools(
         )
         context = _with_transport_identity(context)
         while True:
+            session_weight_written = False
             try:
                 with prepared_feedback(
                     store, guard=lambda: runtime_lock, used=used, irrelevant=irrelevant,
                     transport_session_id=_context_transport(context),
                     context=context,
                 ) as feedback_preparation:
+                    before_session_writes = store.session_weight_write_count
                     with store.transaction():
                         # Marks must precede implicit feedback, before the corrective
                         # trace exists. A failed required write also rolls them back.
@@ -1249,7 +1267,14 @@ def _register_tools(
                         response["feedback_marks"] = marks.summary()
                     if indexing is not None:
                         response["indexing"] = indexing
-                    return response
+                    session_weight_written = store.session_weight_write_count > before_session_writes
+                _schedule_session_weight_prune_if_needed(
+                    store,
+                    scheduler,
+                    stale_due=False,
+                    session_weight_written=session_weight_written,
+                )
+                return response
             except _DerivedOutputRequired as needed:
                 needed.prepare(store, preparation)
 
@@ -1361,6 +1386,9 @@ def _register_tools(
         prepared_query = recall_service.prepare_query(query, max_results=max_results)
         with runtime_lock:
             auto_decay = _maybe_decay_sweep(store)
+            stale_session_weights_due = _session_weight_prune_due_after_sweep(store, auto_decay)
+        if stale_session_weights_due:
+            scheduler.request_session_weight_prune()
         if prepared_query.text:
             recall_service.refresh_pending_chunks(
                 query=prepared_query, scope=scope, ambient_context=ambient_context, guard=lambda: runtime_lock,
@@ -1523,16 +1551,25 @@ def _register_tools(
                 if entry["delivery"] == DELIVERY_SNIPPET
             ]
 
+        session_weight_written = False
         with prepared_read_feedback(
             store, guard=lambda: runtime_lock, used=used, irrelevant=irrelevant,
             transport_session_id=transport_session_id, context=feedback_context,
         ) as (feedback_preparation, pending_marks):
+            before_session_writes = store.session_weight_write_count
             try:
                 response, snippets = form_response(feedback_preparation, pending_marks)
             finally:
                 # The shared service still belongs to this call until the guard exits.
                 recall_service.last_query_relevance = None
                 recall_service.last_residual = []
+                session_weight_written = store.session_weight_write_count > before_session_writes
+        _schedule_session_weight_prune_if_needed(
+            store,
+            scheduler,
+            stale_due=False,
+            session_weight_written=session_weight_written,
+        )
         try:
             recall_service.refresh_legacy_passages(snippets, guard=lambda: runtime_lock)
         except Exception:
@@ -1780,6 +1817,11 @@ def _register_tools(
 
         with runtime_lock:
             auto_decay = _maybe_decay_sweep(store)
+            stale_session_weights_due = _session_weight_prune_due_after_sweep(
+                store, auto_decay, check_always=True,
+            )
+        if stale_session_weights_due:
+            scheduler.request_session_weight_prune()
         result = consolidation_service.memory_consolidate(
             scope=scope, force=force, guard=lambda: _consolidation_step(runtime_lock),
         )
@@ -2226,6 +2268,86 @@ def _consolidation_step(runtime_lock: Any) -> Iterator[None]:
 
 _BACKGROUND_ANCHOR_BATCH_LIMIT = 16
 _BACKGROUND_ANCHOR_STEP_HANDOFF_SECONDS = 0.01
+_BACKGROUND_SESSION_WEIGHT_PRUNE_BATCH_LIMIT = DEFAULT_SESSION_RETRIEVAL_WEIGHT_PRUNE_BATCH
+_BACKGROUND_SESSION_WEIGHT_PRUNE_HANDOFF_SECONDS = 0.01
+
+
+def _session_retrieval_weight_ttl_days(store: MemoryStore) -> float:
+    """Read ``LM_SESSION_RETRIEVAL_WEIGHT_TTL_DAYS`` (default from config; <= 0 disables)."""
+
+    raw = os.environ.get("LM_SESSION_RETRIEVAL_WEIGHT_TTL_DAYS")
+    if raw is not None and raw.strip():
+        try:
+            value = float(raw.strip())
+        except ValueError:
+            value = store.config.session_retrieval_weight_ttl_days
+        else:
+            if not math.isfinite(value):
+                value = store.config.session_retrieval_weight_ttl_days
+        return value
+    return float(store.config.session_retrieval_weight_ttl_days)
+
+
+def _session_weight_prune_due_after_sweep(
+    store: MemoryStore,
+    auto_decay: Mapping[str, Any] | None,
+    *,
+    check_always: bool = False,
+) -> bool:
+    if not check_always and not (auto_decay is not None and auto_decay.get("swept") is True):
+        return False
+    ttl_days = _session_retrieval_weight_ttl_days(store)
+    if ttl_days <= 0.0:
+        return False
+    try:
+        return store.has_expired_session_retrieval_weights(max_age_days=ttl_days)
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "could not check stale session retrieval weights", exc_info=True,
+        )
+        return False
+
+
+def _schedule_initial_session_weight_prune(
+    store: MemoryStore,
+    runtime_lock: Any,
+    scheduler: AutoConsolidationScheduler,
+) -> None:
+    ttl_days = _session_retrieval_weight_ttl_days(store)
+    if ttl_days <= 0.0:
+        return
+    try:
+        with runtime_lock:
+            delay = store.next_session_retrieval_weight_prune_delay(max_age_days=ttl_days)
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "could not inspect initial session retrieval-weight retention", exc_info=True,
+        )
+        return
+    if delay is None:
+        return
+    if delay <= 0.0:
+        scheduler.request_session_weight_prune()
+    else:
+        scheduler.schedule_session_weight_prune(delay_seconds=max(1.0, delay))
+
+
+def _schedule_session_weight_prune_if_needed(
+    store: MemoryStore,
+    scheduler: AutoConsolidationScheduler,
+    *,
+    stale_due: bool,
+    session_weight_written: bool,
+) -> None:
+    if stale_due:
+        scheduler.request_session_weight_prune()
+        return
+    if not session_weight_written:
+        return
+    ttl_days = _session_retrieval_weight_ttl_days(store)
+    if ttl_days <= 0.0:
+        return
+    scheduler.schedule_session_weight_prune(delay_seconds=max(1.0, ttl_days * 86400.0))
 
 
 def _build_auto_consolidation(
@@ -2240,8 +2362,8 @@ def _build_auto_consolidation(
     The pass takes the lock one short step at a time (see ``guard`` on
     ``memory_consolidate``), so recall, lookup and other clients' writes are
     served between its steps instead of after it. The same worker also drains
-    pending query-anchor embeddings in bounded batches with encoding outside
-    ``runtime_lock`` and zero idle I/O once exhausted.
+    pending query-anchor embeddings and stale ``session:*`` retrieval weights
+    in bounded batches with zero idle I/O once exhausted.
     """
 
     def run_pass(scope: str) -> dict[str, Any]:
@@ -2269,6 +2391,24 @@ def _build_auto_consolidation(
                 limit=batch_limit,
             )
 
+    def prune_session_weights() -> tuple[str, float | None]:
+        ttl_days = _session_retrieval_weight_ttl_days(store)
+        if ttl_days <= 0.0:
+            return ("done", None)
+        with runtime_lock:
+            deleted = store.prune_stale_session_retrieval_weights(
+                max_age_days=ttl_days,
+                limit=_BACKGROUND_SESSION_WEIGHT_PRUNE_BATCH_LIMIT,
+            )
+            if deleted >= _BACKGROUND_SESSION_WEIGHT_PRUNE_BATCH_LIMIT:
+                return ("more", None)
+            next_delay = store.next_session_retrieval_weight_prune_delay(
+                max_age_days=ttl_days,
+            )
+        if next_delay is not None:
+            return ("done", max(1.0, next_delay))
+        return ("done", None)
+
     return AutoConsolidationScheduler(
         run_pass,
         load_pending=load_pending,
@@ -2277,6 +2417,8 @@ def _build_auto_consolidation(
         pending_transaction=lambda: store.transaction(immediate=True),
         drain_anchors=drain_anchors,
         anchor_handoff_seconds=_BACKGROUND_ANCHOR_STEP_HANDOFF_SECONDS,
+        prune_session_weights=prune_session_weights,
+        session_weight_handoff_seconds=_BACKGROUND_SESSION_WEIGHT_PRUNE_HANDOFF_SECONDS,
     )
 
 
