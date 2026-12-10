@@ -36,6 +36,7 @@ from living_memory.config import MemoryConfig, load_config
 from living_memory.consolidation import (
     _correction_text,
     _DerivedOutputRequired,
+    DEFAULT_DECAYED_EMBEDDING_PURGE_BATCH,
     DEFAULT_MIN_CLUSTER_SIZE,
     ConsolidationResult,
     ConsolidationService,
@@ -481,6 +482,10 @@ def _register_admin_routes(
                 {"ok": False, "error": str(exc), "duration_ms": duration_ms},
                 status_code=500,
             )
+        if _decayed_embedding_purge_due_after_sweep(result):
+            scheduler = getattr(mcp, "auto_consolidation", None)
+            if scheduler is not None:
+                scheduler.request_decayed_embedding_purge()
         duration_ms = int((_time.perf_counter() - started) * 1000)
         payload: dict[str, Any] = {"ok": True, "duration_ms": duration_ms}
         if result is None:
@@ -1059,6 +1064,7 @@ def _register_tools(
     if background_anchor_refresh and recall_service.has_pending_anchors(guard=lambda: runtime_lock):
         scheduler.request_anchor_drain()
     _schedule_initial_session_weight_prune(store, runtime_lock, scheduler)
+    _schedule_initial_decayed_embedding_purge(store, runtime_lock, scheduler)
     # Read once per server, like every description: the experiment switches
     # arms by restarting a sandbox server with LM_EXPLICIT_FEEDBACK_PROMPT.
     prompt_arm = _explicit_feedback_prompt_arm()
@@ -1111,6 +1117,7 @@ def _register_tools(
         prepared = _prepare_trace_indices(store, contents)
         context = _with_transport_identity(context)
         stale_session_weights_due = False
+        decayed_embeddings_due = False
         session_weight_written = False
         with prepared_feedback(
             store, guard=lambda: runtime_lock, used=used, irrelevant=irrelevant,
@@ -1121,6 +1128,7 @@ def _register_tools(
             before_session_writes = store.session_weight_write_count
             auto_decay = _maybe_decay_sweep(store)
             stale_session_weights_due = _session_weight_prune_due_after_sweep(store, auto_decay)
+            decayed_embeddings_due = _decayed_embedding_purge_due_after_sweep(auto_decay)
             # Knowledge and required recall feedback have one durable outcome.
             # Optional marks remain nonfatal, but roll back with a failed write.
             with store.transaction():
@@ -1186,6 +1194,8 @@ def _register_tools(
             stale_due=stale_session_weights_due,
             session_weight_written=session_weight_written,
         )
+        if decayed_embeddings_due:
+            scheduler.request_decayed_embedding_purge()
         return response
 
     @mcp.tool(description=protocol_texts["memory_teach"])
@@ -1389,6 +1399,8 @@ def _register_tools(
             stale_session_weights_due = _session_weight_prune_due_after_sweep(store, auto_decay)
         if stale_session_weights_due:
             scheduler.request_session_weight_prune()
+        if _decayed_embedding_purge_due_after_sweep(auto_decay):
+            scheduler.request_decayed_embedding_purge()
         if prepared_query.text:
             recall_service.refresh_pending_chunks(
                 query=prepared_query, scope=scope, ambient_context=ambient_context, guard=lambda: runtime_lock,
@@ -1822,6 +1834,8 @@ def _register_tools(
             )
         if stale_session_weights_due:
             scheduler.request_session_weight_prune()
+        if _decayed_embedding_purge_due_after_sweep(auto_decay):
+            scheduler.request_decayed_embedding_purge()
         result = consolidation_service.memory_consolidate(
             scope=scope, force=force, guard=lambda: _consolidation_step(runtime_lock),
         )
@@ -2270,6 +2284,65 @@ _BACKGROUND_ANCHOR_BATCH_LIMIT = 16
 _BACKGROUND_ANCHOR_STEP_HANDOFF_SECONDS = 0.01
 _BACKGROUND_SESSION_WEIGHT_PRUNE_BATCH_LIMIT = DEFAULT_SESSION_RETRIEVAL_WEIGHT_PRUNE_BATCH
 _BACKGROUND_SESSION_WEIGHT_PRUNE_HANDOFF_SECONDS = 0.01
+_BACKGROUND_DECAYED_EMBEDDING_PURGE_BATCH_LIMIT = DEFAULT_DECAYED_EMBEDDING_PURGE_BATCH
+_BACKGROUND_DECAYED_EMBEDDING_PURGE_HANDOFF_SECONDS = 0.01
+
+
+def _has_decayed_embeddings(store: MemoryStore) -> bool:
+    """Fast covering-index probe for derived embeddings left on decayed nodes."""
+
+    if store._chunk_table_present():
+        row = store.connection.execute(
+            f"""
+            SELECT 1
+            FROM {storage_module.CHUNK_EMBEDDING_TABLE} c
+            JOIN nodes n ON n.id = c.node_id
+            WHERE n.decayed = 1
+            LIMIT 1
+            """
+        ).fetchone()
+        if row is not None:
+            return True
+    if store._consolidation_embedding_table_present():
+        row = store.connection.execute(
+            f"""
+            SELECT 1
+            FROM {storage_module.CONSOLIDATION_EMBEDDING_TABLE} e
+            JOIN nodes n ON n.id = e.node_id
+            WHERE n.decayed = 1
+            LIMIT 1
+            """
+        ).fetchone()
+        if row is not None:
+            return True
+    return False
+
+
+def _decayed_embedding_purge_due_after_sweep(
+    auto_decay: Mapping[str, Any] | None,
+) -> bool:
+    return (
+        auto_decay is not None
+        and auto_decay.get("swept") is True
+        and int(auto_decay.get("decayed_count") or 0) > 0
+    )
+
+
+def _schedule_initial_decayed_embedding_purge(
+    store: MemoryStore,
+    runtime_lock: Any,
+    scheduler: AutoConsolidationScheduler,
+) -> None:
+    try:
+        with runtime_lock:
+            has_decayed = _has_decayed_embeddings(store)
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "could not inspect initial decayed embeddings", exc_info=True,
+        )
+        return
+    if has_decayed:
+        scheduler.request_decayed_embedding_purge()
 
 
 def _session_retrieval_weight_ttl_days(store: MemoryStore) -> float:
@@ -2361,9 +2434,10 @@ def _build_auto_consolidation(
 
     The pass takes the lock one short step at a time (see ``guard`` on
     ``memory_consolidate``), so recall, lookup and other clients' writes are
-    served between its steps instead of after it. The same worker also drains
-    pending query-anchor embeddings and stale ``session:*`` retrieval weights
-    in bounded batches with zero idle I/O once exhausted.
+    served between its steps instead of after it. The same worker also runs
+    cooperative maintenance drains (query-anchor embeddings, stale
+    ``session:*`` retrieval weights, and decayed-node derived embeddings) in
+    bounded batches with zero idle I/O once exhausted.
     """
 
     def run_pass(scope: str) -> dict[str, Any]:
@@ -2409,6 +2483,14 @@ def _build_auto_consolidation(
             return ("done", max(1.0, next_delay))
         return ("done", None)
 
+    def purge_decayed_embeddings() -> str:
+        batch_limit = _BACKGROUND_DECAYED_EMBEDDING_PURGE_BATCH_LIMIT
+        with runtime_lock:
+            purged = store.purge_decayed_embeddings(limit=batch_limit)
+        if purged["chunks"] >= batch_limit or purged["consolidation"] >= batch_limit:
+            return "more"
+        return "done"
+
     return AutoConsolidationScheduler(
         run_pass,
         load_pending=load_pending,
@@ -2419,6 +2501,8 @@ def _build_auto_consolidation(
         anchor_handoff_seconds=_BACKGROUND_ANCHOR_STEP_HANDOFF_SECONDS,
         prune_session_weights=prune_session_weights,
         session_weight_handoff_seconds=_BACKGROUND_SESSION_WEIGHT_PRUNE_HANDOFF_SECONDS,
+        purge_decayed_embeddings=purge_decayed_embeddings,
+        decayed_embedding_handoff_seconds=_BACKGROUND_DECAYED_EMBEDDING_PURGE_HANDOFF_SECONDS,
     )
 
 
