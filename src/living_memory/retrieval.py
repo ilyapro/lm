@@ -2848,7 +2848,7 @@ class MemoryRecallService:
                 return observations[key]
 
             reusable: dict[str, list[tuple[str, float]]] = {}
-            for node_id in requested_set:
+            for node_id in (requested_set if len(requested_set) <= 400 else ()):
                 cached = node_observations.get(node_id)
                 if cached is None:
                     continue
@@ -2875,6 +2875,15 @@ class MemoryRecallService:
                             if trav is not None:
                                 projected.append((sw, edge.created_at, edge, trav))
                         projected.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                        if any(
+                            (left[0], left[1]) == (right[0], right[1])
+                            and left[2].weight != right[2].weight
+                            for left, right in zip(projected, projected[1:])
+                        ):
+                            # Projection created a tie that was not present in
+                            # the discovery SQL. Its legacy scan order is not
+                            # recoverable from the raw-weight ordering.
+                            continue
                         source_tied_incoming: dict[str, bool] = {}
                         for index, (sw, created_at, edge, _) in enumerate(projected):
                             prev_tie = (

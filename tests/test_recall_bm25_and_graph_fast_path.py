@@ -267,3 +267,74 @@ def test_source_graph_reuses_projected_file_and_zero_weight_tied_edges(
             plan, oracle, max_depth=1, causal_mode=False,
         )
         assert candidates == oracle
+
+
+def test_source_graph_requeries_projection_created_ties(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with MemoryStore(tmp_path / "projection-ties.sqlite3") as store:
+        with store.transaction():
+            for node_id in ("a_task_drop", "hub", "out-first", "out-second"):
+                _put(store, node_id, node_id)
+            store.create_connection("a_task_drop", "hub", "requires", weight=1.0)
+            store.create_connection(
+                "hub", "out-second", "related", weight=0.6,
+                metadata={"basis": "cluster"},
+            )
+            store.create_connection(
+                "hub", "out-first", "related", weight=0.8,
+                metadata={"basis": "cluster"},
+            )
+            store.connection.execute(
+                "UPDATE connections SET created_at = '2026-01-01T00:00:00Z'"
+            )
+        plan = resolve_scope(scope=SCOPE)
+        service = MemoryRecallService(store, embedder=None)
+        candidates = _graph_candidates(store)
+        calls: list[bool] = []
+        original = store.list_recall_connections
+
+        def spy(ids, *, limit, source_only=False, plan=None):
+            calls.append(source_only)
+            return original(ids, limit=limit, source_only=source_only, plan=plan)
+
+        monkeypatch.setattr(store, "list_recall_connections", spy)
+        service._collect_graph(plan, candidates, max_depth=1, causal_mode=False)
+        assert calls == [False, True]
+
+        monkeypatch.setattr(MemoryStore, "cacheable_read", property(lambda _self: False))
+        oracle = _graph_candidates(store)
+        MemoryRecallService(store, embedder=None)._collect_graph(
+            plan, oracle, max_depth=1, causal_mode=False,
+        )
+        assert candidates == oracle
+
+
+def test_source_graph_does_not_reuse_across_large_chunk_layouts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with MemoryStore(tmp_path / "large-frontier.sqlite3") as store:
+        candidates = {}
+        for index in range(402):
+            node_id = f"n-{index:03}"
+            _put(store, node_id, node_id)
+            dropped = index >= 401
+            candidates[node_id] = _Candidate(
+                node=store.get_node(node_id),
+                bm25_score=0.9,
+                lexical_score=0.0 if dropped else 0.9,
+            )
+        monkeypatch.setattr("living_memory.retrieval.GRAPH_SEED_LIMIT", 500)
+        plan = resolve_scope(scope=SCOPE)
+        service = MemoryRecallService(store, embedder=None)
+        calls: list[tuple[int, bool]] = []
+        original = store.list_recall_connections
+
+        def spy(ids, *, limit, source_only=False, plan=None):
+            ids = list(ids)
+            calls.append((len(ids), source_only))
+            return original(ids, limit=limit, source_only=source_only, plan=plan)
+
+        monkeypatch.setattr(store, "list_recall_connections", spy)
+        service._collect_graph(plan, candidates, max_depth=1, causal_mode=False)
+        assert calls == [(402, False), (401, True)]
