@@ -325,11 +325,23 @@ def _population_summary(
     scope: str | None = None,
     window_cutoff: str | None = None,
     include_scopes: bool = False,
+    include_health: bool = False,
 ) -> dict[str, Any]:
-    """Read counts, confidence, access and activity in one nodes pass."""
+    """Read the requested population dimensions in one nodes pass."""
 
     scope_clause = "WHERE scope = ?" if scope is not None else ""
     scope_params = [scope] if scope is not None else []
+    params = ([window_cutoff] if include_health else []) + scope_params
+    health_select = ""
+    if include_health:
+        health_select = """
+            , SUM(CASE WHEN decayed = 0 AND access_count = 0 THEN 1 ELSE 0 END)
+                AS never_accessed_nodes
+            , SUM(CASE WHEN level = 'trace' AND decayed = 0 AND access_count = 0
+                     THEN 1 ELSE 0 END) AS never_accessed_traces
+            , SUM(CASE WHEN level = 'trace' AND decayed = 0 AND timestamp >= ?
+                     THEN 1 ELSE 0 END) AS remember_window
+        """
     scopes_select = ""
     if include_scopes:
         store.connection.create_aggregate("_lm_scope_counts", 2, _ScopeCounts)
@@ -358,18 +370,13 @@ def _population_summary(
             COALESCE(MIN(CASE WHEN decayed = 0 THEN confidence END), 0.0)
                 AS min_confidence,
             COALESCE(MAX(CASE WHEN decayed = 0 THEN confidence END), 0.0)
-                AS max_confidence,
-            SUM(CASE WHEN decayed = 0 AND access_count = 0 THEN 1 ELSE 0 END)
-                AS never_accessed_nodes,
-            SUM(CASE WHEN level = 'trace' AND decayed = 0 AND access_count = 0
-                     THEN 1 ELSE 0 END) AS never_accessed_traces,
-            SUM(CASE WHEN level = 'trace' AND decayed = 0 AND timestamp >= ?
-                     THEN 1 ELSE 0 END) AS remember_window
+                AS max_confidence
+            {health_select}
             {scopes_select}
         FROM nodes
         {scope_clause}
         """,
-        [window_cutoff, *scope_params],
+        params,
     ).fetchone()
 
     active = int(row["active"] or 0)
@@ -392,17 +399,12 @@ def _population_summary(
     if row["other_levels"]:
         counts = count_nodes(store, scope=scope)
 
-    never_accessed_nodes = int(row["never_accessed_nodes"] or 0)
-    never_accessed_traces = int(row["never_accessed_traces"] or 0)
-    return {
-        "counts": counts,
-        "confidence": {
-            "count": active,
-            "average": float(row["avg_confidence"]),
-            "minimum": float(row["min_confidence"]),
-            "maximum": float(row["max_confidence"]),
-        },
-        "access": {
+    access = None
+    remember_window = None
+    if include_health:
+        never_accessed_nodes = int(row["never_accessed_nodes"] or 0)
+        never_accessed_traces = int(row["never_accessed_traces"] or 0)
+        access = {
             "active_nodes": {
                 "total": active,
                 "never_accessed": never_accessed_nodes,
@@ -417,8 +419,18 @@ def _population_summary(
                     never_accessed_traces / trace_active if trace_active else None
                 ),
             },
+        }
+        remember_window = int(row["remember_window"] or 0)
+    return {
+        "counts": counts,
+        "confidence": {
+            "count": active,
+            "average": float(row["avg_confidence"]),
+            "minimum": float(row["min_confidence"]),
+            "maximum": float(row["max_confidence"]),
         },
-        "remember_window": int(row["remember_window"] or 0),
+        "access": access,
+        "remember_window": remember_window,
         "scopes": json.loads(row["scope_counts"]) if include_scopes else None,
     }
 
@@ -517,6 +529,7 @@ def _health_population(
         store,
         scope=normalized_scope,
         window_cutoff=window_cutoff,
+        include_health=True,
     )
     remember_window = population["remember_window"]
     ratio = (recall_window / remember_window) if remember_window > 0 else None

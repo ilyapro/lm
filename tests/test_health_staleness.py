@@ -219,7 +219,7 @@ def test_native_health_reads_one_trace_population(tmp_path, monkeypatch, frozen_
         storage_transactions = []
 
         def interleave(sql):
-            if "SELECT id, timestamp, last_accessed FROM nodes" in sql and not committed:
+            if "SELECT id, timestamp, last_accessed, content FROM nodes" in sql and not committed:
                 node = writer.create_node(node_id="second", content="second", timestamp="2026-10-27T12:00:00Z", **args)
                 committed.append(node.id)
             if sql == "PRAGMA page_count":
