@@ -392,7 +392,7 @@ def test_lookup_keeps_repeated_actions_at_distinct_positions(
 
         second = memory_consolidate(store, scope=SCOPE, min_cluster_size=100)
         assert second.schemas_created == []
-        assert [node.id for node in second.schemas_updated] == [schema.id]
+        assert second.schemas_updated == []
         assert_lookup(schema.id, steps)
         assert store.get_node(schema.id).provenance["source_coverage"] == coverage
 

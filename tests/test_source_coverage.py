@@ -95,7 +95,7 @@ def test_read_sources_survive_direct_decay_and_identical_consolidation(
     current = store.get_node(owner.id)
     assert current.content == owner.content
     assert current.source_traces == owner.source_traces
-    assert current.provenance["consolidated_at"] == stamp(12 if repeat else 10)
+    assert current.provenance["consolidated_at"] == stamp(10)
     assert decay.concept_coverage(store) == {trace.id: moment(10) for trace in traces}
     assert all(store.get_node(trace.id).last_accessed == stamp(11) for trace in traces)
     with MemoryStore(store.db_path) as reopened:

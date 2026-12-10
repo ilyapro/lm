@@ -82,8 +82,8 @@ def test_consolidation_creates_concept_from_similar_traces_and_keeps_sources(
 
         second = memory_consolidate(store, scope="project:alpha")
         assert second.concepts_created == []
-        assert len(second.concepts_updated) == 1
-        assert store.list_nodes(level="concept", scope="project:alpha") == [second.concepts_updated[0]]
+        assert second.concepts_updated == []
+        assert store.list_nodes(level="concept", scope="project:alpha") == [concept]
 
 
 def test_consolidation_keeps_source_owner_when_cluster_key_drifts(
@@ -415,11 +415,11 @@ def test_consolidation_digest_is_idempotent_across_passes(tmp_path: Path) -> Non
         second = memory_consolidate(store, scope="project:alpha", min_cluster_size=10)
 
         assert second.concepts_created == []
-        assert [node.id for node in second.concepts_updated] == [concept.id]
-        assert second.concepts_updated[0].content == concept.content
+        assert second.concepts_updated == []
         active = store.list_nodes(level="concept", scope="project:alpha", limit=100)
         assert [node.id for node in active] == [concept.id]
         assert active[0].content == concept.content
+        assert active[0].updated_at == concept.updated_at
 
 
 def test_consolidation_single_trace_cluster_keeps_trace_content(tmp_path: Path) -> None:
@@ -484,7 +484,8 @@ def test_consolidation_preserves_legacy_copy_without_recorded_sources(
         assert store.get_node(legacy.id) == legacy
         repeated = memory_consolidate(store, scope="project:beta", min_cluster_size=10)
         assert repeated.concepts_created == []
-        assert [node.id for node in repeated.concepts_updated] == [created.id]
+        assert repeated.concepts_updated == []
+        assert store.get_node(created.id) == created
         assert store.get_node(legacy.id) == legacy
 
 
