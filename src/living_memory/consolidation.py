@@ -30,7 +30,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from itertools import islice
 from math import log1p
-from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Sequence
 import logging
 import os
 import re
@@ -41,7 +41,7 @@ from living_memory.edge_derivation import DERIVED_FROM_ANNOTATION, DERIVED_FROM_
 from living_memory.embeddings import EncodedVector, LocalEmbeddingModel, copy_vector, cosine_similarity
 from living_memory.feedback import ImplicitRecallFeedback, apply_pending_recall_feedback
 from living_memory.models import Connection, ConnectionType, Node, string_list
-from living_memory.query_anchors import resolve_replacement
+from living_memory.query_anchors import MAX_SUPERSEDES_CHAIN_DEPTH, resolve_replacement
 from living_memory.relations import CLUSTER_MEMBERSHIP_WEIGHT, DERIVED_FROM_WEIGHT, is_correction
 from living_memory.scope import normalize_scope
 from living_memory.storage import MemoryStore, _node_read_batches, new_ulid
@@ -264,7 +264,7 @@ class _SourceSelection:
         }
 
 
-def _is_superseded(store: MemoryStore, node_id: str) -> bool:
+def _is_superseded(store: MemoryStore | _SourceObservation, node_id: str) -> bool:
     return bool(store.list_connections(target_id=node_id, relation_type="supersedes"))
 
 
@@ -879,8 +879,11 @@ class _SourceObservation:
         self.refresh = refresh
         ids = set(source_ids) - self.changing
         self.nodes: dict[str, Node | None] = dict.fromkeys(ids)
-        self.nodes.update(store.get_nodes(ids))
+        if ids:
+            self.nodes.update(store.get_nodes(ids))
         self.edges: dict[tuple[str | None, str | None, ConnectionType | None], list[Connection]] = {}
+        self.duplicate_replacements: dict[str, list[Node]] = {}
+        self.duplicate_predecessors: dict[str, list[Node]] = {}
 
     def get_node(self, node_id: str) -> Node | None:
         if node_id in self.changing:
@@ -892,9 +895,17 @@ class _SourceObservation:
         return self.nodes[node_id]
 
     def get_nodes(self, source_ids: Iterable[str]) -> dict[str, Node]:
+        ids = list(source_ids)
+        missing = {
+            source for source in ids
+            if source not in self.nodes and source not in self.changing
+        }
+        if missing:
+            self.nodes.update(dict.fromkeys(missing))
+            self.nodes.update(self.store.get_nodes(missing))
         return {
             source: node
-            for batch in _node_read_batches(source_ids) for source in batch
+            for batch in _node_read_batches(ids) for source in batch
             if (node := self.get_node(source)) is not None
         }
 
@@ -909,8 +920,31 @@ class _SourceObservation:
             )
         return self.edges[key]
 
+    def prime_connections(
+        self,
+        node_ids: Iterable[str],
+        *,
+        by: Literal["source", "target"],
+        relation_type: ConnectionType = "supersedes",
+    ) -> None:
+        missing = [
+            node_id for node_id in dict.fromkeys(node_ids)
+            if ((node_id, None, relation_type) if by == "source" else (None, node_id, relation_type))
+            not in self.edges
+        ]
+        if not missing:
+            return
+        fetched = self.store.list_connections_for_endpoints(
+            missing, by=by, relation_type=relation_type,
+        )
+        for node_id, edges in fetched.items():
+            key = (node_id, None, relation_type) if by == "source" else (None, node_id, relation_type)
+            self.edges[key] = edges
+
     def list_duplicate_replacements(self, node_id: str) -> list[Node]:
-        replacements = self.store.list_duplicate_replacements(node_id)
+        if node_id not in self.duplicate_replacements:
+            self.duplicate_replacements[node_id] = self.store.list_duplicate_replacements(node_id)
+        replacements = self.duplicate_replacements[node_id]
         changing = [node.id for node in replacements if node.id in self.changing]
         if changing and self.refresh is not None:
             for source in changing:
@@ -918,7 +952,94 @@ class _SourceObservation:
             # A refreshed copy can decay or cease to be byte/source-identical.
             # Copy bookkeeping does not grant semantic correction authority.
             replacements = self.store.list_duplicate_replacements(node_id)
+            self.duplicate_replacements[node_id] = replacements
         return replacements
+
+    def prime_duplicate_replacements(self, node_ids: Iterable[str]) -> None:
+        missing = [
+            node_id for node_id in dict.fromkeys(node_ids)
+            if node_id not in self.duplicate_replacements and node_id not in self.changing
+        ]
+        if not missing:
+            return
+        fetched = self.store.list_duplicate_replacements_batch(missing)
+        self.duplicate_replacements.update(fetched)
+        for replacements in fetched.values():
+            for node in replacements:
+                if node.id not in self.changing:
+                    self.nodes.setdefault(node.id, node)
+
+    def list_duplicate_predecessors(self, node_id: str) -> list[Node]:
+        if node_id not in self.duplicate_predecessors:
+            self.duplicate_predecessors[node_id] = self.store.list_duplicate_predecessors(node_id)
+        return self.duplicate_predecessors[node_id]
+
+    def prime_duplicate_predecessors(self, node_ids: Iterable[str]) -> None:
+        missing = [
+            node_id for node_id in dict.fromkeys(node_ids)
+            if node_id not in self.duplicate_predecessors and node_id not in self.changing
+        ]
+        if not missing:
+            return
+        self.duplicate_predecessors.update(self.store.list_duplicate_predecessors_batch(missing))
+
+    def prime_replacements(
+        self, node_ids: Iterable[str], *, max_depth: int = MAX_SUPERSEDES_CHAIN_DEPTH,
+    ) -> None:
+        """Batch-load replacement hops without triggering on-demand refreshes."""
+        frontier = [str(node_id) for node_id in dict.fromkeys(node_ids)]
+        visited: set[str] = set()
+        for _ in range(max_depth):
+            batch = [
+                node_id for node_id in frontier
+                if node_id not in visited and node_id not in self.changing
+            ]
+            if not batch:
+                break
+            visited.update(batch)
+            self.prime_connections(batch, by="target", relation_type="supersedes")
+            candidates = [
+                edge.source_id
+                for node_id in batch
+                for edge in self.edges[(None, node_id, "supersedes")]
+                if edge.source_id != node_id
+                and edge.source_id not in self.nodes
+                and edge.source_id not in self.changing
+            ]
+            if candidates:
+                self.get_nodes(candidates)
+            next_frontier: list[str] = []
+            need_duplicates: list[str] = []
+            for node_id in batch:
+                successor: str | None = None
+                deferred = False
+                for edge in self.edges[(None, node_id, "supersedes")]:
+                    if edge.source_id == node_id:
+                        continue
+                    if edge.source_id in self.changing:
+                        deferred = True
+                        break
+                    source = self.nodes.get(edge.source_id)
+                    if source is not None and not source.decayed:
+                        successor = source.id
+                        break
+                if deferred:
+                    continue
+                if successor is not None:
+                    if successor not in visited:
+                        next_frontier.append(successor)
+                else:
+                    need_duplicates.append(node_id)
+            if need_duplicates:
+                self.prime_duplicate_replacements(need_duplicates)
+                for node_id in need_duplicates:
+                    replacements = self.duplicate_replacements.get(node_id)
+                    if not replacements:
+                        continue
+                    rep_id = replacements[0].id
+                    if rep_id not in self.changing and rep_id not in visited:
+                        next_frontier.append(rep_id)
+            frontier = next_frontier
 
     def updated(self, node: Node) -> None:
         self.changing.discard(node.id)
@@ -927,6 +1048,13 @@ class _SourceObservation:
         # and promotion inputs to their global concept.
         for source_id in (node.id, *node.materializer_sources):
             self.edges.pop((source_id, None, "related"), None)
+        # Content or decay changes can alter exact-copy eligibility.
+        self.duplicate_replacements.clear()
+        self.duplicate_predecessors.clear()
+
+
+def _can_prime(reader: Any) -> bool:
+    return callable(getattr(reader, "prime_connections", None))
 
 
 def _current_derivation(
@@ -949,6 +1077,8 @@ def _current_sources(
 
     reader = observation or store
     members = list(reader.get_nodes(source_ids).values())
+    if _can_prime(reader):
+        reader.prime_replacements(member.id for member in members)
     live: dict[str, Node] = {}
     excluded: dict[str, str] = {}
     for member in members:
@@ -963,6 +1093,23 @@ def _current_sources(
     # Superseding a recorded derivative explicitly rejects its cited inputs.
     # This does not reject independently current sources merely because they
     # have the same age or appear in the same clustering pass.
+    if _can_prime(reader) and live:
+        reader.prime_connections(live.keys(), by="source", relation_type="supersedes")
+        all_targets = [
+            edge.target_id
+            for member_id in live
+            for edge in reader.edges[(member_id, None, "supersedes")]
+            if edge.target_id not in reader.changing
+        ]
+        missing_targets = [target_id for target_id in all_targets if target_id not in reader.nodes]
+        if missing_targets:
+            reader.get_nodes(missing_targets)
+        related_targets = [
+            target_id for target_id in dict.fromkeys(all_targets)
+            if (target := reader.nodes.get(target_id)) is not None and not target.materializer
+        ]
+        if related_targets:
+            reader.prime_connections(related_targets, by="source", relation_type="related")
     displaced: dict[str, str] = {}
     for member in live.values():
         for edge in reader.list_connections(source_id=member.id, relation_type="supersedes"):
@@ -1153,10 +1300,17 @@ def _materialize_procedural_schemas(
         triggered = store.get_nodes([
             node_id for node_id, _trigger in store.schema_triggers(None, strategy="procedural")
         ])
+        trigger_observation = _SourceObservation(store, ())
+        if _can_prime(trigger_observation):
+            trigger_observation.prime_connections(
+                (node.id for node in triggered.values()
+                 if node.provenance.get("strategy") == "procedural" and not node.corrections),
+                by="target", relation_type="supersedes",
+            )
         owners = [
             node for node in triggered.values()
             if node.provenance.get("strategy") == "procedural"
-            and not node.corrections and not _is_superseded(store, node.id)
+            and not node.corrections and not _is_superseded(trigger_observation, node.id)
         ]
         nodes: dict[tuple[str, str], list[Node]] = {}
         for node in sorted(owners, key=lambda node: (node.created_at, node.id)):
@@ -1196,7 +1350,13 @@ def _materialize_procedural_schemas(
                     or _is_superseded(store, existing.id)
                 ):
                     continue
-            assessment = _current_derivation(store, existing, additional=by_id.values())
+            observation = _SourceObservation(store, ())
+            if existing is not None and _can_prime(observation):
+                observation.nodes[existing.id] = existing
+                observation.edges[(None, existing.id, "supersedes")] = []
+            assessment = _current_derivation(
+                store, existing, additional=by_id.values(), observation=observation,
+            )
             group_traces = assessment.live
             declared = [trace for trace in group_traces if _declares_step(trace)]
             # Admission counts the declared inputs; replacement can reduce
@@ -1784,8 +1944,36 @@ def _cluster_group(node: Node) -> tuple[str, str | None]:
     return node.scope, key.group_id if key else None
 
 
-def _source_ancestors(store: MemoryStore, members: Sequence[Node]) -> dict[str, set[str]]:
+def _source_ancestors(
+    store: MemoryStore, members: Sequence[Node],
+    *, observation: _SourceObservation | None = None,
+) -> dict[str, set[str]]:
     """Map recorded input versions to the current members replacing them."""
+
+    reader = observation or _SourceObservation(store, ())
+    if _can_prime(reader):
+        frontier = [member.id for member in members]
+        primed: set[str] = set()
+        while frontier:
+            batch = [sid for sid in dict.fromkeys(frontier) if sid not in primed]
+            if not batch:
+                break
+            primed.update(batch)
+            reader.prime_connections(batch, by="source", relation_type="supersedes")
+            reader.prime_duplicate_predecessors(batch)
+            next_frontier: list[str] = []
+            for sid in batch:
+                next_frontier.extend(
+                    edge.target_id
+                    for edge in reader.list_connections(source_id=sid, relation_type="supersedes")
+                    if edge.target_id not in primed
+                )
+                next_frontier.extend(
+                    node.id
+                    for node in reader.list_duplicate_predecessors(sid)
+                    if node.id not in primed
+                )
+            frontier = next_frontier
 
     ancestors: dict[str, set[str]] = {}
     for member in members:
@@ -1798,11 +1986,11 @@ def _source_ancestors(store: MemoryStore, members: Sequence[Node]) -> dict[str, 
             seen.add(source_id)
             ancestors.setdefault(source_id, set()).add(member.id)
             pending.extend(
-                edge.target_id for edge in store.list_connections(
+                edge.target_id for edge in reader.list_connections(
                     source_id=source_id, relation_type="supersedes",
                 )
             )
-            pending.extend(node.id for node in store.list_duplicate_predecessors(source_id))
+            pending.extend(node.id for node in reader.list_duplicate_predecessors(source_id))
     return ancestors
 
 
@@ -1823,29 +2011,43 @@ def _partition_sources(
 
 def _cluster_sources(
     store: MemoryStore, cluster: _TraceCluster,
+    *, observation: _SourceObservation | None = None,
 ) -> tuple[_SourceSelection, dict[str, set[str]]]:
-    current = _current_sources(store, (member.id for member in cluster.traces))
-    return current, _source_ancestors(store, current.live)
+    reader = observation or _SourceObservation(store, (member.id for member in cluster.traces))
+    current = _current_sources(store, (member.id for member in cluster.traces), observation=reader)
+    return current, _source_ancestors(store, current.live, observation=reader)
 
 
-def _active_cluster_owner(store: MemoryStore, node: Node, scope: str) -> bool:
+def _active_cluster_owner(
+    store: MemoryStore | _SourceObservation, node: Node, scope: str,
+) -> bool:
     return (node.scope == scope and node.materializer == "cluster"
             and not node.decayed and not node.corrections and not _is_superseded(store, node.id))
 
 
 def _cluster_admission(
     store: MemoryStore, scope: str, current: _SourceSelection, ancestors: Mapping[str, set[str]],
+    *, observation: _SourceObservation | None = None,
 ) -> tuple[list[Node], dict[str, set[str]], dict[tuple[str, str | None], list[Node]]]:
     """Select current recorded owners and compatible unowned evidence."""
 
     members = {member.id: member for member in current.live}
     if not members:
         return [], {}, {}
-    owners = [
-        node for node in store.list_nodes(
-            level="concept", scope=scope, source_ids=ancestors, limit=_CLUSTER_OWNER_LIMIT,
+    candidates = store.list_nodes(
+        level="concept", scope=scope, source_ids=ancestors, limit=_CLUSTER_OWNER_LIMIT,
+    )
+    reader = observation or store
+    if _can_prime(reader):
+        reader.prime_connections(
+            (node.id for node in candidates
+             if node.source_traces and node.scope == scope and node.materializer == "cluster"
+             and not node.decayed and not node.corrections),
+            by="target", relation_type="supersedes",
         )
-        if node.source_traces and _active_cluster_owner(store, node, scope)
+    owners = [
+        node for node in candidates
+        if node.source_traces and _active_cluster_owner(reader, node, scope)
     ]
     assigned, unowned = _partition_sources(owners, current.live, ancestors)
 
@@ -1864,17 +2066,19 @@ def _cluster_admission(
 
 def _cluster_owner_inputs(
     store: MemoryStore, cluster: _TraceCluster, owner: Node, other_id: str | None,
+    *, observation: _SourceObservation | None = None,
 ) -> set[str]:
-    current, ancestors = _cluster_sources(store, cluster)
+    reader = observation or _SourceObservation(store, (member.id for member in cluster.traces))
+    current, ancestors = _cluster_sources(store, cluster, observation=reader)
     # Two current owners establish ambiguity. Only this owner's recorded
     # overlap can join it. Both must fit in the ordinary search prefix.
     if other_id is not None:
-        other = store.get_node(other_id)
-        if (other is not None and _active_cluster_owner(store, other, owner.scope)
+        other = reader.get_node(other_id)
+        if (other is not None and _active_cluster_owner(reader, other, owner.scope)
                 and any(source in ancestors for source in other.source_traces)
                 and not store.active_concepts_exceed(owner.scope, _CLUSTER_OWNER_LIMIT)):
             return {member for source in owner.source_traces for member in ancestors.get(source, ())}
-    _, assigned, _ = _cluster_admission(store, cluster.scope, current, ancestors)
+    _, assigned, _ = _cluster_admission(store, cluster.scope, current, ancestors, observation=reader)
     return assigned.get(owner.id, set())
 
 
@@ -1900,8 +2104,11 @@ def _materialize_cluster(
             with step():
                 nested = store.connection.in_transaction
                 with store.transaction():
-                    fresh, ancestors = _cluster_sources(store, cluster)
-                    owners, assigned, groups = _cluster_admission(store, cluster.scope, fresh, ancestors)
+                    observation = _SourceObservation(store, (member.id for member in cluster.traces))
+                    fresh, ancestors = _cluster_sources(store, cluster, observation=observation)
+                    owners, assigned, groups = _cluster_admission(
+                        store, cluster.scope, fresh, ancestors, observation=observation,
+                    )
                     updates = [owner.id for owner in owners if owner.id in assigned]
                     # New owners and their admission share the same observation. No other
                     # materializer can claim these sources between selection and creation.
@@ -1940,9 +2147,17 @@ def _materialize_cluster(
                         owner = store.get_node(owner_id)
                         if owner is None or not _active_cluster_owner(store, owner, cluster.scope):
                             break
-                        inputs = _cluster_owner_inputs(store, cluster, owner, other_id)
+                        observation = _SourceObservation(store, ())
+                        if _can_prime(observation):
+                            observation.nodes[owner.id] = owner
+                            observation.edges[(None, owner.id, "supersedes")] = []
+                        inputs = _cluster_owner_inputs(
+                            store, cluster, owner, other_id, observation=observation,
+                        )
                         assessment = _current_derivation(
-                            store, owner, additional=store.get_nodes(sorted(inputs)).values(),
+                            store, owner,
+                            additional=observation.get_nodes(sorted(inputs)).values(),
+                            observation=observation,
                         )
                         if not assessment.live:
                             store.soft_delete_node(owner_id, "derivation: no current sources")
@@ -2279,15 +2494,16 @@ def _cross_scope_promotion(
             with step():
                 nested = store.connection.in_transaction
                 with store.transaction():
-                    concept = store.get_node(concept.id)
-                    if not _promotion_source(concept) or _is_superseded(store, concept.id):
+                    observation = _SourceObservation(store, scored)
+                    concept = observation.get_node(concept.id)
+                    if not _promotion_source(concept) or _is_superseded(observation, concept.id):
                         return []
                     group = _cluster_group(concept)[1]
-                    current = _current_sources(store, scored).live
+                    current = _current_sources(store, scored, observation=observation).live
                     members = {}
                     for source in current:
                         match = scored.get(source.id)
-                        if match is None or not _promotion_source(source) or _is_superseded(store, source.id):
+                        if match is None or not _promotion_source(source) or _is_superseded(observation, source.id):
                             continue
                         previous, _ = match
                         if (source.scope == previous.scope and _cluster_group(source)[1] == group
@@ -2298,13 +2514,20 @@ def _cross_scope_promotion(
                         return []
                     similarities = {key: scored[key][1] for key in members}
                     sources = list(members.values())
-                    ancestors = _source_ancestors(store, sources)
-                    owners = [
-                        node for node in store.list_nodes(
-                            level="concept", scope="global", source_ids=ancestors, limit=100_000,
+                    ancestors = _source_ancestors(store, sources, observation=observation)
+                    owner_candidates = store.list_nodes(
+                        level="concept", scope="global", source_ids=ancestors, limit=100_000,
+                    )
+                    if _can_prime(observation):
+                        observation.prime_connections(
+                            (node.id for node in owner_candidates
+                             if node.materializer == "cross-scope-promotion" and not node.corrections),
+                            by="target", relation_type="supersedes",
                         )
+                    owners = [
+                        node for node in owner_candidates
                         if node.materializer == "cross-scope-promotion"
-                        and not node.corrections and not _is_superseded(store, node.id)
+                        and not node.corrections and not _is_superseded(observation, node.id)
                     ]
                     assigned, unowned = _partition_sources(owners, sources, ancestors)
                     if len(assigned) == 1:
@@ -2318,28 +2541,35 @@ def _cross_scope_promotion(
                         if owner.id not in assigned:
                             continue
                         current = _current_derivation(
-                            store, owner, additional=(members[source] for source in sorted(assigned[owner.id])),
+                            store, owner,
+                            additional=(members[source] for source in sorted(assigned[owner.id])),
+                            observation=observation,
                         ).live
                         try:
                             updated = _write_global_promotion(
                                 store, current, existing=owner, similarities=similarities,
                                 source_inputs=preparation.source_inputs,
                                 prepared_digest=preparation.digests.get(owner.id),
+                                observation=observation,
                             )
                         except _DerivedOutputRequired as needed:
                             required[needed.key] = needed
                             continue
                         if updated != owner:
+                            observation.updated(updated)
                             result.append(updated)
                     remaining = [members[source] for source in sorted(unowned)]
                     if len(_source_scopes(remaining)) >= 3:
                         try:
-                            result.append(_write_global_promotion(
+                            promoted = _write_global_promotion(
                                 store, remaining, similarities=similarities, source_inputs=preparation.source_inputs,
                                 prepared_digest=preparation.digests.get(
                                     _output_key("cross-scope-promotion", "global", remaining, None),
                                 ),
-                            ))
+                                observation=observation,
+                            )
+                            observation.updated(promoted)
+                            result.append(promoted)
                         except _DerivedOutputRequired as needed:
                             required[needed.key] = needed
                     _raise_required_outputs(required)

@@ -2642,13 +2642,70 @@ class MemoryStore:
             pairs.update((str(row["source_id"]), str(row["target_id"])) for row in rows)
         return sorted(pairs)
 
+    def list_connections_for_endpoints(
+        self,
+        node_ids: Iterable[str],
+        *,
+        by: Literal["source", "target"],
+        relation_type: ConnectionType | None = None,
+    ) -> dict[str, list[Connection]]:
+        """Read semantic connections grouped by source or target endpoint."""
+        ids = list(dict.fromkeys(node_ids))
+        result: dict[str, list[Connection]] = {node_id: [] for node_id in ids}
+        if not ids:
+            return result
+        if by == "source":
+            column, index = "source_id", "idx_connections_source_type"
+        elif by == "target":
+            column, index = "target_id", "idx_connections_target_type"
+        else:
+            raise ValueError(f"Unsupported endpoint direction: {by!r}")
+        if relation_type is not None:
+            self._validate_connection_type(relation_type)
+        if relation_type == "supersedes":
+            predicate = correction_sql()
+            weight_expr = "weight"
+            filter_checked = False
+        else:
+            predicate = semantic_relation_sql()
+            weight_expr = checked_weight_sql()
+            filter_checked = True
+        for batch in _node_read_batches(ids, batch_size=900):
+            placeholders = ",".join("?" for _ in batch)
+            clauses = [predicate, f"{column} IN ({placeholders})"]
+            params: list[Any] = list(batch)
+            if relation_type is not None:
+                clauses.append("type = ?")
+                params.append(relation_type)
+            where = " AND ".join(clauses)
+            rows = self._conn.execute(
+                f"SELECT *, {weight_expr} AS checked_weight FROM connections INDEXED BY {index}"
+                f" WHERE {where} ORDER BY checked_weight DESC, created_at DESC",
+                params,
+            ).fetchall()
+            for row in rows:
+                if filter_checked and row["checked_weight"] is None:
+                    continue
+                conn = _connection_from_row(row)
+                endpoint = conn.source_id if by == "source" else conn.target_id
+                result[endpoint].append(conn)
+        return result
+
     def list_duplicate_replacements(self, node_id: str) -> list[Node]:
         """Live exact copies, separately from semantic corrections."""
         return duplicate_replacements(self._conn, node_id)
 
+    def list_duplicate_replacements_batch(self, node_ids: Iterable[str]) -> dict[str, list[Node]]:
+        """Live exact copies grouped by original id."""
+        return _duplicate_nodes_batch(self._conn, node_ids, successors=True)
+
     def list_duplicate_predecessors(self, node_id: str) -> list[Node]:
         """Exact prior copies for source lineage, including retained history."""
         return _duplicate_nodes(self._conn, node_id, successors=False)
+
+    def list_duplicate_predecessors_batch(self, node_ids: Iterable[str]) -> dict[str, list[Node]]:
+        """Exact prior copies for source lineage grouped by successor id."""
+        return _duplicate_nodes_batch(self._conn, node_ids, successors=False)
 
     def list_connections_for_nodes(self, node_ids: Iterable[str]) -> dict[str, list[Connection]]:
         ids = list(set(node_ids))
@@ -6017,13 +6074,20 @@ class MemoryStore:
             "SELECT 1 FROM metadata WHERE key = ?", (_ANCHOR_TEXT_SCOPED,)
         ).fetchone() is not None
 
-    def foreign_anchor_text_revision(self, encoder: str, scope: str) -> int:
-        """Probe only this scope's counters, excluding the encoder used by the reader."""
+    def foreign_anchor_text_revision(self, encoder: str, scope: str | None = None) -> int:
+        """Probe scoped counters excluding ``encoder`` (one scope or all scopes)."""
+        if scope is not None:
+            return self._conn.execute(
+                """WITH partition(prefix) AS (SELECT ? || hex(?))
+                   SELECT COALESCE(SUM(value), 0) FROM partition CROSS JOIN metadata
+                   WHERE key >= prefix || ':' AND key < prefix || ';' AND key != prefix || '::' || ?""",
+                (_ANCHOR_TEXT_SCOPED, scope, encoder),
+            ).fetchone()[0]
         return self._conn.execute(
-            """WITH partition(prefix) AS (SELECT ? || hex(?))
-               SELECT COALESCE(SUM(value), 0) FROM partition CROSS JOIN metadata
-               WHERE key >= prefix || ':' AND key < prefix || ';' AND key != prefix || '::' || ?""",
-            (_ANCHOR_TEXT_SCOPED, scope, encoder),
+            """SELECT COALESCE(SUM(value), 0) FROM metadata
+               WHERE key >= ? AND key < ?
+                 AND NOT (instr(key, '::') > 0 AND substr(key, instr(key, '::') + 2) = ?)""",
+            (_ANCHOR_TEXT_SCOPED, _ANCHOR_TEXT_PREFIX + "0", encoder),
         ).fetchone()[0]
 
     def unlabelled_anchor_vector_revision(self) -> int | None:
@@ -6061,6 +6125,82 @@ class MemoryStore:
             (*params, *(scopes or ())),
         ):
             yield anchor_id, text
+
+    def list_pending_query_anchors(
+        self,
+        encoder_id: str,
+        *,
+        scopes: Sequence[str] | None = None,
+        limit: int = 32,
+        after: str | None = None,
+    ) -> list[tuple[str, str]]:
+        """Live anchors needing an embedding in ``encoder_id``, as ``(id, query)``."""
+        if not encoder_id or limit <= 0 or not self._anchor_tables_present() or not self._anchor_has_encoder():
+            return []
+        clauses = ["decayed = 0", "encoder_id IS NOT ?"]
+        params: list[Any] = [str(encoder_id)]
+        if scopes is not None:
+            scope_list = [normalize_scope(scope) for scope in scopes]
+            if not scope_list:
+                return []
+            placeholders = ",".join("?" for _ in scope_list)
+            clauses.append(f"scope IN ({placeholders})")
+            params.extend(scope_list)
+
+        def fetch(extra: str, extra_params: tuple[Any, ...], remaining: int) -> list[tuple[str, str]]:
+            where = " AND ".join((*clauses, extra)) if extra else " AND ".join(clauses)
+            return [
+                (str(row[0]), str(row[1]))
+                for row in self._conn.execute(
+                    f"SELECT id, query FROM {QUERY_ANCHOR_TABLE} WHERE {where} ORDER BY id ASC LIMIT ?",
+                    (*params, *extra_params, remaining),
+                )
+            ]
+
+        if after is None:
+            return fetch("", (), int(limit))
+        rows = fetch("id > ?", (str(after),), int(limit))
+        if len(rows) < int(limit):
+            rows.extend(fetch("id <= ?", (str(after),), int(limit) - len(rows)))
+        return rows
+
+    def refresh_query_anchor_embeddings(
+        self,
+        updates: Sequence[tuple[str, str, Sequence[float]]],
+        *,
+        encoder_id: str,
+        now: str | None = None,
+    ) -> set[str]:
+        """Persist refreshed vectors for active, unchanged foreign/unlabelled anchors."""
+        if not updates or not encoder_id or not self._anchor_tables_present() or not self._anchor_has_encoder():
+            return set()
+        encoder = str(encoder_id)
+        stamp = now or _utc_now()
+        prepared: list[tuple[str, str, int, bytes]] = []
+        for anchor_id, expected_query, embedding in updates:
+            if not (isinstance(embedding, EncodedVector) and embedding.encoder_id == encoder):
+                continue
+            vector = [float(value) for value in embedding]
+            if not vector:
+                continue
+            prepared.append((str(anchor_id), str(expected_query), len(vector), pack_chunk_embedding(vector)))
+        if not prepared:
+            return set()
+        updated: set[str] = set()
+        with self.transaction(immediate=True):
+            for anchor_id, expected_query, dimensions, blob in prepared:
+                cursor = self._conn.execute(
+                    f"""
+                    UPDATE {QUERY_ANCHOR_TABLE}
+                    SET embedding = ?, dimensions = ?, encoder_id = ?, updated_at = ?
+                    WHERE id = ? AND query = ? AND decayed = 0
+                      AND (encoder_id IS NULL OR encoder_id != ?)
+                    """,
+                    (blob, dimensions, encoder, stamp, anchor_id, expected_query, encoder),
+                )
+                if cursor.rowcount > 0:
+                    updated.add(anchor_id)
+        return updated
 
     def query_anchor_vector_layout(
         self, dimensions: int, *, space: tuple[str | None, bool] | None = None,
@@ -7801,31 +7941,64 @@ def duplicate_replacements(connection: sqlite3.Connection, node_id: str) -> list
 def _duplicate_nodes(
     connection: sqlite3.Connection, node_id: str, *, successors: bool,
 ) -> list[Node]:
+    return _duplicate_nodes_batch(connection, (node_id,), successors=successors)[node_id]
+
+
+def _duplicate_nodes_batch(
+    connection: sqlite3.Connection, node_ids: Iterable[str], *, successors: bool,
+) -> dict[str, list[Node]]:
+    ids = list(dict.fromkeys(node_ids))
+    result: dict[str, list[Node]] = {node_id: [] for node_id in ids}
+    if not ids:
+        return result
     endpoint, peer = ("target_id", "source_id") if successors else ("source_id", "target_id")
     live = "AND n.decayed = 0" if successors else ""
     candidates = f"AND {_DUPLICATE_CANDIDATE_SQL}" if successors else ""
-    rows = connection.execute(
-        f"""
-        SELECT n.* FROM connections c JOIN nodes n ON n.id = c.{peer}
-        WHERE c.{endpoint} = ? AND c.{peer} <> ? {live}
-          AND c.type IN ('related', 'supersedes')
-          AND json_extract(c.metadata, '$.kind') = 'duplicate_content' {candidates}
-        ORDER BY c.weight DESC, c.created_at DESC
-        """,
-        (node_id, node_id),
-    ).fetchall()
-    if not rows:
-        return []
-    row = connection.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
-    if row is None:
-        return []
-    original = _node_from_row(row)
-    # Correction history changes validity, not the source of an exact copy.
-    # Keep its lineage so a later teach can refresh owners of the prior copy.
-    identity = content_identity(replace(original, corrections=[]))
-    return [node for row in rows if (node := _node_from_row(row)).level == original.level
-            and identity is not None
-            and content_identity(replace(node, corrections=[])) == identity]
+    matched_rows: list[sqlite3.Row] = []
+    matched_endpoints: set[str] = set()
+    for batch in _node_read_batches(ids, batch_size=900):
+        placeholders = ",".join("?" for _ in batch)
+        rows = connection.execute(
+            f"""
+            SELECT c.{endpoint} AS _dup_endpoint_id, n.*
+            FROM connections c JOIN nodes n ON n.id = c.{peer}
+            WHERE c.{endpoint} IN ({placeholders}) AND c.{peer} <> c.{endpoint} {live}
+              AND c.type IN ('related', 'supersedes')
+              AND json_extract(c.metadata, '$.kind') = 'duplicate_content' {candidates}
+            ORDER BY c.weight DESC, c.created_at DESC
+            """,
+            batch,
+        ).fetchall()
+        for row in rows:
+            matched_rows.append(row)
+            matched_endpoints.add(str(row["_dup_endpoint_id"]))
+    if not matched_rows:
+        return result
+    identities: dict[str, tuple[str, Any]] = {}
+    for batch in _node_read_batches(matched_endpoints, batch_size=900):
+        if len(batch) == 1:
+            node_rows = connection.execute("SELECT * FROM nodes WHERE id = ?", (batch[0],)).fetchall()
+        else:
+            placeholders = ",".join("?" for _ in batch)
+            node_rows = connection.execute(
+                f"SELECT * FROM nodes WHERE id IN ({placeholders})", batch,
+            ).fetchall()
+        for row in node_rows:
+            original = _node_from_row(row)
+            # Correction history changes validity, not the source of an exact copy.
+            # Keep its lineage so a later teach can refresh owners of the prior copy.
+            identity = content_identity(replace(original, corrections=[]))
+            if identity is not None:
+                identities[original.id] = (original.level, identity)
+    for row in matched_rows:
+        endpoint_id = str(row["_dup_endpoint_id"])
+        expected = identities.get(endpoint_id)
+        if expected is None:
+            continue
+        node = _node_from_row(row)
+        if node.level == expected[0] and content_identity(replace(node, corrections=[])) == expected[1]:
+            result[endpoint_id].append(node)
+    return result
 
 
 # Recognize compact numeric vectors without allocating their Python values.
