@@ -3044,33 +3044,38 @@ class MemoryStore:
         return conns_by_node
 
     def _has_connection_weight_indexes(self) -> bool:
-        schema_version = int(self._conn.execute("PRAGMA schema_version").fetchone()[0])
-        cached = getattr(self, "_connection_weight_indexes_cache", None)
-        if cached is not None and cached[0] == schema_version:
-            return cached[1]
-        expected = (
-            ("idx_connections_source_weight", (("source_id", 0), ("weight", 1), ("created_at", 1))),
-            ("idx_connections_target_weight", (("target_id", 0), ("weight", 1), ("created_at", 1))),
-        )
-        present = True
-        for index_name, required_keys in expected:
-            rows = self._conn.execute(f"PRAGMA index_xinfo({index_name})").fetchall()
-            keys = tuple(
-                (str(row["name"]), int(row["desc"]))
-                for row in rows
-                if int(row["key"]) == 1
+        try:
+            schema_version = int(self._conn.execute("PRAGMA schema_version").fetchone()[0])
+            cached = getattr(self, "_connection_weight_indexes_cache", None)
+            if cached is not None and cached[0] == schema_version:
+                return cached[1]
+            expected = (
+                ("idx_connections_source_weight", (("source_id", 0), ("weight", 1), ("created_at", 1))),
+                ("idx_connections_target_weight", (("target_id", 0), ("weight", 1), ("created_at", 1))),
             )
-            if keys != required_keys:
-                present = False
-                break
-        if present:
-            partial_row = self._conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'index'"
-                " AND name IN ('idx_connections_source_weight', 'idx_connections_target_weight')"
-                " AND sql LIKE '%WHERE%' LIMIT 1"
-            ).fetchone()
-            if partial_row is not None:
-                present = False
+            present = True
+            for index_name, required_keys in expected:
+                rows = self._conn.execute(f"PRAGMA index_xinfo({index_name})").fetchall()
+                keys = tuple(
+                    (str(row["name"]), int(row["desc"]))
+                    for row in rows
+                    if int(row["key"]) == 1
+                )
+                if keys != required_keys:
+                    present = False
+                    break
+            if present:
+                partial_row = self._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'index'"
+                    " AND name IN ('idx_connections_source_weight', 'idx_connections_target_weight')"
+                    " AND sql LIKE '%WHERE%' LIMIT 1"
+                ).fetchone()
+                if partial_row is not None:
+                    present = False
+        except sqlite3.DatabaseError as exc:
+            if "not authorized" not in str(exc):
+                raise
+            return False
         self._connection_weight_indexes_cache = (schema_version, present)
         return present
 
@@ -5249,8 +5254,6 @@ class MemoryStore:
                 unique_scopes = tuple(dict.fromkeys(s for s in scopes if s is not None))
                 if len(unique_scopes) >= 2:
                     match = _fts_query(query)
-                    if not match:
-                        return
                     active_scopes = tuple(
                         scope for scope in unique_scopes
                         if self._conn.execute(
@@ -5259,7 +5262,7 @@ class MemoryStore:
                         ).fetchone()
                     )
                     if (
-                        len(active_scopes) >= 2
+                        match and len(active_scopes) >= 2
                         and len(active_scopes) + 1 <= self._variable_batch_size()
                     ):
                         try:
