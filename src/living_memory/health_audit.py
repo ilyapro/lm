@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from statistics import mean, median
@@ -80,17 +81,20 @@ def duplicate_density(store: MemoryStore, *, scope: str | None = None) -> dict[s
         clauses.append("scope = ?")
         params.append(scope)
 
-    row = store.connection.execute(
-        f"""
-        SELECT COUNT(*) AS total_traces,
-               COUNT(DISTINCT content) AS distinct_contents
-        FROM nodes
-        WHERE {' AND '.join(clauses)}
-        """,
+    total_traces = 0
+    distinct_contents: set[Any] = set()
+    with closing(store.connection.execute(
+        f"SELECT content FROM nodes WHERE {' AND '.join(clauses)}",
         params,
-    ).fetchone()
-    total_traces = int(row["total_traces"])
-    distinct_contents = int(row["distinct_contents"])
+    )) as rows:
+        for row in rows:
+            total_traces += 1
+            if row["content"] is not None:
+                distinct_contents.add(row["content"])
+    return _duplicate_density_result(total_traces, len(distinct_contents))
+
+
+def _duplicate_density_result(total_traces: int, distinct_contents: int) -> dict[str, Any]:
     duplicate_excess = max(0, total_traces - distinct_contents)
     return {
         "total_traces": total_traces,
@@ -131,6 +135,28 @@ def feedback_metrics(store: MemoryStore, *, scope: str | None = None) -> dict[st
 def access_metrics(store: MemoryStore, *, scope: str | None = None) -> dict[str, Any]:
     """Return never-accessed ratios for active nodes and active traces."""
 
+    if scope is None:
+        row = store.connection.execute(
+            """
+            SELECT
+                SUM(CASE WHEN decayed = 0 THEN 1 ELSE 0 END) AS total,
+                SUM(CASE WHEN decayed = 0 AND access_count = 0 THEN 1 ELSE 0 END)
+                    AS never_accessed,
+                SUM(CASE WHEN decayed = 0 AND level = 'trace' THEN 1 ELSE 0 END)
+                    AS trace_total,
+                SUM(CASE WHEN decayed = 0 AND level = 'trace' AND access_count = 0
+                         THEN 1 ELSE 0 END) AS trace_never_accessed
+            FROM nodes
+            """
+        ).fetchone()
+        return {
+            "active_nodes": _never_accessed_result(
+                int(row["total"] or 0), int(row["never_accessed"] or 0)
+            ),
+            "active_traces": _never_accessed_result(
+                int(row["trace_total"] or 0), int(row["trace_never_accessed"] or 0)
+            ),
+        }
     return {
         "active_nodes": _never_accessed_metric(store, [], scope=scope),
         "active_traces": _never_accessed_metric(
@@ -463,6 +489,10 @@ def _never_accessed_metric(
     ).fetchone()
     total = int(row["total"])
     never_accessed = int(row["never_accessed"] or 0)
+    return _never_accessed_result(total, never_accessed)
+
+
+def _never_accessed_result(total: int, never_accessed: int) -> dict[str, Any]:
     return {
         "total": total,
         "never_accessed": never_accessed,

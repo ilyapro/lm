@@ -538,8 +538,8 @@ def test_consolidation_preserves_explicit_derivative_displacement_from_animal_pl
         second = memory_consolidate(store, scope="project:game")
 
         assert second.schemas_created == []
-        assert [node.id for node in second.schemas_updated] == [schema.id]
-        assert set(second.schemas_updated[0].source_traces) == live_ids
+        assert second.schemas_updated == []
+        assert set(store.get_node(schema.id).source_traces) == live_ids
         _assert_no_displaced_sources(store, pre_ids, live_ids)
 
 

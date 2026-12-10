@@ -220,6 +220,11 @@ def test_native_procedural_pass_guards_every_sql_statement(runtime, monkeypatch,
     mcp, lock, _ = runtime
     store = mcp.memory_store
     traces, owner = procedure(store, "inspection")
+    traces.append(store.append_trace(
+        "Harbor inspection checks marker 3 before departure.",
+        {"scope": SCOPE, "agent": "inspector-3", "task_pattern": "inspection",
+         "procedure_id": "harbor_departure", "step_order": 4},
+    ))
     statements, unguarded = [], []
     cluster = c._cluster_traces
 
@@ -299,7 +304,7 @@ def test_procedural_discovery_waits_for_transaction_and_reads_one_snapshot(runti
     expected = "new" if commit else None
     assert snapshots[0][owner.id].context.get("transaction_fact") == expected
     assert snapshots[1][traces[0].id].context.get("transaction_fact") == expected
-    assert [node.id for node, _ in result] == [owner.id]
+    assert [node.id for node, _ in result] == ([owner.id] if commit else [])
     assert store.get_node(owner.id).context["procedure"] == [trace.content for trace in traces]
 
 
@@ -362,14 +367,18 @@ def test_procedural_write_rechecks_snapshot_and_preserves_independent_owner(runt
             resume.set()
         result = work.result(timeout=15)
     updated = {node.id for node, _ in result}
-    assert independent.id in updated
+    assert independent.id not in updated
+    assert store.get_node(independent.id) == independent
     assert store.get_node(independent.id).context["procedure"] == [trace.content for trace in others]
     current = store.get_node(owner.id)
     if change in ("owner", "owner_decay", "owner_group", "owner_edge"):
         assert current == current_owner
         assert owner.id not in updated
     else:
-        assert owner.id in updated
+        if change == "source_union":
+            assert owner.id in updated
+        else:
+            assert owner.id not in updated
         if change == "source":
             assert taught["corrective_trace"]["id"] in current.source_traces
             assert traces[0].id not in current.source_traces
@@ -420,7 +429,9 @@ def test_procedural_grouping_and_between_owner_reads_release_the_guard(runtime):
             resume.set()
         result = work.result(timeout=15)
     assert steps == 3  # one discovery snapshot, then each owner separately
-    assert {node.id for node, _ in result} == {owner.id, independent.id}
+    assert result == []
+    assert store.get_node(owner.id) == owner
+    assert store.get_node(independent.id) == independent
 
 
 def test_reader_waits_for_one_complete_owner_then_proceeds_before_the_next(memory, monkeypatch):

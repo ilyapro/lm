@@ -104,7 +104,7 @@ def test_registered_stats_population(tmp_path, case, level_counts, scope_counts)
             assert asyncio.run(read()) == expected
         finally:
             store.connection.set_trace_callback(None)
-        population_queries = [sql for sql in queries if "GROUP BY" in sql.upper()]
+        population_queries = [sql for sql in queries if "_lm_scope_counts" in sql]
         assert len(population_queries) == 1
         assert store.connection.total_changes == changes
         assert list(store.connection.iterdump()) == before
@@ -120,7 +120,7 @@ def test_population_across_concurrent_remember(tmp_path, monkeypatch, surface, s
     db = tmp_path / "stats.sqlite3"
     reader, writer = create_mcp_server(db), create_mcp_server(db)
     conn = reader.memory_store.connection
-    confidence = resources.confidence_summary
+    population = resources._population_summary
 
     async def remember(scope):
         async with Client(writer) as client:
@@ -141,11 +141,12 @@ def test_population_across_concurrent_remember(tmp_path, monkeypatch, surface, s
                 return json.loads(response.text)
 
             with ThreadPoolExecutor(max_workers=1) as pool, monkeypatch.context() as patch:
-                def write_then_read_confidence(*args, **kwargs):
+                def write_after_population(*args, **kwargs):
+                    result = population(*args, **kwargs)
                     pool.submit(asyncio.run, remember("project:alpha")).result(timeout=30)
-                    return confidence(*args, **kwargs)
+                    return result
 
-                patch.setattr(resources, "confidence_summary", write_then_read_confidence)
+                patch.setattr(resources, "_population_summary", write_after_population)
                 during = await read()
             after = await read()
 

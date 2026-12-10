@@ -29,8 +29,9 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from itertools import islice
-from math import log1p
+from math import ceil, log1p
 from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Sequence
+import json
 import logging
 import os
 import re
@@ -42,9 +43,22 @@ from living_memory.embeddings import EncodedVector, LocalEmbeddingModel, copy_ve
 from living_memory.feedback import ImplicitRecallFeedback, apply_pending_recall_feedback
 from living_memory.models import Connection, ConnectionType, Node, string_list
 from living_memory.query_anchors import MAX_SUPERSEDES_CHAIN_DEPTH, resolve_replacement
-from living_memory.relations import CLUSTER_MEMBERSHIP_WEIGHT, DERIVED_FROM_WEIGHT, is_correction
+from living_memory.relations import (
+    CLUSTER_MEMBERSHIP_WEIGHT,
+    DERIVED_FROM_WEIGHT,
+    has_file_evidence,
+    is_correction,
+    is_semantic_relation,
+)
 from living_memory.scope import normalize_scope
-from living_memory.storage import MemoryStore, _node_read_batches, new_ulid
+from living_memory.storage import (
+    MemoryStore,
+    _DUPLICATE_CONTENT_KIND,
+    _json_dumps,
+    _node_read_batches,
+    _record_embedding_space,
+    new_ulid,
+)
 from living_memory.source_text import PASSAGE_SEPARATOR, passage_spans
 from living_memory.temporal import parse_timestamp
 
@@ -407,7 +421,9 @@ def memory_consolidate(
         merge_floor = resolve_min_cluster_size(min_cluster_size, trace_count=len(traces))
         embedder = LocalEmbeddingModel(model_name=store.config.embedding_model)
     embeddings = _trace_embeddings(store, traces, embedder, step)
-    clusters = _cluster_traces(traces, embeddings=embeddings)
+    clusters = _cluster_traces(
+        traces, embeddings=embeddings, retain_vectors_min_size=merge_floor,
+    )
     result = ConsolidationResult(
         clusters_considered=len(clusters),
         traces_considered=len(traces),
@@ -421,20 +437,29 @@ def memory_consolidate(
         else:
             result.schemas_updated.append(schema)
 
-    for cluster in clusters:
-        if len(cluster.traces) < merge_floor:
-            continue
+    del traces
+    big_clusters = [cluster for cluster in clusters if len(cluster.traces) >= merge_floor]
+    del clusters
+    del embeddings
+
+    pass_state = _ConsolidationPassState() if big_clusters else None
+    for cluster in big_clusters:
         materialized = _materialize_cluster(
-            store, cluster, min_cluster_size=merge_floor, step=step,
+            store, cluster, min_cluster_size=merge_floor, step=step, pass_state=pass_state,
         )
         for concept, created in materialized:
             if created:
                 result.concepts_created.append(concept)
             else:
                 result.concepts_updated.append(concept)
+    del big_clusters
+    del pass_state
 
-    projects = [node for node in (*result.concepts_created, *result.concepts_updated)
-                if node.scope.startswith("project:") and node.embedding]
+    unique_projects: dict[str, Node] = {}
+    for node in (*result.concepts_created, *result.concepts_updated):
+        if node.scope.startswith("project:") and node.embedding:
+            unique_projects[node.id] = node
+    projects = list(unique_projects.values())
     if projects:
         candidates = _promotion_matches(store, projects, step=step)
         for concept in projects:
@@ -1406,6 +1431,7 @@ def _materialize_procedural_schemas(
             schema, created = _create_or_update_schema(
                 store, group_scope, procedure_key, assessment.live, existing,
                 selection=assessment, binding=binding,
+                observation=observation,
                 retained_sources=(
                     trace.id for trace in group_traces
                     if existing and trace.id in existing.source_traces
@@ -1418,7 +1444,8 @@ def _materialize_procedural_schemas(
                 # decision. Supersedes edges can also change independently.
                 if current == duplicate and not _is_superseded(store, duplicate.id):
                     store.soft_delete_node(duplicate.id, "procedural: duplicate group")
-        schemas.append((schema, created))
+        if created or schema is not existing:
+            schemas.append((schema, created))
     return schemas
 
 
@@ -1509,6 +1536,15 @@ def _source_coverage(
     return coverage
 
 
+def _source_selection_matches(existing: Node, selection: _SourceSelection) -> bool:
+    recorded = existing.provenance.get("source_selection")
+    return (
+        isinstance(recorded, dict)
+        and recorded.get("policy") == "current-sources"
+        and recorded.get("excluded_sources") == dict(sorted(selection.excluded.items()))
+    )
+
+
 def _create_or_update_schema(
     store: MemoryStore,
     scope: str,
@@ -1531,49 +1567,72 @@ def _create_or_update_schema(
 
     excluded_ids = set(selection.excluded)
 
-    base_provenance = {
+    # Retained citations are revalidated with the full group, even when only
+    # its declared steps render a schema. Never restore old citations blindly.
+    sources = sorted({*retained_sources, *(trace.id for trace in traces)} - excluded_ids)
+    reader = observation or store
+    content = (
+        _format_schema_content(trigger, steps)
+        if binding
+        else _format_evidence_content(reader, trigger, reader.get_nodes(sources).values())
+    )
+    level = "schema" if binding else "concept"
+    provenance_fields = {
         "procedure_key": group_id,
         "procedure_field": procedure_key.field,
         "procedure_pattern": procedure_key.raw,
         "group_field": procedure_key.group_field,
         "group_pattern": procedure_key.group_raw,
         "strategy": "procedural",
-        "consolidated_at": _utc_now(),
     }
-    base_provenance["source_selection"] = selection.provenance()
     stats = {
         "confidence": confidence,
         "unique_agents": unique_agents,
         "usefulness_score": usefulness,
     }
-    context = {
+    context_fields: dict[str, Any] = {
         "scope": scope,
         "agent": "memory_consolidate",
-        "timestamp": _utc_now(),
         "procedure_key": group_id,
         procedure_key.group_field: procedure_key.group_raw,
         procedure_key.field: procedure_key.raw,
         "trigger": trigger,
     }
     if binding:
-        context["procedure"] = steps
+        context_fields["procedure"] = steps
 
-    # Retained citations are revalidated with the full group, even when only
-    # its declared steps render a schema. Never restore old citations blindly.
-    sources = sorted({*retained_sources, *(trace.id for trace in traces)} - excluded_ids)
-    content = (
-        _format_schema_content(trigger, steps)
-        if binding
-        else _format_evidence_content(store, trigger, (observation or store).get_nodes(sources).values())
-    )
+    if existing is not None:
+        effective_confidence = min(confidence, 0.5) if unique_agents <= 1 else confidence
+        existing_context = {k: v for k, v in existing.context.items() if k != "timestamp"}
+        if (
+            existing.level == level
+            and existing.content == content
+            and existing.source_traces == sources
+            and existing.provenance.get("cluster_size") == len(sources)
+            and existing.provenance.get("source_coverage") == _source_coverage(existing, sources, "")
+            and all(existing.provenance.get(key) == value for key, value in provenance_fields.items())
+            and _source_selection_matches(existing, selection)
+            and existing.confidence == effective_confidence
+            and existing.unique_agents == unique_agents
+            and existing.usefulness_score == usefulness
+            and existing_context == context_fields
+        ):
+            return existing, False
+
+    now = _utc_now()
+    base_provenance = {
+        **provenance_fields,
+        "consolidated_at": now,
+        "source_selection": selection.provenance(),
+    }
+    context = {**context_fields, "timestamp": now}
     provenance = {
         **(existing.provenance if existing else {}),
         **base_provenance,
         "source_traces": sources,
-        "source_coverage": _source_coverage(existing, sources, base_provenance["consolidated_at"]),
+        "source_coverage": _source_coverage(existing, sources, now),
         "cluster_size": len(sources),
     }
-    level = "schema" if binding else "concept"
     if existing is None:
         schema = store.create_node(
             level=level,
@@ -1671,7 +1730,9 @@ def _format_schema_content(trigger: str, steps: Iterable[str]) -> str:
     return "\n".join(lines)
 
 
-def _format_evidence_content(store: MemoryStore, trigger: str, records: Iterable[Node]) -> str:
+def _format_evidence_content(
+    store: MemoryStore | _SourceObservation, trigger: str, records: Iterable[Node],
+) -> str:
     lines = [f"Evidence: {trigger} (case records, not steps)"]
     for record in sorted(records, key=lambda node: (node.timestamp or "", node.id), reverse=True):
         if not record.decayed and not _is_superseded(store, record.id):
@@ -1682,31 +1743,29 @@ def _format_evidence_content(store: MemoryStore, trigger: str, records: Iterable
 def _connect_schema_to_traces(
     store: MemoryStore, schema: Node, traces: Iterable[Node]
 ) -> None:
+    trace_list = list(traces)
+    if not trace_list:
+        return
     procedure_pattern = (
         schema.context.get("procedure_id")
         or schema.context.get("task_pattern")
         or schema.context.get("procedure_key")
     )
-    for trace in traces:
-        store.create_connection(
-            schema.id,
-            trace.id,
-            "related",
-            merge=True,
-            weight=DERIVED_FROM_WEIGHT,
-            metadata={
-                "basis": "procedural",
-                "procedure_key": schema.context.get("procedure_key"),
-                "procedure_id": procedure_pattern,
-                # R5a: schema→source-trace edges are provenance ground truth
-                # (typed-edge-rules.md §R5a). The metadata merge in
-                # storage writer annotates existing edges on the
-                # next pass without adding rows; the kind drives asymmetric
-                # traversal factors in retrieval._traversal. Concept edges
-                # (cluster/co_access bases) stay unannotated by design.
-                **DERIVED_FROM_ANNOTATION,
-            },
-        )
+    metadata = {
+        "basis": "procedural",
+        "procedure_key": schema.context.get("procedure_key"),
+        "procedure_id": procedure_pattern,
+        # R5a: schema→source-trace edges are provenance ground truth
+        # (typed-edge-rules.md §R5a). The metadata merge in
+        # storage writer annotates existing edges on the
+        # next pass without adding rows; the kind drives asymmetric
+        # traversal factors in retrieval._traversal. Concept edges
+        # (cluster/co_access bases) stay unannotated by design.
+        **DERIVED_FROM_ANNOTATION,
+    }
+    desired = [(schema.id, trace.id, DERIVED_FROM_WEIGHT, metadata) for trace in trace_list]
+    existing = store.read_related_edge_states(source_id=schema.id)
+    _merge_related_edges(store, desired, existing)
 
 
 def _embedding_space(node: Node) -> str | None:
@@ -1783,6 +1842,7 @@ def _cluster_traces(
     traces: Iterable[Node],
     *,
     embeddings: Mapping[str, list[float]],
+    retain_vectors_min_size: int | None = None,
 ) -> list[_TraceCluster]:
     """Greedy single-pass clustering in trace order.
 
@@ -1804,7 +1864,9 @@ def _cluster_traces(
     if _np is not None:
         dimensions = {len(embedding) for _, _, embedding in prepared if embedding is not None}
         if len(dimensions) <= 1:
-            return _cluster_traces_indexed(prepared, next(iter(dimensions), 0))
+            return _cluster_traces_indexed(
+                prepared, next(iter(dimensions), 0), retain_vectors_min_size=retain_vectors_min_size,
+            )
     return _cluster_prepared_reference(prepared)
 
 
@@ -1849,24 +1911,102 @@ def _cluster_prepared_reference(
 class _ScopeIndex:
     """Per-scope clustering state for ``_cluster_traces_indexed``."""
 
-    __slots__ = ("clusters", "sums", "reps", "rep_norms", "has_rep", "rep_tokens", "postings")
+    __slots__ = (
+        "max_capacity",
+        "dimensions",
+        "clusters",
+        "sums",
+        "reps",
+        "rep_norms",
+        "has_rep",
+        "rep_tokens",
+        "using_fallback",
+        "postings",
+    )
 
     def __init__(self, capacity: int, dimensions: int) -> None:
+        self.max_capacity = max(1, capacity)
+        self.dimensions = dimensions
+        initial = min(self.max_capacity, 64)
         self.clusters: list[_TraceCluster] = []
-        self.sums = _np.zeros((capacity, dimensions), dtype=_np.float64)
-        self.reps = _np.zeros((capacity, dimensions), dtype=_np.float64)
-        self.rep_norms = _np.zeros(capacity, dtype=_np.float64)
-        self.has_rep = _np.zeros(capacity, dtype=bool)
+        self.sums = _np.zeros((initial, dimensions), dtype=_np.float64)
+        self.reps = _np.zeros((initial, dimensions), dtype=_np.float64)
+        self.rep_norms = _np.zeros(initial, dtype=_np.float64)
+        self.has_rep = _np.zeros(initial, dtype=bool)
         self.rep_tokens: list[set[str]] = []
+        self.using_fallback: list[bool] = []
         self.postings: dict[str, set[int]] = {}
+
+    def _ensure_capacity(self, index: int) -> None:
+        current = len(self.sums)
+        if index < current:
+            return
+        new_cap = min(self.max_capacity, max(index + 1, current * 2))
+        sums = _np.zeros((new_cap, self.dimensions), dtype=_np.float64)
+        sums[:current] = self.sums
+        self.sums = sums
+        reps = _np.zeros((new_cap, self.dimensions), dtype=_np.float64)
+        reps[:current] = self.reps
+        self.reps = reps
+        rep_norms = _np.zeros(new_cap, dtype=_np.float64)
+        rep_norms[:current] = self.rep_norms
+        self.rep_norms = rep_norms
+        has_rep = _np.zeros(new_cap, dtype=bool)
+        has_rep[:current] = self.has_rep
+        self.has_rep = has_rep
 
     def set_rep_tokens(self, index: int, tokens: set[str]) -> None:
         old = self.rep_tokens[index]
+        postings = self.postings
         for token in old - tokens:
-            self.postings[token].discard(index)
+            bucket = postings.get(token)
+            if bucket is not None:
+                bucket.discard(index)
+                if not bucket:
+                    del postings[token]
         for token in tokens - old:
-            self.postings.setdefault(token, set()).add(index)
+            postings.setdefault(token, set()).add(index)
         self.rep_tokens[index] = tokens
+
+    def update_rep_tokens(self, index: int, cluster: _TraceCluster, added_tokens: set[str]) -> None:
+        """Incrementally maintain exact ``cluster.representative_tokens`` and postings."""
+        count = len(cluster.traces)
+        old_threshold = max(1, (count - 1) // 2)
+        new_threshold = max(1, count // 2)
+        token_counts = cluster.token_counts
+        old = self.rep_tokens[index]
+        postings = self.postings
+
+        if not self.using_fallback[index]:
+            if new_threshold == old_threshold:
+                for token in added_tokens:
+                    if token not in old and token_counts[token] >= new_threshold:
+                        old.add(token)
+                        postings.setdefault(token, set()).add(index)
+                return
+            to_remove = [token for token in old if token_counts[token] < new_threshold]
+            if len(to_remove) == len(old):
+                self.set_rep_tokens(index, set(token_counts))
+                self.using_fallback[index] = True
+            else:
+                for token in to_remove:
+                    old.remove(token)
+                    bucket = postings.get(token)
+                    if bucket is not None:
+                        bucket.discard(index)
+                        if not bucket:
+                            del postings[token]
+            return
+
+        promoted = {token for token in added_tokens if token_counts[token] >= new_threshold}
+        if promoted:
+            self.set_rep_tokens(index, promoted)
+            self.using_fallback[index] = False
+        else:
+            for token in added_tokens:
+                if token not in old:
+                    old.add(token)
+                    postings.setdefault(token, set()).add(index)
 
     def set_rep(self, index: int, count: int) -> None:
         rep = self.sums[index] / count
@@ -1878,6 +2018,8 @@ class _ScopeIndex:
 def _cluster_traces_indexed(
     prepared: Sequence[tuple[Node, set[str], list[float] | None]],
     dimensions: int,
+    *,
+    retain_vectors_min_size: int | None = None,
 ) -> list[_TraceCluster]:
     """``_cluster_prepared_reference`` without the per-cluster Python loop.
 
@@ -1885,85 +2027,132 @@ def _cluster_traces_indexed(
     384-wide pure-Python cosine and one representative-token rebuild per pair:
     O(traces x clusters) interpreted work, minutes on a 6600-trace scope. Here
     the cosines of one trace against all clusters are one matrix-vector
-    product, Jaccard is computed only for clusters sharing a token (every
-    other cluster scores 0 on it, as ``_jaccard`` would), and each cluster's
-    representative vector and token set are rebuilt only when it grows.
-    Selection keeps the reference's rule: the first cluster holding the
-    maximum score, only if that score is positive.
+    product, Jaccard uses exact prefix filtering over postings (only clusters
+    capable of reaching ``max(best_cosine, JACCARD_SIMILARITY_THRESHOLD)`` are
+    evaluated), and each cluster's representative vector and token set are
+    maintained incrementally. Selection keeps the reference's exact rule: the
+    first cluster holding the maximum score, only if that score is positive.
     """
 
     clusters: list[_TraceCluster] = []
     group_sizes = Counter(_cluster_group(trace) for trace, _, _ in prepared)
     width = max(1, dimensions)
     scopes: dict[tuple[str, str | None], _ScopeIndex] = {}
+    embeddings_by_id: dict[str, list[float]] = {}
     for trace, tokens, embedding in prepared:
+        if embedding is not None:
+            embeddings_by_id[trace.id] = embedding
         group = _cluster_group(trace)
         state = scopes.get(group)
         if state is None:
             state = scopes[group] = _ScopeIndex(group_sizes[group], width)
         size = len(state.clusters)
         best = -1
+        best_score = 0.0
+        best_strategy = "token-jaccard"
+        vector = _np.asarray(embedding, dtype=_np.float64) if embedding is not None else None
         if size:
-            cosine = _np.zeros(size, dtype=_np.float64)
-            if embedding is not None:
-                vector = _np.asarray(embedding, dtype=_np.float64)
+            cosine = None
+            if vector is not None:
                 norm = float(vector @ vector)
                 if norm > 0.0:
+                    cosine = _np.zeros(size, dtype=_np.float64)
                     dots = state.reps[:size] @ vector
                     products = state.rep_norms[:size] * norm
                     valid = state.has_rep[:size] & (products > 0.0)
                     _np.divide(dots, _np.sqrt(products), out=cosine, where=valid)
-            jaccard = _np.zeros(size, dtype=_np.float64)
+                    cos_candidate = int(_np.argmax(cosine))
+                    cos_score = float(cosine[cos_candidate])
+                    if cos_score > 0.0:
+                        best = cos_candidate
+                        best_score = cos_score
+                        best_strategy = "embedding-cosine"
             if tokens:
-                shared: Counter[int] = Counter()
-                for token in tokens:
-                    posting = state.postings.get(token)
-                    if posting:
-                        shared.update(posting)
-                for index, inter in shared.items():
-                    union = len(tokens) + len(state.rep_tokens[index]) - inter
-                    jaccard[index] = inter / union
-            scores = _np.maximum(cosine, jaccard)
-            candidate = int(_np.argmax(scores))
-            if scores[candidate] > 0.0:
-                best = candidate
-        if best >= 0:
-            if cosine[best] >= jaccard[best]:
-                strategy, score = "embedding-cosine", float(cosine[best])
-            else:
-                strategy, score = "token-jaccard", float(jaccard[best])
-            if _accept_cluster_match(score, strategy):
-                cluster = state.clusters[best]
-                cluster.strategy = strategy
-                cluster.traces.append(trace)
-                cluster.token_counts.update(tokens)
-                if embedding is not None:
-                    cluster.embeddings_by_trace_id[trace.id] = copy_vector(embedding)
-                    state.sums[best] += vector
-                    cluster.embedding_count += 1
-                    state.set_rep(best, cluster.embedding_count)
-                state.set_rep_tokens(best, cluster.representative_tokens)
-                continue
+                min_needed = (
+                    best_score if best_score > JACCARD_SIMILARITY_THRESHOLD else JACCARD_SIMILARITY_THRESHOLD
+                )
+                if min_needed <= 1.0:
+                    token_len = len(tokens)
+                    min_inter = max(1, ceil(min_needed * token_len - 1e-12))
+                    prefix_len = token_len - min_inter + 1
+                    postings = state.postings
+                    non_empty: list[set[int]] = []
+                    empty_count = 0
+                    for token in tokens:
+                        posting = postings.get(token)
+                        if posting:
+                            non_empty.append(posting)
+                        else:
+                            empty_count += 1
+                    if empty_count < prefix_len:
+                        need = prefix_len - empty_count
+                        if need < len(non_empty):
+                            non_empty.sort(key=len)
+                            probe = non_empty[:need]
+                        else:
+                            probe = non_empty
+                        candidates: set[int] = set()
+                        for posting in probe:
+                            candidates.update(posting)
+                        max_rep = int(token_len / min_needed + 1e-12)
+                        rep_tokens = state.rep_tokens
+                        for index in candidates:
+                            rep = rep_tokens[index]
+                            rep_len = len(rep)
+                            if rep_len < min_inter or rep_len > max_rep:
+                                continue
+                            inter = len(tokens & rep)
+                            if inter < min_inter:
+                                continue
+                            j_score = inter / (token_len + rep_len - inter)
+                            if cosine is not None and float(cosine[index]) >= j_score:
+                                continue
+                            if j_score > best_score or (
+                                j_score == best_score and (best < 0 or index < best)
+                            ):
+                                best = index
+                                best_score = j_score
+                                best_strategy = "token-jaccard"
+        if best >= 0 and _accept_cluster_match(best_score, best_strategy):
+            cluster = state.clusters[best]
+            cluster.strategy = best_strategy
+            cluster.traces.append(trace)
+            cluster.token_counts.update(tokens)
+            if vector is not None:
+                state.sums[best] += vector
+                cluster.embedding_count += 1
+                state.set_rep(best, cluster.embedding_count)
+            state.update_rep_tokens(best, cluster, tokens)
+            continue
         cluster = _TraceCluster(
             trace.scope,
             [trace],
             Counter(tokens),
-            embedding_count=1 if embedding is not None else 0,
-            embeddings_by_trace_id={trace.id: copy_vector(embedding)} if embedding is not None else {},
-            strategy="embedding-cosine" if embedding is not None else "token-jaccard",
+            embedding_count=1 if vector is not None else 0,
+            strategy="embedding-cosine" if vector is not None else "token-jaccard",
         )
         index = len(state.clusters)
+        state._ensure_capacity(index)
         state.clusters.append(cluster)
-        state.rep_tokens.append(set())
-        if embedding is not None:
-            state.sums[index] = _np.asarray(embedding, dtype=_np.float64)
+        rep_set = set(tokens)
+        state.rep_tokens.append(rep_set)
+        state.using_fallback.append(not rep_set)
+        for token in rep_set:
+            state.postings.setdefault(token, set()).add(index)
+        if vector is not None:
+            state.sums[index] = vector
             state.set_rep(index, 1)
-        state.set_rep_tokens(index, cluster.representative_tokens)
         clusters.append(cluster)
     for state in scopes.values():
         for index, cluster in enumerate(state.clusters):
+            if retain_vectors_min_size is not None and len(cluster.traces) < retain_vectors_min_size:
+                continue
             if cluster.embedding_count:
-                cluster.embedding_sum = state.sums[index].tolist()
+                if retain_vectors_min_size is None:
+                    cluster.embedding_sum = state.sums[index].tolist()
+                cluster.embeddings_by_trace_id = {
+                    t.id: embeddings_by_id[t.id] for t in cluster.traces if t.id in embeddings_by_id
+                }
     return clusters
 
 
@@ -2092,12 +2281,104 @@ def _cluster_admission(
     return owners, assigned, groups
 
 
+def _store_revision(store: MemoryStore) -> tuple[int, int]:
+    """Snapshot token invalidated by any local or cross-connection write."""
+    data_version = int(store.connection.execute("PRAGMA data_version").fetchone()[0])
+    return store.connection.total_changes, data_version
+
+
+@dataclass(slots=True)
+class _ConsolidationPassState:
+    """Pass-local caches invalidated immediately by any external write."""
+
+    preparation: _DerivationPreparation = field(default_factory=lambda: _DerivationPreparation({}, {}))
+    observation: _SourceObservation | None = None
+    observation_rev: tuple[int, int] | None = None
+    expected_rev: tuple[int, int] | None = None
+    # owner_id -> (verified_sources, strategy, missing_rep_trace_id)
+    verified_owners: dict[str, tuple[frozenset[str], str, str | None]] = field(default_factory=dict)
+
+    def sync_revision(self, rev: tuple[int, int]) -> None:
+        """Invalidate all pass caches if any write outside this pass occurred."""
+        if self.expected_rev != rev:
+            self.observation = None
+            self.observation_rev = None
+            self.verified_owners.clear()
+            self.expected_rev = rev
+
+    def get_observation(
+        self, store: MemoryStore, seed_ids: Iterable[str] = (),
+    ) -> tuple[_SourceObservation, tuple[int, int]]:
+        rev = _store_revision(store)
+        self.sync_revision(rev)
+        if self.observation is None or self.observation_rev != rev:
+            self.observation = _SourceObservation(store, seed_ids)
+            self.observation_rev = rev
+        elif seed_ids:
+            self.observation.get_nodes(seed_ids)
+        return self.observation, rev
+
+    def is_owner_verified(
+        self,
+        owner_id: str,
+        rev: tuple[int, int],
+        inputs: Iterable[str],
+        strategy: str,
+        cluster_embeddings: Mapping[str, list[float]],
+    ) -> bool:
+        if self.expected_rev != rev:
+            return False
+        entry = self.verified_owners.get(owner_id)
+        if entry is None:
+            return False
+        verified_sources, verified_strategy, missing_rep_trace_id = entry
+        if verified_strategy != strategy:
+            return False
+        if missing_rep_trace_id is not None and missing_rep_trace_id in cluster_embeddings:
+            return False
+        return set(inputs) <= verified_sources
+
+    def acknowledge_own_write(
+        self,
+        after_rev: tuple[int, int],
+        updated_nodes: Sequence[Node] = (),
+    ) -> None:
+        """Advance expected revision for writes made by this pass under the guard."""
+        if self.observation is not None:
+            for node in updated_nodes:
+                self.observation.updated(node)
+            self.observation_rev = after_rev
+        if updated_nodes and self.verified_owners:
+            changed_ids = {node.id for node in updated_nodes}
+            stale = [
+                oid for oid, (sources, _, _) in self.verified_owners.items()
+                if sources & changed_ids
+            ]
+            for oid in stale:
+                del self.verified_owners[oid]
+        self.expected_rev = after_rev
+
+    def record_verified_owner(
+        self,
+        owner_id: str,
+        sources: Iterable[str],
+        strategy: str,
+        missing_rep_trace_id: str | None,
+    ) -> None:
+        self.verified_owners[owner_id] = (frozenset(sources), strategy, missing_rep_trace_id)
+
+
 def _cluster_owner_inputs(
     store: MemoryStore, cluster: _TraceCluster, owner: Node, other_id: str | None,
     *, observation: _SourceObservation | None = None,
+    cluster_sources: tuple[_SourceSelection, dict[str, set[str]]] | None = None,
 ) -> set[str]:
     reader = observation or _SourceObservation(store, (member.id for member in cluster.traces))
-    current, ancestors = _cluster_sources(store, cluster, observation=reader)
+    current, ancestors = (
+        cluster_sources
+        if cluster_sources is not None
+        else _cluster_sources(store, cluster, observation=reader)
+    )
     # Two current owners establish ambiguity. Only this owner's recorded
     # overlap can join it. Both must fit in the ordinary search prefix.
     if other_id is not None:
@@ -2113,6 +2394,7 @@ def _cluster_owner_inputs(
 def _materialize_cluster(
     store: MemoryStore, cluster: _TraceCluster, *, min_cluster_size: int,
     step: Callable[[], AbstractContextManager[Any]] = nullcontext,
+    pass_state: _ConsolidationPassState | None = None,
 ) -> list[tuple[Node, bool]]:
     """Continue recorded owners and materialize only the unowned remainder.
 
@@ -2125,19 +2407,34 @@ def _materialize_cluster(
     owners. A failed pass can resume without exposing a partial owner.
     """
 
-    preparation = _DerivationPreparation({}, {})
+    preparation = pass_state.preparation if pass_state is not None else _DerivationPreparation({}, {})
     source_inputs = preparation.source_inputs
+    cluster_trace_ids = {member.id for member in cluster.traces}
+    cached_rev: tuple[int, int] | None = None
+    cached_obs: _SourceObservation | None = None
+    cached_assigned: dict[str, set[str]] = {}
+    cluster_sources_cache: tuple[tuple[int, int], _SourceSelection, dict[str, set[str]]] | None = None
+    pending: list[tuple[str, str | None]] = []
     while True:
         try:
             with step():
                 nested = store.connection.in_transaction
                 with store.transaction():
-                    observation = _SourceObservation(store, (member.id for member in cluster.traces))
+                    if pass_state is not None:
+                        observation, admission_rev = pass_state.get_observation(
+                            store, (member.id for member in cluster.traces),
+                        )
+                    else:
+                        observation = _SourceObservation(store, (member.id for member in cluster.traces))
+                        admission_rev = _store_revision(store)
                     fresh, ancestors = _cluster_sources(store, cluster, observation=observation)
                     owners, assigned, groups = _cluster_admission(
                         store, cluster.scope, fresh, ancestors, observation=observation,
                     )
-                    updates = [owner.id for owner in owners if owner.id in assigned]
+                    if _can_prime(observation):
+                        for owner in owners:
+                            observation.nodes[owner.id] = owner
+                    all_updates = [owner.id for owner in owners if owner.id in assigned]
                     # New owners and their admission share the same observation. No other
                     # materializer can claim these sources between selection and creation.
                     created: list[tuple[Node, bool]] = []
@@ -2158,6 +2455,33 @@ def _materialize_cluster(
                         except _DerivedOutputRequired as needed:
                             required[needed.key] = needed
                     _raise_required_outputs(required)
+                    post_admission_rev = _store_revision(store)
+                    unchanged_since_admission = post_admission_rev == admission_rev
+                    if pass_state is not None and not unchanged_since_admission:
+                        pass_state.acknowledge_own_write(
+                            post_admission_rev, [node for node, _ in created],
+                        )
+                    pending = [
+                        (owner_id, all_updates[idx - 1] if len(all_updates) > 1 else None)
+                        for idx, owner_id in enumerate(all_updates)
+                        if not (
+                            pass_state is not None
+                            and pass_state.is_owner_verified(
+                                owner_id, post_admission_rev, assigned[owner_id],
+                                cluster.strategy, cluster.embeddings_by_trace_id,
+                            )
+                        )
+                    ]
+                    if unchanged_since_admission:
+                        cached_rev = post_admission_rev
+                        cached_obs = observation
+                        cached_assigned = assigned
+                        cluster_sources_cache = (post_admission_rev, fresh, ancestors)
+                    else:
+                        cached_rev = None
+                        cached_obs = None
+                        cached_assigned = {}
+                        cluster_sources_cache = None
             break
         except _DerivedOutputRequired as needed:
             if nested:
@@ -2165,23 +2489,54 @@ def _materialize_cluster(
             needed.prepare(store, preparation)
 
     result: list[tuple[Node, bool]] = []
-    for index, owner_id in enumerate(updates):
-        other_id = updates[index - 1] if len(updates) > 1 else None
+    for owner_id, other_id in pending:
         while True:
             try:
                 with step():
                     nested = store.connection.in_transaction
                     with store.transaction():
-                        owner = store.get_node(owner_id)
-                        if owner is None or not _active_cluster_owner(store, owner, cluster.scope):
+                        rev = _store_revision(store)
+                        if pass_state is not None:
+                            pass_state.sync_revision(rev)
+                        if (
+                            cached_rev is not None
+                            and rev == cached_rev
+                            and pass_state is not None
+                            and pass_state.is_owner_verified(
+                                owner_id, rev, cached_assigned.get(owner_id, ()),
+                                cluster.strategy, cluster.embeddings_by_trace_id,
+                            )
+                        ):
                             break
-                        observation = _SourceObservation(store, ())
-                        if _can_prime(observation):
-                            observation.nodes[owner.id] = owner
-                            observation.edges[(None, owner.id, "supersedes")] = []
-                        inputs = _cluster_owner_inputs(
-                            store, cluster, owner, other_id, observation=observation,
-                        )
+                        if pass_state is not None:
+                            observation, _ = pass_state.get_observation(store)
+                        elif cached_obs is not None and rev == cached_rev:
+                            observation = cached_obs
+                        else:
+                            observation = _SourceObservation(store, ())
+                        owner = observation.get_node(owner_id)
+                        if owner is None or not _active_cluster_owner(observation, owner, cluster.scope):
+                            break
+                        if cached_rev is not None and rev == cached_rev:
+                            inputs = cached_assigned.get(owner_id, set())
+                        else:
+                            if cluster_sources_cache is not None and cluster_sources_cache[0] == rev:
+                                cs = (cluster_sources_cache[1], cluster_sources_cache[2])
+                            else:
+                                cs = _cluster_sources(store, cluster, observation=observation)
+                                cluster_sources_cache = (rev, cs[0], cs[1])
+                            inputs = _cluster_owner_inputs(
+                                store, cluster, owner, other_id,
+                                observation=observation, cluster_sources=cs,
+                            )
+                        if (
+                            pass_state is not None
+                            and pass_state.is_owner_verified(
+                                owner_id, rev, inputs, cluster.strategy,
+                                cluster.embeddings_by_trace_id,
+                            )
+                        ):
+                            break
                         assessment = _current_derivation(
                             store, owner,
                             additional=observation.get_nodes(sorted(inputs)).values(),
@@ -2192,18 +2547,94 @@ def _materialize_cluster(
                             break
                         if not inputs:
                             break
-                        result.append((_write_cluster_concept(
+                        concept = _write_cluster_concept(
                             store, owner.scope, assessment, existing=owner, strategy=cluster.strategy,
                             embeddings=cluster.embeddings_by_trace_id,
                             source_inputs=source_inputs,
                             prepared_digest=preparation.digests.get(owner_id),
-                        ), False))
+                        )
+                        after_rev = _store_revision(store)
+                        if after_rev != rev:
+                            updated_nodes = (concept,) if concept is not owner else ()
+                            if pass_state is not None:
+                                pass_state.acknowledge_own_write(after_rev, updated_nodes)
+                            if cached_rev == rev and owner.id not in cluster_trace_ids:
+                                cached_rev = after_rev
+                                if cluster_sources_cache is not None and cluster_sources_cache[0] == rev:
+                                    cluster_sources_cache = (
+                                        after_rev, cluster_sources_cache[1], cluster_sources_cache[2],
+                                    )
+                        if pass_state is not None:
+                            missing_rep_id: str | None = None
+                            if (
+                                store._node_embedding_column_present()
+                                and concept.provenance.get("embedding_space") is None
+                            ):
+                                best = max(
+                                    assessment.live,
+                                    key=lambda trace: (_trace_quality(trace), trace.id),
+                                )
+                                missing_rep_id = best.id
+                            pass_state.record_verified_owner(
+                                owner_id, concept.source_traces, cluster.strategy, missing_rep_id,
+                            )
+                        if concept is not owner:
+                            result.append((concept, False))
                 break
             except _DerivedOutputRequired as needed:
                 if nested:
                     raise
                 needed.prepare(store, preparation)
     return [*result, *created]
+
+
+def _representative_matches(
+    store: MemoryStore, existing: Node, representative: Sequence[float] | None,
+) -> bool:
+    if representative is None:
+        return True
+    if not store._node_embedding_column_present():
+        # Without the legacy nodes.embedding column, _node_from_row discards
+        # provenance["embedding_space"] because there is no stored node vector
+        # to pair it with; chunk currency is checked separately.
+        return True
+    rep_vector = copy_vector(representative)
+    if existing.embedding != rep_vector:
+        return False
+    probe: dict[str, Any] = {}
+    _record_embedding_space(probe, rep_vector)
+    return existing.provenance.get("embedding_space") == probe.get("embedding_space")
+
+
+def _existing_cluster_digest_current(
+    existing: Node, members: Sequence[Node], best_trace: Node,
+) -> bool:
+    """Fast guard avoiding full digest re-synthesis on unchanged append-only clusters."""
+    if not existing.provenance.get("consolidated_at"):
+        return False
+    if any(member.level != "trace" for member in members):
+        return False
+    existing_key = existing.provenance.get("cluster_key")
+    if not isinstance(existing_key, str) or not existing_key:
+        return False
+    key_tokens = existing_key.split()
+    if existing_key != " ".join(sorted(key_tokens)):
+        return False
+    best_tokens = _significant_tokens(best_trace.content)
+    if best_tokens and not (best_tokens & set(key_tokens)):
+        return False
+    if len(existing.content) > DIGEST_MAX_CHARS or "\n• " in existing.content:
+        return False
+    if (
+        existing.content == best_trace.content
+        and len(best_trace.content) <= DIGEST_MAX_CHARS
+        and all(member.content == best_trace.content for member in members)
+    ):
+        return True
+    lead = _digest_lead(best_trace.content)
+    if not lead:
+        return False
+    return existing.content == lead or existing.content.startswith(lead + PASSAGE_SEPARATOR)
 
 
 def _write_cluster_concept(
@@ -2218,13 +2649,51 @@ def _write_cluster_concept(
     members = assessment.live
     best_trace = max(members, key=lambda trace: (_trace_quality(trace), trace.id))
     representative = (embeddings or {}).get(best_trace.id) or _stored_vector(best_trace)
+    source_traces = sorted({trace.id for trace in members})
+    unique_agents = _unique_agent_count(members)
+    confidence = _consensus_confidence(members, unique_agents)
+    usefulness = sum(max(0.0, trace.usefulness_score) for trace in members) / len(members)
+    stats = {
+        "confidence": confidence,
+        "unique_agents": unique_agents,
+        "usefulness_score": usefulness,
+    }
+
+    metadata_unchanged = False
+    if existing is not None:
+        effective_confidence = min(confidence, 0.5) if unique_agents <= 1 else confidence
+        metadata_unchanged = (
+            existing.source_traces == source_traces
+            and existing.provenance.get("cluster_size") == len(source_traces)
+            and existing.provenance.get("strategy") == strategy
+            and existing.provenance.get("source_coverage") == _source_coverage(existing, source_traces, "")
+            and _source_selection_matches(existing, assessment)
+            and existing.confidence == effective_confidence
+            and existing.unique_agents == unique_agents
+            and existing.usefulness_score == usefulness
+            and _representative_matches(store, existing, representative)
+            and (not representative or store.node_chunks_are_current(existing.id))
+        )
+        if metadata_unchanged and _existing_cluster_digest_current(existing, members, best_trace):
+            with store.transaction():
+                _update_edge_weights_from_co_access(store, existing, members)
+            return existing
+
     prepared_digest = _derived_digest(
         store, "cluster", scope, members, best_trace, existing, representative, prepared_digest, source_inputs,
     )
     digest = prepared_digest.content
     cluster_key = prepared_digest.cluster_key
-    source_traces = sorted({trace.id for trace in members})
-    unique_agents = _unique_agent_count(members)
+    if (
+        existing is not None
+        and metadata_unchanged
+        and existing.content == digest
+        and existing.provenance.get("cluster_key") == cluster_key
+    ):
+        with store.transaction():
+            _update_edge_weights_from_co_access(store, existing, members)
+        return existing
+
     consolidated_at = _utc_now()
     provenance = {
         **(existing.provenance if existing else {}),
@@ -2236,11 +2705,6 @@ def _write_cluster_concept(
         "strategy": strategy,
     }
     provenance["source_selection"] = assessment.provenance()
-    stats = {
-        "confidence": _consensus_confidence(members, unique_agents),
-        "unique_agents": unique_agents,
-        "usefulness_score": sum(max(0.0, trace.usefulness_score) for trace in members) / len(members),
-    }
     with store.transaction():
         if existing is None:
             context = {"scope": scope, "agent": "memory_consolidate", "timestamp": _utc_now()}
@@ -2366,9 +2830,12 @@ def _synthesize_digest(
         added = False
         for source in ordered:
             separator_length = len(PASSAGE_SEPARATOR) if lines else 0
+            remaining = max_chars - length - separator_length
+            if remaining <= 0:
+                break
             passage = _most_distinctive_passage(
                 source.passages, covered_significant, covered_raw, included_passages,
-                max_chars=max_chars - length - separator_length,
+                max_chars=remaining,
             )
             if passage is None:
                 continue
@@ -2450,6 +2917,56 @@ def _promotion_candidates(
         yield from (node for node in page if _promotion_source(node))
 
 
+def _score_promotion_bucket(
+    seeds: Sequence[Node],
+    seed_vecs: Sequence[Sequence[float]],
+    cands: Sequence[tuple[int, Node]],
+    cand_vecs: Sequence[Sequence[float]],
+    hits: list[tuple[int, Node, Node, float]],
+    *,
+    skip_shared_spaces: Mapping[str, str | None] | None = None,
+) -> None:
+    """Append all cross-scope pairs clearing CROSS_SCOPE_PROMOTION_THRESHOLD."""
+    if not seeds or not cands:
+        return
+    if _np is not None:
+        s_dims = {len(v) for v in seed_vecs}
+        c_dims = {len(v) for v in cand_vecs}
+        if len(s_dims) == 1 and s_dims == c_dims and next(iter(s_dims)) > 0:
+            sm = _np.asarray(seed_vecs, dtype=_np.float64)
+            cm = _np.asarray(cand_vecs, dtype=_np.float64)
+            s_norms = _np.sum(sm * sm, axis=1)
+            c_norms = _np.sum(cm * cm, axis=1)
+            dots = sm @ cm.T
+            products = s_norms[:, None] * c_norms[None, :]
+            sims = _np.zeros_like(dots)
+            _np.divide(dots, _np.sqrt(products), out=sims, where=products > 0.0)
+            rows, cols = _np.nonzero(sims >= CROSS_SCOPE_PROMOTION_THRESHOLD)
+            for r, c_idx in zip(rows.tolist(), cols.tolist()):
+                seed = seeds[r]
+                cand_pos, candidate = cands[c_idx]
+                if seed.scope == candidate.scope:
+                    continue
+                if skip_shared_spaces is not None:
+                    space = skip_shared_spaces.get(seed.id)
+                    if space and space == _embedding_space(candidate):
+                        continue
+                hits.append((cand_pos, seed, candidate, float(sims[r, c_idx])))
+            return
+
+    for seed, s_vec in zip(seeds, seed_vecs, strict=True):
+        for (cand_pos, candidate), c_vec in zip(cands, cand_vecs, strict=True):
+            if seed.scope == candidate.scope:
+                continue
+            if skip_shared_spaces is not None:
+                space = skip_shared_spaces.get(seed.id)
+                if space and space == _embedding_space(candidate):
+                    continue
+            similarity = cosine_similarity(s_vec, c_vec)
+            if similarity >= CROSS_SCOPE_PROMOTION_THRESHOLD:
+                hits.append((cand_pos, seed, candidate, similarity))
+
+
 def _promotion_matches(
     store: MemoryStore, concepts: Sequence[Node],
     *, step: Callable[[], AbstractContextManager[Any]] = nullcontext,
@@ -2458,37 +2975,81 @@ def _promotion_matches(
     """Score detached candidates in bounded pages, keeping the best per scope."""
     selected: dict[str, dict[str, tuple[Node, float]]] = {node.id: {} for node in concepts}
     groups: dict[str | None, list[Node]] = {}
+    seed_spaces: dict[str, str | None] = {}
     for concept in concepts:
         groups.setdefault(_cluster_group(concept)[1], []).append(concept)
+        seed_spaces[concept.id] = _embedding_space(concept)
     model = LocalEmbeddingModel(model_name=store.config.embedding_model)
     stream = iter(_promotion_candidates(store, step=step) if candidates is None else candidates)
     while page := list(islice(stream, _PROMOTION_READ_BATCH)):
-        def pairs():
-            for candidate in page:
-                if _promotion_source(candidate):
-                    for seed in groups.get(_cluster_group(candidate)[1], ()):
-                        if seed.scope != candidate.scope:
-                            space = _embedding_space(seed)
-                            yield seed, candidate, bool(space and space == _embedding_space(candidate))
+        cands_by_group: dict[str | None, list[tuple[int, Node]]] = {}
+        for pos, candidate in enumerate(page):
+            if _promotion_source(candidate):
+                group_key = _cluster_group(candidate)[1]
+                if group_key in groups:
+                    cands_by_group.setdefault(group_key, []).append((pos, candidate))
+        if not cands_by_group:
+            continue
 
         # Reuse original representatives with a shared producer. Prepare the
         # remaining evidence together without retaining every candidate pair.
-        repair = {n.id: n for seed, candidate, shared in pairs() if not shared for n in (seed, candidate)}
-        vectors = _trace_embeddings(store, list(repair.values()), model, step)
-        for seed, candidate, shared in pairs():
-            if shared:
-                similarity = cosine_similarity(seed.embedding, candidate.embedding)
-            elif seed.id in vectors and candidate.id in vectors:
-                similarity = cosine_similarity(vectors[seed.id], vectors[candidate.id])
-            else:
-                continue
-            if similarity < CROSS_SCOPE_PROMOTION_THRESHOLD:
-                continue
-            best = selected[seed.id].get(candidate.scope)
-            if best is None or (similarity, candidate.confidence, candidate.usefulness_score) > (
-                best[1], best[0].confidence, best[0].usefulness_score
-            ):
-                selected[seed.id][candidate.scope] = candidate, similarity
+        repair: dict[str, Node] = {}
+        for group_key, group_cands in cands_by_group.items():
+            group_seeds = groups[group_key]
+            for _, candidate in group_cands:
+                cand_space = _embedding_space(candidate)
+                for seed in group_seeds:
+                    if seed.scope != candidate.scope:
+                        space = seed_spaces[seed.id]
+                        if not (space and space == cand_space):
+                            repair[seed.id] = seed
+                            repair[candidate.id] = candidate
+        vectors = _trace_embeddings(store, list(repair.values()), model, step) if repair else {}
+
+        for group_key, group_cands in cands_by_group.items():
+            group_seeds = groups[group_key]
+            hits: list[tuple[int, Node, Node, float]] = []
+
+            seeds_by_space: dict[str, list[Node]] = {}
+            for seed in group_seeds:
+                space = seed_spaces[seed.id]
+                if space and seed.embedding:
+                    seeds_by_space.setdefault(space, []).append(seed)
+            cands_by_space: dict[str, list[tuple[int, Node]]] = {}
+            for pos, candidate in group_cands:
+                space = _embedding_space(candidate)
+                if space and space in seeds_by_space and candidate.embedding:
+                    cands_by_space.setdefault(space, []).append((pos, candidate))
+            for space, space_cands in cands_by_space.items():
+                space_seeds = seeds_by_space[space]
+                _score_promotion_bucket(
+                    space_seeds,
+                    [seed.embedding for seed in space_seeds],
+                    space_cands,
+                    [cand.embedding for _, cand in space_cands],
+                    hits,
+                )
+
+            if vectors:
+                rep_seeds = [seed for seed in group_seeds if seed.id in vectors]
+                rep_cands = [(pos, cand) for pos, cand in group_cands if cand.id in vectors]
+                if rep_seeds and rep_cands:
+                    _score_promotion_bucket(
+                        rep_seeds,
+                        [vectors[seed.id] for seed in rep_seeds],
+                        rep_cands,
+                        [vectors[cand.id] for _, cand in rep_cands],
+                        hits,
+                        skip_shared_spaces=seed_spaces,
+                    )
+
+            hits.sort(key=lambda item: item[0])
+            for _, seed, candidate, similarity in hits:
+                best = selected[seed.id].get(candidate.scope)
+                if best is None or (similarity, candidate.confidence, candidate.usefulness_score) > (
+                    best[1], best[0].confidence, best[0].usefulness_score
+                ):
+                    selected[seed.id][candidate.scope] = candidate, similarity
     return {key: list(matches.values()) for key, matches in selected.items()}
 
 
@@ -2895,6 +3456,53 @@ def _accept_cluster_match(score: float, strategy: str) -> bool:
     return score >= JACCARD_SIMILARITY_THRESHOLD
 
 
+def _merge_related_edges(
+    store: MemoryStore,
+    edges: Sequence[tuple[str, str, float, dict[str, Any]]],
+    existing_states: Mapping[tuple[str, str], tuple[float, str]],
+) -> None:
+    """Apply merge=True ``related`` upserts only for missing or changed rows."""
+    states = dict(existing_states)
+    for source_id, target_id, weight, metadata in edges:
+        key = (source_id, target_id)
+        current = states.get(key)
+        if current is not None:
+            existing_weight, raw_meta = current
+            incoming_json = _json_dumps(metadata)
+            if raw_meta == incoming_json:
+                merged_weight = round(min(1.0, max(0.0, max(float(weight), existing_weight))), 6)
+                if merged_weight == existing_weight:
+                    continue
+            else:
+                try:
+                    existing_meta = json.loads(raw_meta)
+                except (TypeError, ValueError):
+                    existing_meta = None
+                if (
+                    isinstance(existing_meta, dict)
+                    and not has_file_evidence(existing_meta)
+                    and is_semantic_relation("related", existing_meta)
+                    and existing_meta.get("kind") != _DUPLICATE_CONTENT_KIND
+                ):
+                    merged_weight = round(min(1.0, max(0.0, max(float(weight), existing_weight))), 6)
+                    merged_meta = {**existing_meta, **metadata}
+                    if (
+                        merged_weight == existing_weight
+                        and _json_dumps(merged_meta) == _json_dumps(existing_meta)
+                    ):
+                        continue
+        conn = store.create_connection(
+            source_id,
+            target_id,
+            "related",
+            merge=True,
+            weight=weight,
+            metadata=metadata,
+        )
+        if conn is not None:
+            states[key] = (conn.weight, _json_dumps(conn.metadata))
+
+
 def _update_edge_weights_from_co_access(
     store: MemoryStore, concept: Node, traces: Iterable[Node]
 ) -> None:
@@ -2903,33 +3511,38 @@ def _update_edge_weights_from_co_access(
         return
 
     max_access = max((trace.access_count for trace in trace_list), default=0)
-    for trace in trace_list:
-        weight = _source_edge_weight(trace, max_access)
-        store.create_connection(
+    source_edges = [
+        (
             concept.id,
             trace.id,
-            "related",
-            merge=True,
-            weight=weight,
-            metadata={"basis": "cluster", "co_access": trace.access_count},
+            _source_edge_weight(trace, max_access),
+            {"basis": "cluster", "co_access": trace.access_count},
         )
+        for trace in trace_list
+    ]
+    existing_source_edges = store.read_related_edge_states(source_id=concept.id)
+    _merge_related_edges(store, source_edges, existing_source_edges)
 
     co_accessed = sorted(
         (trace for trace in trace_list if trace.access_count > 0),
         key=lambda trace: (-trace.access_count, trace.id),
     )[:20]
+    pair_edges: list[tuple[str, str, float, dict[str, Any]]] = []
     for index, left in enumerate(co_accessed):
         for right in co_accessed[index + 1 :]:
             source_id, target_id = sorted((left.id, right.id))
-            weight = _pair_edge_weight(left, right, max_access)
-            store.create_connection(
+            pair_edges.append((
                 source_id,
                 target_id,
-                "related",
-                merge=True,
-                weight=weight,
-                metadata={"basis": "co_access", "left": left.access_count, "right": right.access_count},
-            )
+                _pair_edge_weight(left, right, max_access),
+                {"basis": "co_access", "left": left.access_count, "right": right.access_count},
+            ))
+    if pair_edges:
+        pair_existing = store.read_related_edge_states(
+            source_ids={src for src, _, _, _ in pair_edges},
+            target_ids={tgt for _, tgt, _, _ in pair_edges},
+        )
+        _merge_related_edges(store, pair_edges, pair_existing)
 
 
 def _source_edge_weight(trace: Node, max_access: int) -> float:

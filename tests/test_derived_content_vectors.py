@@ -96,8 +96,8 @@ def test_consolidate_recall_and_updates_keep_content_vectors_and_sources(tmp_pat
 
         before = store.list_node_chunks(concept.id)
         encoder.calls.clear()
-        again, = memory_consolidate(store, scope=SCOPE, min_cluster_size=10).concepts_updated
-        assert again.id == concept.id
+        assert memory_consolidate(store, scope=SCOPE, min_cluster_size=10).concepts_updated == []
+        assert store.get_node(concept.id) == concept
         assert store.list_node_chunks(concept.id) == before
         assert encoder.calls == []
 
