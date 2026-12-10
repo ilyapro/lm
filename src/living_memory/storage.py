@@ -6,7 +6,7 @@ from array import array
 from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from heapq import heappush, heappushpop, nlargest
 from itertools import chain, groupby, pairwise
 from pathlib import Path
@@ -55,7 +55,13 @@ from living_memory.scope import ALL_SCOPES, ScopePlan, normalize_scope, resolve_
 from living_memory.temporal import parse_timestamp
 
 SCHEMA_VERSION = 8
+WAL_JOURNAL_SIZE_LIMIT_BYTES = 16 * 1024 * 1024
 DEFAULT_SESSION_RETRIEVAL_WEIGHT_PRUNE_BATCH = 500
+_RECALL_CONNECTION_COLUMNS = (
+    "id, source_id, target_id, type, weight, metadata, created_at, updated_at"
+)
+_IMMUTABLE_JSON_SCALARS = (str, int, float, bool, type(None))
+_MAP_PROVENANCE_KEYS = ("kind", "type", "lesson_kind", "record_kind")
 _SESSION_SCOPE_PREFIX = "session:"
 _SESSION_SCOPE_UPPER = "session;"
 
@@ -1220,6 +1226,33 @@ class RecallWork:
         return f"({condition})", (self.scope, self.value) * len(branches)
 
 
+@dataclass(slots=True)
+class RecallCandidateNode:
+    """Lightweight node projection for recall discovery, graph walk, and scoring."""
+
+    id: str
+    level: NodeLevel
+    content: str
+    scope: str
+    task: str | None
+    decayed: bool
+    access_count: int
+    usefulness_score: float
+    confidence: float
+    is_rejected_alternative: bool = False
+    context: dict[str, Any] = field(default_factory=dict)
+    provenance: dict[str, Any] = field(default_factory=dict)
+    source_traces: list[str] = field(default_factory=list)
+
+    @property
+    def materializer(self) -> str | None:
+        return None
+
+    @property
+    def derivation_identity(self) -> tuple[str, str, frozenset[str]] | None:
+        return None
+
+
 class MemoryStore:
     """Stable CRUD API over one SQLite file.
 
@@ -1276,6 +1309,7 @@ class MemoryStore:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.execute("PRAGMA journal_mode = WAL")
+        self._conn.execute(f"PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT_BYTES}")
         self._conn.execute("PRAGMA synchronous = NORMAL")
         # Wait for the write lock instead of erroring when another process holds
         # it — the server can run as two processes (HTTP on loopback + HTTPS on
@@ -1962,6 +1996,95 @@ class MemoryStore:
         """Read admitted identities for source paths without selecting bodies."""
         with closing(self._recall_node_rows(node_ids, plan, columns="id")) as rows:
             return {str(row["id"]) for row in rows}
+
+    def get_recall_candidates(
+        self, node_ids: Iterable[str], plan: ScopePlan,
+    ) -> dict[str, RecallCandidateNode]:
+        """Read lightweight live candidates admitted by ``plan`` without full JSON bodies.
+
+        Avoids loading and decoding ``provenance``, ``source_traces``,
+        ``corrections``, ``embedding``, and ordinary ``context`` until final
+        selection hydrates chosen winners.
+        """
+        predicate, scopes = _recall_node_predicate(plan)
+        if plan.restricted and not scopes:
+            return {}
+        candidates: dict[str, RecallCandidateNode] = {}
+        for chunk in _node_read_batches(node_ids):
+            placeholders = ",".join("?" for _ in chunk)
+            cursor = self._conn.cursor()
+            cursor.row_factory = None
+            with closing(cursor):
+                cursor.execute(
+                    "SELECT id, level, content, scope, task, decayed,"
+                    " access_count, usefulness_score, confidence,"
+                    r" CASE WHEN instr(context, 'is_rejected_alternative') OR instr(context, '\u')"
+                    " THEN context ELSE NULL END"
+                    f" FROM nodes WHERE id IN ({placeholders}) AND {predicate} ORDER BY id",
+                    (*chunk, *scopes),
+                )
+                for (
+                    node_id, level, content, scope, task, decayed,
+                    access_count, usefulness_score, confidence, raw_context,
+                ) in cursor:
+                    if raw_context is None:
+                        rejected = False
+                    else:
+                        parsed_context = _json_loads(raw_context, {})
+                        rejected = bool(parsed_context.get("is_rejected_alternative"))
+                    nid = str(node_id)
+                    candidates[nid] = RecallCandidateNode(
+                        id=nid,
+                        level=level,
+                        content=str(content),
+                        scope=str(scope),
+                        task=task,
+                        decayed=bool(decayed),
+                        access_count=int(access_count),
+                        usefulness_score=float(usefulness_score),
+                        confidence=float(confidence),
+                        is_rejected_alternative=rejected,
+                    )
+        return candidates
+
+    def get_recall_map_metadata(
+        self, node_ids: Iterable[str],
+    ) -> dict[str, tuple[dict[str, Any], dict[str, Any]]]:
+        """Read only the context and journal-kind provenance keys needed by RecallMapBuilder."""
+        metadata: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+        for chunk in _node_read_batches(node_ids):
+            placeholders = ",".join("?" for _ in chunk)
+            cursor = self._conn.cursor()
+            cursor.row_factory = None
+            with closing(cursor):
+                cursor.execute(
+                    "SELECT id, context,"
+                    " CASE WHEN json_valid(provenance)"
+                    " THEN json_extract(provenance, '$.kind', '$.type', '$.lesson_kind', '$.record_kind')"
+                    " ELSE NULL END"
+                    f" FROM nodes WHERE id IN ({placeholders}) ORDER BY id",
+                    chunk,
+                )
+                for node_id, raw_context, raw_prov in cursor:
+                    if not raw_context or raw_context == "{}":
+                        ctx: dict[str, Any] = {}
+                    else:
+                        try:
+                            parsed_ctx = _json_loads(raw_context, {})
+                        except (TypeError, ValueError):
+                            parsed_ctx = {}
+                        ctx = parsed_ctx if isinstance(parsed_ctx, dict) else {}
+                    if raw_prov is None or raw_prov == "[null,null,null,null]":
+                        prov: dict[str, Any] = {}
+                    else:
+                        values = json.loads(raw_prov)
+                        prov = {
+                            key: value
+                            for key, value in zip(_MAP_PROVENANCE_KEYS, values)
+                            if value is not None
+                        }
+                    metadata[str(node_id)] = (ctx, prov)
+        return metadata
 
     def _recall_node_rows(
         self, node_ids: Iterable[str], plan: ScopePlan, *, columns: str,
@@ -2915,36 +3038,115 @@ class MemoryStore:
                 f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.source_id AND {predicate})"
                 f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.target_id AND {predicate})"
             )
+        use_fast_decode = _connection_from_row is _DEFAULT_CONNECTION_FROM_ROW
+        meta_cache: dict[str, dict[str, Any]] = {}
+        semantic_sql = semantic_relation_sql()
         for i in range(0, len(ids), 400):
             chunk = ids[i : i + 400]
             placeholders = ",".join("?" for _ in chunk)
-            cursor = self._conn.execute(
-                f"SELECT *, {weight} AS checked_weight FROM connections WHERE (source_id IN ({placeholders}) OR target_id IN ({placeholders})) AND {semantic_relation_sql()}"
-                f"{admission} ORDER BY checked_weight DESC, created_at DESC",
-                (*chunk, *chunk, *scopes, *scopes),
+            sql = (
+                f"SELECT {_RECALL_CONNECTION_COLUMNS}, {weight} AS checked_weight"
+                f" FROM connections WHERE (source_id IN ({placeholders}) OR target_id IN ({placeholders}))"
+                f" AND {semantic_sql}{admission} ORDER BY checked_weight DESC, created_at DESC"
             )
-            try:
-                for row in cursor:
-                    if row["checked_weight"] is None or (source_only and row["checked_weight"] <= 0):
-                        break  # Projected weights are descending, NULL last.
-                    if row["id"] in seen:
-                        continue
-                    targets = [
-                        node_id for node_id in dict.fromkeys((row["source_id"], row["target_id"]))
-                        if node_id in result and len(result[node_id]) < limit
-                    ]
-                    if not targets:
-                        continue
-                    connection = _connection_from_row(row)
-                    seen.add(connection.id)
-                    for node_id in targets:
-                        result[node_id].append(connection)
-                        if len(result[node_id]) == limit:
-                            remaining -= 1
-                    if remaining == 0:
-                        return result
-            finally:
-                cursor.close()
+            params = (*chunk, *chunk, *scopes, *scopes)
+            if use_fast_decode:
+                cursor = self._conn.cursor()
+                cursor.row_factory = None
+                cursor.execute(sql, params)
+                try:
+                    for (
+                        conn_id, source_id, target_id, conn_type, _raw_weight,
+                        raw_metadata, created_at, updated_at, checked_weight,
+                    ) in cursor:
+                        if checked_weight is None or (source_only and checked_weight <= 0):
+                            break  # Projected weights are descending, NULL last.
+                        if conn_id in seen:
+                            continue
+                        src_list = result.get(source_id)
+                        take_src = src_list is not None and len(src_list) < limit
+                        if target_id == source_id:
+                            take_tgt = False
+                            tgt_list = None
+                        else:
+                            tgt_list = result.get(target_id)
+                            take_tgt = tgt_list is not None and len(tgt_list) < limit
+                        if not take_src and not take_tgt:
+                            continue
+                        if not raw_metadata or raw_metadata == "{}":
+                            metadata: dict[str, Any] = {}
+                        else:
+                            cached_meta = meta_cache.get(raw_metadata)
+                            if cached_meta is not None:
+                                metadata = cached_meta.copy()
+                            else:
+                                parsed = _json_loads(raw_metadata, {})
+                                if isinstance(parsed, dict) and all(
+                                    type(v) in _IMMUTABLE_JSON_SCALARS for v in parsed.values()
+                                ):
+                                    meta_cache[raw_metadata] = parsed
+                                    metadata = parsed.copy()
+                                else:
+                                    metadata = parsed
+                        connection = Connection(
+                            id=str(conn_id),
+                            source_id=str(source_id),
+                            target_id=str(target_id),
+                            type=conn_type,
+                            weight=float(checked_weight),
+                            metadata=metadata,
+                            created_at=str(created_at),
+                            updated_at=str(updated_at),
+                        )
+                        seen.add(connection.id)
+                        if take_src:
+                            src_list.append(connection)
+                            if len(src_list) == limit:
+                                remaining -= 1
+                        if take_tgt:
+                            tgt_list.append(connection)
+                            if len(tgt_list) == limit:
+                                remaining -= 1
+                        if remaining == 0:
+                            return result
+                finally:
+                    cursor.close()
+            else:
+                cursor = self._conn.execute(sql, params)
+                try:
+                    for row in cursor:
+                        checked_weight = row["checked_weight"]
+                        if checked_weight is None or (source_only and checked_weight <= 0):
+                            break  # Projected weights are descending, NULL last.
+                        conn_id = row["id"]
+                        if conn_id in seen:
+                            continue
+                        source_id = row["source_id"]
+                        target_id = row["target_id"]
+                        src_list = result.get(source_id)
+                        take_src = src_list is not None and len(src_list) < limit
+                        if target_id == source_id:
+                            take_tgt = False
+                            tgt_list = None
+                        else:
+                            tgt_list = result.get(target_id)
+                            take_tgt = tgt_list is not None and len(tgt_list) < limit
+                        if not take_src and not take_tgt:
+                            continue
+                        connection = _connection_from_row(row)
+                        seen.add(connection.id)
+                        if take_src:
+                            src_list.append(connection)
+                            if len(src_list) == limit:
+                                remaining -= 1
+                        if take_tgt:
+                            tgt_list.append(connection)
+                            if len(tgt_list) == limit:
+                                remaining -= 1
+                        if remaining == 0:
+                            return result
+                finally:
+                    cursor.close()
         return result
 
     def record_access(self, node_id: str) -> Node:
@@ -8692,17 +8894,25 @@ def _node_from_row(row: sqlite3.Row, *, include_embedding: bool = True) -> Node:
 
 
 def _connection_from_row(row: sqlite3.Row) -> Connection:
-    checked = row["checked_weight"] if "checked_weight" in row.keys() else None
+    try:
+        checked = row["checked_weight"]
+    except IndexError:
+        checked = None
+    raw_meta = row["metadata"]
+    metadata = {} if (not raw_meta or raw_meta == "{}") else _json_loads(raw_meta, {})
     return Connection(
         id=str(row["id"]),
         source_id=str(row["source_id"]),
         target_id=str(row["target_id"]),
         type=row["type"],
         weight=float(row["weight"] if checked is None else checked),
-        metadata=_json_loads(row["metadata"], {}),
+        metadata=metadata,
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
     )
+
+
+_DEFAULT_CONNECTION_FROM_ROW = _connection_from_row
 
 
 def _recall_event_from_row(row: sqlite3.Row) -> RecallEvent:

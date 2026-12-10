@@ -45,7 +45,9 @@ def source_relation_weight(
         return 0.0
     if relation_type != "related":
         return weight
-    basis, kind, rule = (metadata.get(key) for key in ("basis", "kind", "rule"))
+    basis = metadata.get("basis")
+    kind = metadata.get("kind")
+    rule = metadata.get("rule")
     historical = basis in ("implicit_recall_feedback", "co_access", "cluster")
     if kind == "content_reference" and (historical or rule == "R6"):
         return min(weight, CONTENT_REFERENCE_WEIGHT)
@@ -141,12 +143,41 @@ def has_file_evidence(metadata: Mapping[str, Any]) -> bool:
 
 
 def needs_source_projection(relation_type: str, weight: float, metadata: Mapping[str, Any]) -> bool:
-    if relation_type == "related" and has_file_evidence(metadata):
+    if relation_type != "related":
+        return source_relation_weight(relation_type, weight, metadata) != weight
+    basis = metadata.get("basis")
+    kind = metadata.get("kind")
+    rule = metadata.get("rule")
+    if (
+        rule == "R4b"
+        or basis == "shared_files"
+        or metadata.get("rule_basis") == "shared_files"
+        or (rule in ("R4a", "R5a", "R6") and isinstance(metadata.get("files"), list))
+    ):
         # Endpoint checks can leave a discovery-only contribution after a
         # shallow merge. Its source weight is read from the same endpoints.
-        if metadata.get("basis") in ("co_access", "cluster") or metadata.get("rule") != "R4b":
+        if basis in ("co_access", "cluster") or rule != "R4b":
             return True
-    return source_relation_weight(relation_type, weight, metadata) != weight
+    if not (weight >= 0.0):
+        return True
+    if basis == "implicit_recall_feedback" and kind not in ("content_reference", "derived_from"):
+        return weight != 0.0
+    historical = basis in ("implicit_recall_feedback", "co_access", "cluster")
+    if kind == "content_reference" and (historical or rule == "R6"):
+        return weight > CONTENT_REFERENCE_WEIGHT
+    if kind == "derived_from" and (historical or rule == "R5a"):
+        return weight > DERIVED_FROM_WEIGHT
+    if rule == "R4a":
+        return weight > CONTENT_REFERENCE_WEIGHT
+    if rule == "R4b":
+        files = metadata.get("files")
+        if isinstance(files, list):
+            return weight > shared_files_weight(files)
+    if basis == "cluster":
+        return weight > CLUSTER_MEMBERSHIP_WEIGHT
+    if basis == "co_access":
+        return weight != 0.0
+    return False
 
 
 def checked_weight_sql(alias: str = "connections", *, source_only: bool = False) -> str:

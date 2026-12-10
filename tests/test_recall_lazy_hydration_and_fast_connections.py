@@ -1,0 +1,494 @@
+"""Focused regression tests for lazy candidate hydration, fast recall connections, and WAL size limit."""
+
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import asdict
+import json
+from pathlib import Path
+import sqlite3
+
+import pytest
+
+from fixture_vectors import fixture_vector
+from living_memory import retrieval, storage
+from living_memory.models import REJECTED_ALTERNATIVE_KIND, Node
+from living_memory.recall_map import RecallMapBuilder
+from living_memory.retrieval import MemoryRecallService, _ResidualList
+from living_memory.scope import resolve_scope
+from living_memory.storage import (
+    MemoryStore,
+    RecallCandidateNode,
+    WAL_JOURNAL_SIZE_LIMIT_BYTES,
+)
+
+
+SCOPE = "project:lazy"
+
+
+class _StaticEncoder:
+    def embed(self, text: str):
+        if "alpha" in text.lower() or "harbor" in text.lower():
+            return fixture_vector([1.0, 0.0, 0.0])
+        if "beta" in text.lower():
+            return fixture_vector([0.7, 0.7141428, 0.0])
+        return fixture_vector([0.1, 0.9949874, 0.0])
+
+    def embed_batch(self, texts: list[str]):
+        return [self.embed(text) for text in texts]
+
+
+def _seed_node(
+    store: MemoryStore,
+    node_id: str,
+    *,
+    content: str,
+    level: str = "trace",
+    scope: str = SCOPE,
+    context: dict | None = None,
+    provenance: dict | None = None,
+    source_traces: list[str] | None = None,
+    confidence: float = 0.5,
+    usefulness: float = 0.0,
+    vector: list[float] | None = None,
+) -> Node:
+    ctx = {"scope": scope, **(context or {})}
+    prov = dict(provenance or {})
+    if source_traces is not None:
+        prov["source_traces"] = list(source_traces)
+    return store.create_node(
+        node_id=node_id,
+        level=level,
+        content=content,
+        context=ctx,
+        provenance=prov,
+        embedding=fixture_vector(vector or [1.0, 0.0, 0.0]),
+        stats={"confidence": confidence, "usefulness_score": usefulness},
+    )
+
+
+def _full_body_recall(
+    store: MemoryStore,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    query: str,
+    scope: str | None,
+    depth: int | str,
+    max_results: int,
+    include_embedding: bool,
+    select_results=None,
+):
+    """Reference recall forcing full Node hydration for every candidate."""
+    svc = MemoryRecallService(store, embedder=_StaticEncoder(), anchor_seeding=False)
+    svc.include_candidate_embeddings = include_embedding
+    monkeypatch.setattr(
+        svc,
+        "_load_candidate_nodes",
+        lambda ids, plan, shared=None: (
+            store.get_recall_nodes(ids, plan, include_embedding=include_embedding)
+            if shared is None
+            else (shared.update(store.get_recall_nodes(
+                (i for i in ids if i not in shared), plan, include_embedding=include_embedding,
+            )) or shared)
+        ),
+    )
+    results = svc.memory_recall(
+        query,
+        scope=scope,
+        depth=depth,
+        max_results=max_results,
+        log_access=False,
+        log_event=False,
+        repair_pending=False,
+        select_results=select_results,
+    )
+    residual = list(svc.last_residual)
+    built_map = (
+        RecallMapBuilder(store).build(
+            residual, relevance=svc.last_query_relevance, scope=scope or "global",
+        )
+        if residual
+        else None
+    )
+    return results, residual, built_map.to_dict() if built_map else None
+
+
+@pytest.mark.parametrize("depth", [0, 1, 2, "causal", "decision"])
+@pytest.mark.parametrize("include_embedding", [False, True])
+@pytest.mark.parametrize("scope", [SCOPE, None])
+def test_lazy_hydration_exact_parity_with_full_body_recall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, depth, include_embedding, scope,
+):
+    with MemoryStore(tmp_path / "parity.sqlite3", chunk_embedder=_StaticEncoder().embed_batch) as store:
+        with store.transaction():
+            for i in range(18):
+                _seed_node(
+                    store,
+                    f"n{i:02d}",
+                    content=f"harbor alpha calibration note {i}",
+                    scope=SCOPE if i < 14 else "global",
+                    context={"topic": f"group-{i % 3}", "files": [f"src/mod_{i % 2}/file.py"]},
+                    provenance={"detail": "x" * 2048, "note": i},
+                    source_traces=[f"src-{i}-a", f"src-{i}-b"],
+                    confidence=0.9 - i * 0.03,
+                    usefulness=0.1 * (i % 4),
+                    vector=[1.0 - i * 0.02, 0.1 * (i % 3), 0.0],
+                )
+            _seed_node(
+                store,
+                "rejected-alt",
+                content="harbor alpha rejected alternative option",
+                context={"is_rejected_alternative": True},
+                confidence=0.95,
+            )
+            _seed_node(
+                store,
+                "journal-prov",
+                content="harbor alpha periodic summary",
+                provenance={"kind": "supervision_journal"},
+                confidence=0.2,
+            )
+            store.create_connection("n00", "n05", "caused", weight=0.9)
+            store.create_connection("n05", "n10", "requires", weight=0.8)
+            store.create_connection(
+                "n00", "rejected-alt", "contradicts", weight=0.85,
+                metadata={"kind": REJECTED_ALTERNATIVE_KIND},
+            )
+            store.create_connection(
+                "n01", "n06", "related", weight=0.75, metadata={"basis": "cluster", "co_access": 4},
+            )
+            store.create_connection(
+                "n02", "n07", "related", weight=0.6, metadata={"basis": "co_access"},
+            )
+
+        ref_results, ref_residual, ref_map = _full_body_recall(
+            store, monkeypatch, query="harbor alpha calibration", scope=scope,
+            depth=depth, max_results=3, include_embedding=include_embedding,
+        )
+
+        svc = MemoryRecallService(store, embedder=_StaticEncoder(), anchor_seeding=False)
+        svc.include_candidate_embeddings = include_embedding
+        actual_results = svc.memory_recall(
+            "harbor alpha calibration",
+            scope=scope,
+            depth=depth,
+            max_results=3,
+            log_access=False,
+            log_event=False,
+            repair_pending=False,
+        )
+        assert actual_results == ref_results
+        assert all(isinstance(r.node, Node) for r in actual_results)
+        assert all((r.node.embedding is not None) is include_embedding for r in actual_results)
+
+        # Build recall_map via lazy residual path BEFORE triggering full residual hydration.
+        actual_map_obj = (
+            RecallMapBuilder(store).build(
+                svc.last_residual, relevance=svc.last_query_relevance, scope=scope or "global",
+            )
+            if svc.last_residual
+            else None
+        )
+        assert (actual_map_obj.to_dict() if actual_map_obj else None) == ref_map
+
+        # Full residual access yields exact parity with full-body baseline.
+        assert svc.last_residual == ref_residual
+        assert [asdict(r) for r in svc.last_residual] == [asdict(r) for r in ref_residual]
+
+
+def test_discarded_candidates_skip_full_hydration_and_unread_corrupt_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    with MemoryStore(tmp_path / "lazy-skip.sqlite3", chunk_embedder=_StaticEncoder().embed_batch) as store:
+        with store.transaction():
+            for i in range(15):
+                _seed_node(
+                    store,
+                    f"node-{i:02d}",
+                    content=f"harbor alpha telemetry record {i}",
+                    confidence=0.95 if i < 2 else 0.1,
+                    provenance={"blob": "p" * 4096},
+                    source_traces=[f"trace-{j}" for j in range(50)],
+                )
+            # Corrupt unread JSON payloads on low-ranked discarded candidates only.
+            store.connection.execute("UPDATE nodes SET provenance = '[]' WHERE id = 'node-10'")
+            store.connection.execute("UPDATE nodes SET source_traces = '{bad' WHERE id = 'node-11'")
+            store.connection.execute("UPDATE nodes SET corrections = '{bad' WHERE id = 'node-12'")
+            store.connection.execute("UPDATE nodes SET embedding = '[bad' WHERE id = 'node-13'")
+
+        hydrated: Counter[str] = Counter()
+        orig_decode = storage._node_from_row
+
+        def track_decode(row, *, include_embedding=True):
+            hydrated[row["id"]] += 1
+            return orig_decode(row, include_embedding=include_embedding)
+
+        monkeypatch.setattr(storage, "_node_from_row", track_decode)
+        svc = MemoryRecallService(store, embedder=_StaticEncoder(), anchor_seeding=False)
+        svc.include_candidate_embeddings = False
+
+        results = svc.memory_recall(
+            "harbor alpha telemetry",
+            scope=SCOPE,
+            depth=1,
+            max_results=2,
+            log_access=False,
+            log_event=False,
+            repair_pending=False,
+        )
+        assert [r.node.id for r in results] == ["node-00", "node-01"]
+        assert hydrated == Counter({"node-00": 1, "node-01": 1})
+        assert isinstance(svc.last_residual, _ResidualList)
+        assert len(svc.last_residual) == 13
+        # Building the recall map uses metadata projection, NOT full _node_from_row hydration.
+        built = RecallMapBuilder(store).build(
+            svc.last_residual, relevance=svc.last_query_relevance, scope=SCOPE,
+        )
+        assert built is not None
+        assert hydrated == Counter({"node-00": 1, "node-01": 1})
+
+        # Corrupting a selected winner's provenance still raises before access/event writes.
+        with store.transaction():
+            store.connection.execute("UPDATE nodes SET provenance = '[]' WHERE id = 'node-00'")
+        before_dump = list(store.connection.iterdump())
+        with pytest.raises(TypeError):
+            svc.memory_recall(
+                "harbor alpha telemetry",
+                scope=SCOPE,
+                depth=0,
+                max_results=2,
+                log_access=True,
+                log_event=True,
+                repair_pending=False,
+            )
+        assert list(store.connection.iterdump()) == before_dump
+
+
+def test_is_rejected_alternative_and_unicode_escape_and_procedural_trigger_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    with MemoryStore(tmp_path / "flags.sqlite3", chunk_embedder=_StaticEncoder().embed_batch) as store:
+        with store.transaction():
+            _seed_node(store, "normal", content="harbor alpha deployment checklist", confidence=0.6)
+            _seed_node(
+                store, "rejected-true", content="harbor alpha deployment rejected",
+                context={"is_rejected_alternative": True}, confidence=0.9,
+            )
+            _seed_node(
+                store, "rejected-false", content="harbor alpha deployment allowed false",
+                context={"is_rejected_alternative": False}, confidence=0.55,
+            )
+            _seed_node(
+                store, "rejected-empty-list", content="harbor alpha deployment allowed list",
+                context={"is_rejected_alternative": []}, confidence=0.54,
+            )
+            _seed_node(
+                store, "rejected-escaped", content="harbor alpha deployment escaped",
+                context={"scope": SCOPE}, confidence=0.92,
+            )
+            # Store JSON key with \u0069 escape for 'i' in is_rejected_alternative.
+            store.connection.execute(
+                "UPDATE nodes SET context = ? WHERE id = 'rejected-escaped'",
+                (r'{"scope":"' + SCOPE + r'","\u0069s_rejected_alternative":true}',),
+            )
+            _seed_node(
+                store, "proc-with-sources", level="concept",
+                content="harbor procedural runbook",
+                context={"trigger": "harbor alpha checklist"},
+                provenance={"strategy": "procedural"},
+                source_traces=["normal"],
+                confidence=0.5,
+                vector=[0.1, 0.9949874, 0.0],
+            )
+            _seed_node(
+                store, "proc-no-sources", level="concept",
+                content="harbor procedural empty",
+                context={"trigger": "harbor alpha checklist"},
+                provenance={"strategy": "procedural"},
+                source_traces=[],
+                confidence=0.5,
+                vector=[0.1, 0.9949874, 0.0],
+            )
+
+        for depth in (0, "decision"):
+            ref_results, ref_residual, _ = _full_body_recall(
+                store, monkeypatch, query="harbor alpha checklist", scope=SCOPE,
+                depth=depth, max_results=10, include_embedding=False,
+            )
+            svc = MemoryRecallService(store, embedder=_StaticEncoder(), anchor_seeding=False)
+            svc.include_candidate_embeddings = False
+            actual = svc.memory_recall(
+                "harbor alpha checklist", scope=SCOPE, depth=depth, max_results=10,
+                log_access=False, log_event=False, repair_pending=False,
+            )
+            assert actual == ref_results
+            assert svc.last_residual == ref_residual
+            returned_ids = {r.node.id for r in actual}
+            if depth == 0:
+                assert "rejected-true" not in returned_ids
+                assert "rejected-escaped" not in returned_ids
+                assert {"rejected-false", "rejected-empty-list"} <= returned_ids
+                scores = {r.node.id: r.score for r in actual}
+                assert scores["proc-with-sources"] > scores["proc-no-sources"]
+            else:
+                assert {"rejected-true", "rejected-escaped"} <= returned_ids
+
+
+def test_select_results_hydrates_promoted_residual_node(tmp_path: Path):
+    with MemoryStore(tmp_path / "select.sqlite3", chunk_embedder=_StaticEncoder().embed_batch) as store:
+        with store.transaction():
+            for i in range(8):
+                _seed_node(
+                    store, f"item-{i}", content=f"harbor alpha item {i}",
+                    confidence=0.9 - i * 0.05, provenance={"idx": i},
+                )
+
+        def promote_tail(limited, residual, limit, relevance):
+            # Prefix residual[:limit] is already full Node; promoting beyond prefix must also hydrate.
+            assert isinstance(residual[0].node, Node)
+            chosen = [residual[-1], *limited[:-1]]
+            rest = [limited[-1], *residual[:-1]]
+            return chosen, rest
+
+        svc = MemoryRecallService(store, embedder=_StaticEncoder(), anchor_seeding=False)
+        results = svc.memory_recall(
+            "harbor alpha item", scope=SCOPE, depth=0, max_results=2,
+            log_access=False, log_event=False, repair_pending=False,
+            select_results=promote_tail,
+        )
+        assert results[0].node.id == "item-7"
+        assert isinstance(results[0].node, Node)
+        assert results[0].node.provenance["idx"] == 7
+
+
+def test_list_recall_connections_fast_path_parity_mutation_safety_and_r4b(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    with MemoryStore(tmp_path / "conns.sqlite3") as store:
+        with store.transaction():
+            a = _seed_node(
+                store, "a", content="alpha",
+                context={"repo": "lm", "files": ["src/a.py", "src/b.py"]},
+            )
+            b = _seed_node(
+                store, "b", content="beta",
+                context={"repo": "lm", "files": ["src/a.py", "src/b.py"]},
+            )
+            c = _seed_node(
+                store, "c", content="gamma",
+                context={"repo": "lm", "files": ["src/c.py"]},
+            )
+            d = _seed_node(store, "d", content="delta", scope="project:other")
+            store.create_connection(a.id, b.id, "related", weight=0.9, metadata={"rule": "R4b", "files": ["a.py", "b.py"]})
+            store.create_connection(a.id, c.id, "related", weight=0.7, metadata={"basis": "cluster", "co_access": 3})
+            store.create_connection(b.id, c.id, "related", weight=0.7, metadata={"basis": "cluster", "co_access": 3})
+            store.create_connection(a.id, a.id, "requires", weight=0.5, metadata={})
+            store.create_connection(c.id, a.id, "caused", weight=0.6, metadata={"basis": "explicit"})
+            store.create_connection(a.id, d.id, "related", weight=1.0, metadata={})
+            # Empty-string metadata edge
+            store.connection.execute(
+                "UPDATE connections SET metadata = '' WHERE source_id = 'a' AND target_id = 'a'",
+            )
+
+        plan = resolve_scope(scope=SCOPE)
+        for source_only in (False, True):
+            for limit in (0, 1, 2, 10):
+                fast = store.list_recall_connections([a.id, b.id, c.id], limit=limit, source_only=source_only, plan=plan)
+                # Compare against sqlite3.Row + _connection_from_row fallback
+                orig = storage._connection_from_row
+                with monkeypatch.context() as patch:
+                    patch.setattr(storage, "_connection_from_row", lambda row: orig(row))
+                    slow = store.list_recall_connections(
+                        [a.id, b.id, c.id], limit=limit, source_only=source_only, plan=plan,
+                    )
+                assert fast == slow
+
+        # Verify flat metadata cache returns independent dicts (mutation isolation)
+        edges_a = store.list_recall_connections([a.id, b.id, c.id], limit=10, plan=plan)
+        cluster_edges = [e for e in edges_a[c.id] if e.metadata.get("basis") == "cluster"]
+        assert len(cluster_edges) == 2
+        cluster_edges[0].metadata["mutated"] = True
+        assert "mutated" not in cluster_edges[1].metadata
+
+        # Malformed metadata JSON still raises JSONDecodeError
+        with store.transaction():
+            store.connection.execute(
+                "UPDATE connections SET metadata = '{bad' WHERE source_id = 'a' AND target_id = 'a'",
+            )
+        with pytest.raises(json.JSONDecodeError):
+            store.list_recall_connections([a.id], limit=10, plan=plan)
+
+
+def test_source_only_graph_reuse_matches_uncached_sql_oracle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    with MemoryStore(tmp_path / "source-reuse.sqlite3", chunk_embedder=_StaticEncoder().embed_batch) as store:
+        with store.transaction():
+            for name, content, files in (
+                ("root", "harbor alpha root", ["src/a.py"]),
+                ("cluster-mid", "cluster middle", ["src/b.py"]),
+                ("coacc-mid", "coaccess middle", ["src/c.py"]),
+                ("r4b-mid", "shared file middle", ["src/a.py"]),
+                ("leaf", "final leaf", ["src/d.py"]),
+            ):
+                _seed_node(
+                    store, name, content=content,
+                    context={"repo": "lm", "files": files},
+                )
+            store.create_connection("root", "cluster-mid", "related", weight=0.8, metadata={"basis": "cluster", "co_access": 2})
+            store.create_connection("root", "coacc-mid", "related", weight=0.9, metadata={"basis": "co_access"})
+            store.create_connection("root", "r4b-mid", "related", weight=0.75, metadata={"rule": "R4b", "files": ["a.py"]})
+            store.create_connection("cluster-mid", "leaf", "requires", weight=0.7)
+            store.create_connection("coacc-mid", "leaf", "requires", weight=0.9)
+            store.create_connection("r4b-mid", "leaf", "requires", weight=0.6)
+
+        calls: list[tuple[frozenset[str], bool]] = []
+        orig_list = store.list_recall_connections
+
+        def spy(ids, *, limit, source_only=False, plan=None):
+            id_set = frozenset(ids)
+            calls.append((id_set, source_only))
+            return orig_list(id_set, limit=limit, source_only=source_only, plan=plan)
+
+        monkeypatch.setattr(store, "list_recall_connections", spy)
+        svc = MemoryRecallService(store, embedder=_StaticEncoder(), anchor_seeding=False)
+        actual = svc.memory_recall(
+            "harbor alpha root", scope=SCOPE, depth=2, max_results=10,
+            log_access=False, log_event=False, repair_pending=False,
+        )
+        # Re-run forcing cacheable_read=False so every pass queries SQLite directly
+        monkeypatch.setattr(MemoryStore, "cacheable_read", property(lambda _self: False))
+        oracle_svc = MemoryRecallService(store, embedder=_StaticEncoder(), anchor_seeding=False)
+        expected = oracle_svc.memory_recall(
+            "harbor alpha root", scope=SCOPE, depth=2, max_results=10,
+            log_access=False, log_event=False, repair_pending=False,
+        )
+        assert actual == expected
+        assert [r.source_graph_score for r in actual] == [r.source_graph_score for r in expected]
+
+
+def test_wal_journal_size_limit_configured_and_bounds_empty_wal(tmp_path: Path):
+    db_path = tmp_path / "wal-limit.sqlite3"
+    with MemoryStore(db_path) as store:
+        mode = store.connection.execute("PRAGMA journal_mode").fetchone()[0]
+        sync = store.connection.execute("PRAGMA synchronous").fetchone()[0]
+        limit = store.connection.execute("PRAGMA journal_size_limit").fetchone()[0]
+        assert str(mode).lower() == "wal"
+        assert int(sync) == 1  # NORMAL
+        assert int(limit) == WAL_JOURNAL_SIZE_LIMIT_BYTES
+
+        # Write enough data to grow the WAL, then verify checkpoint respects the limit.
+        with store.transaction():
+            for i in range(60):
+                store.create_node(
+                    node_id=f"big-{i:03d}",
+                    level="trace",
+                    content=f"payload-{i}-" + ("x" * 4096),
+                    context={"scope": SCOPE},
+                )
+        wal_path = Path(f"{db_path}-wal")
+        assert wal_path.exists() and wal_path.stat().st_size > 0
+        # Set a tight limit on this connection and checkpoint to verify SQLite honors journal_size_limit.
+        store.connection.execute("PRAGMA journal_size_limit = 65536")
+        store.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        assert wal_path.stat().st_size <= 65536

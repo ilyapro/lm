@@ -1531,6 +1531,9 @@ class RecallMapBuilder:
         is preserved. Only the bounded pool pays for anchor/vector clustering.
         """
 
+        map_view = getattr(results, "for_recall_map", None)
+        if map_view is not None:
+            results = map_view()
         usefulness_floor = pool_usefulness_floor_from_env()
         ledger = _SelectionLedger(inspected=len(results))
         seen: set[str] = set()

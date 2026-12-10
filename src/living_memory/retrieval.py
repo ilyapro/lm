@@ -70,8 +70,13 @@ from living_memory.query_anchors import (
     _rank_anchors,
     match_anchors,
 )
-from living_memory.schema_dedup import collapse_schema_duplicates
-from living_memory.relations import is_semantic_relation, needs_source_projection
+from living_memory.schema_dedup import collapse_schema_duplicates, schema_dedup_enabled
+from living_memory.relations import (
+    has_file_evidence,
+    is_semantic_relation,
+    needs_source_projection,
+    source_relation_weight,
+)
 from living_memory.scope import (
     ALL_SCOPES,
     GLOBAL_SCOPE,
@@ -87,6 +92,7 @@ from living_memory.storage import (
     CHUNK_EMBEDDING_DTYPE,
     CHUNK_EMBEDDING_ITEMSIZE,
     MemoryStore,
+    RecallCandidateNode,
     _content_fingerprint,
     unpack_chunk_embedding,
 )
@@ -290,12 +296,76 @@ class _Candidate:
         return tuple(names)
 
 
-@dataclass(frozen=True, slots=True)
+class _ResidualList(list["RecallResult"]):
+    """Ranked tail that defers full Node hydration until full elements are read.
+
+    ``bool()`` and ``len()`` inspect the underlying list without SQL.
+    :meth:`for_recall_map` fetches only the context and journal-kind metadata
+    that :class:`living_memory.recall_map.RecallMapBuilder` consumes, leaving
+    large ``provenance``, ``source_traces``, ``corrections``, and ``embedding``
+    payloads unread unless a caller iterates, indexes, or compares the list.
+    """
+
+    __slots__ = ("_service", "_plan", "_full_hydrated", "_map_cache")
+
+    def __init__(
+        self,
+        raw: list[RecallResult],
+        service: "MemoryRecallService",
+        plan: ScopePlan,
+    ) -> None:
+        super().__init__(raw)
+        self._service = service
+        self._plan = plan
+        self._full_hydrated = False
+        self._map_cache: list[RecallResult] | None = None
+
+    def _ensure_full(self) -> None:
+        if self._full_hydrated:
+            return
+        raw = list(super().__iter__())
+        hydrated = self._service._hydrate_results(raw, self._plan)
+        super().__setitem__(slice(None), hydrated)
+        self._full_hydrated = True
+        self._map_cache = None
+
+    def for_recall_map(self) -> list[RecallResult]:
+        if self._full_hydrated:
+            return self
+        if self._map_cache is None:
+            raw = list(super().__iter__())
+            self._map_cache = self._service._prepare_residual_for_map(raw)
+        return self._map_cache
+
+    def __iter__(self) -> Iterator[RecallResult]:
+        self._ensure_full()
+        return super().__iter__()
+
+    def __getitem__(self, index: Any) -> Any:
+        self._ensure_full()
+        return super().__getitem__(index)
+
+    def __eq__(self, other: object) -> bool:
+        self._ensure_full()
+        return super().__eq__(other)
+
+    def __ne__(self, other: object) -> bool:
+        self._ensure_full()
+        return super().__ne__(other)
+
+    def __repr__(self) -> str:
+        self._ensure_full()
+        return super().__repr__()
+
+
+@dataclass(slots=True)
 class _NodeAdjacency:
     neighbors: list[tuple[str, float]]
     source_clean: bool
     outgoing_targets: frozenset[str]
     tied_incoming_in_frontier: tuple[tuple[str, bool], ...]
+    source_edges: tuple[Connection, ...] | None = None
+    source_neighbors: list[tuple[str, float]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -949,6 +1019,7 @@ class MemoryRecallService:
         # nothing but the graph channel's entry from query space.
         self.anchor_seeding = bool(anchor_seeding)
         self.include_candidate_embeddings = True
+        self._use_lightweight_candidates = False
         self._chunk_index: dict[str, _ScopeChunkIndex] = {}
         self._chunk_gathers: dict[int, _ChunkGatherPlan] = {}
         self._anchor_vectors: _AnchorVectorCache | None = None
@@ -1416,97 +1487,120 @@ class MemoryRecallService:
             store=self.store,
         )
         discovery = prepared.prompt_discovery
-        if discovery is not None and discovery.plan == plan and max_results in discovery.by_limit:
-            lexical_support = discovery.lexical_support
-            # Graph walks and trigger collection mutate evidence independently for each depth.
-            candidates = {key: replace(seed) for key, seed in discovery.by_limit[max_results].items()}
-        else:
-            matcher = _LexicalMatcher(_lexical_terms(query))
-            lexical_support = matcher.support
-            candidates = {}
-            self._collect_bm25(query, plan, candidates, max_results=max_results)
-            self._collect_vector(query_embedding, plan, candidates, max_results=max_results,
-                                 encoder_id=prepared.encoder_id)
-        by_name = schema_trigger_by_name()
-        if not by_name:
-            self._collect_schema_triggers(query, plan, candidates)
+        previous_lightweight = self._use_lightweight_candidates
+        self._use_lightweight_candidates = (
+            hasattr(self.store, "get_recall_candidates")
+            and type(self).rank_candidates is MemoryRecallService.rank_candidates
+        )
+        try:
+            if discovery is not None and discovery.plan == plan and max_results in discovery.by_limit:
+                lexical_support = discovery.lexical_support
+                # Graph walks and trigger collection mutate evidence independently for each depth.
+                candidates = {key: replace(seed) for key, seed in discovery.by_limit[max_results].items()}
+            else:
+                matcher = _LexicalMatcher(_lexical_terms(query))
+                lexical_support = matcher.support
+                candidates = {}
+                self._collect_bm25(query, plan, candidates, max_results=max_results)
+                self._collect_vector(query_embedding, plan, candidates, max_results=max_results,
+                                     encoder_id=prepared.encoder_id)
+            by_name = schema_trigger_by_name()
+            if not by_name:
+                self._collect_schema_triggers(query, plan, candidates)
 
-        for candidate in candidates.values():
-            if not candidate.lexical_score_prepared:
+            for candidate in candidates.values():
+                if not candidate.lexical_score_prepared:
+                    candidate.lexical_score = lexical_support(candidate.node.content)
+            lexical_ids = set(candidates)
+
+            graph_depth, causal_mode = _parse_depth(depth, query)
+            decision_mode = _is_decision_depth(depth)
+            # Anchors are an entry *into* the graph channel, so they are asked for
+            # exactly when that channel runs: with the graph off (depth=0) there is
+            # nothing for a seed to open. Vector scoring and anchor matching
+            # reuse the same prepared query embedding.
+            anchor_matches = (
+                self._match_query_anchors(plan, prepared)
+                if graph_depth > 0 and self.anchor_seeding else None
+            )
+            anchor_seeds = (
+                self._collect_anchor_seeds(plan, query_embedding, matches=anchor_matches)
+                if graph_depth > 0 else {}
+            )
+            # Anchors can open the graph even when no other channel found a seed.
+            if graph_depth > 0 and (candidates or anchor_seeds):
+                self._collect_graph(
+                    plan,
+                    candidates,
+                    max_depth=graph_depth,
+                    causal_mode=causal_mode,
+                    decision_mode=decision_mode,
+                    anchor_seeds=anchor_seeds,
+                )
+
+            for node_id in candidates.keys() - lexical_ids:
+                candidate = candidates[node_id]
                 candidate.lexical_score = lexical_support(candidate.node.content)
-        lexical_ids = set(candidates)
 
-        graph_depth, causal_mode = _parse_depth(depth, query)
-        decision_mode = _is_decision_depth(depth)
-        # Anchors are an entry *into* the graph channel, so they are asked for
-        # exactly when that channel runs: with the graph off (depth=0) there is
-        # nothing for a seed to open. Vector scoring and anchor matching
-        # reuse the same prepared query embedding.
-        anchor_matches = (
-            self._match_query_anchors(plan, prepared)
-            if graph_depth > 0 and self.anchor_seeding else None
-        )
-        anchor_seeds = (
-            self._collect_anchor_seeds(plan, query_embedding, matches=anchor_matches)
-            if graph_depth > 0 else {}
-        )
-        # Anchors can open the graph even when no other channel found a seed.
-        if graph_depth > 0 and (candidates or anchor_seeds):
-            self._collect_graph(
-                plan,
+            demotions = _merge_demotions(
+                self._collect_query_demotions(plan, query_embedding, matches=anchor_matches, encoder_id=prepared.encoder_id,
+                                              historical_scores=prepared.historical_scores),
+                self._collect_hub_demotions(candidates),
+            )
+            supersedes = supersedes_sets(self.store, candidates)
+            ranked = self.rank_candidates(
                 candidates,
-                max_depth=graph_depth,
+                plan,
                 causal_mode=causal_mode,
                 decision_mode=decision_mode,
-                anchor_seeds=anchor_seeds,
+                demotions=demotions,
+                supersedes=supersedes,
+                named_query=query if by_name else None,
+                repeatable_selection=repeatable_selection,
             )
-
-        for node_id in candidates.keys() - lexical_ids:
-            candidate = candidates[node_id]
-            candidate.lexical_score = lexical_support(candidate.node.content)
-
-        demotions = _merge_demotions(
-            self._collect_query_demotions(plan, query_embedding, matches=anchor_matches, encoder_id=prepared.encoder_id,
-                                          historical_scores=prepared.historical_scores),
-            self._collect_hub_demotions(candidates),
-        )
-        supersedes = supersedes_sets(self.store, candidates)
-        ranked = self.rank_candidates(
-            candidates,
-            plan,
-            causal_mode=causal_mode,
-            decision_mode=decision_mode,
-            demotions=demotions,
-            supersedes=supersedes,
-            named_query=query if by_name else None,
-            repeatable_selection=repeatable_selection,
-        )
-        # Precision stages (goal recall-precision), each behind its own env
-        # valve and the identity while it is off: same-procedure schema
-        # duplicates give up their slot, then the quality gate decides what is
-        # delivered and what stays in the residual the recall map describes.
-        ranked, _collapsed = collapse_schema_duplicates(ranked)
-        self.last_query_relevance = QueryRelevance(
-            ranked, plan=plan, demotions=demotions, causal_mode=causal_mode,
-            corrections_by_superseded=supersedes[0],
-        )
-        limited, self.last_residual = apply_score_gate(
-            ranked,
-            max_results,
-            plan=plan,
-            demotions=demotions,
-            causal_mode=causal_mode,
-            corrections_by_superseded=supersedes[0],
-            relevance=self.last_query_relevance,
-        )
-        # Selection belongs before access and event writes: their result ids
-        # must describe the answer that the caller actually delivers. Share
-        # the gate's evidence so replacements obey the same qualification,
-        # including relevance inherited by present corrections.
-        if select_results is not None:
-            limited, self.last_residual = select_results(
-                limited, self.last_residual, max_results, self.last_query_relevance
+            # Precision stages (goal recall-precision), each behind its own env
+            # valve and the identity while it is off: same-procedure schema
+            # duplicates give up their slot, then the quality gate decides what is
+            # delivered and what stays in the residual the recall map describes.
+            if schema_dedup_enabled():
+                ranked = self._hydrate_results(
+                    ranked, plan, predicate=lambda r: r.node.level in ("concept", "schema"),
+                )
+            ranked, _collapsed = collapse_schema_duplicates(ranked)
+            self.last_query_relevance = QueryRelevance(
+                ranked, plan=plan, demotions=demotions, causal_mode=causal_mode,
+                corrections_by_superseded=supersedes[0],
             )
+            limited, residual = apply_score_gate(
+                ranked,
+                max_results,
+                plan=plan,
+                demotions=demotions,
+                causal_mode=causal_mode,
+                corrections_by_superseded=supersedes[0],
+                relevance=self.last_query_relevance,
+            )
+            # Selection belongs before access and event writes: their result ids
+            # must describe the answer that the caller actually delivers. Share
+            # the gate's evidence so replacements obey the same qualification,
+            # including relevance inherited by present corrections.
+            if select_results is not None:
+                prefix_len = min(len(residual), max_results)
+                hydrated = self._hydrate_results([*limited, *residual[:prefix_len]], plan)
+                limited = hydrated[:len(limited)]
+                residual = hydrated[len(limited):] + residual[prefix_len:]
+                limited, residual = select_results(
+                    limited, residual, max_results, self.last_query_relevance
+                )
+                limited = self._hydrate_results(limited, plan)
+            else:
+                limited = self._hydrate_results(limited, plan)
+            if residual and any(isinstance(result.node, RecallCandidateNode) for result in residual):
+                self.last_residual = _ResidualList(residual, self, plan)
+            else:
+                self.last_residual = residual
+        finally:
+            self._use_lightweight_candidates = previous_lightweight
         if not include_passages:
             return plan, limited
 
@@ -2091,15 +2185,91 @@ class MemoryRecallService:
         return self.feedback.apply(result, useful=useful, signal=signal, scope=scope)
 
     def _load_candidate_nodes(
-        self, ids: Iterable[str], plan: ScopePlan, shared_nodes: dict[str, Node] | None = None,
-    ) -> dict[str, Node]:
+        self, ids: Iterable[str], plan: ScopePlan, shared_nodes: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         if shared_nodes is not None:
             ids = (node_id for node_id in ids if node_id not in shared_nodes)
-        fetched = self.store.get_recall_nodes(ids, plan, include_embedding=self.include_candidate_embeddings)
+        if self._use_lightweight_candidates:
+            fetched: dict[str, Any] = self.store.get_recall_candidates(ids, plan)
+        else:
+            fetched = self.store.get_recall_nodes(
+                ids, plan, include_embedding=self.include_candidate_embeddings,
+            )
         if shared_nodes is None:
             return fetched
         shared_nodes.update(fetched)
         return shared_nodes
+
+    def _hydrate_results(
+        self,
+        results: list[RecallResult],
+        plan: ScopePlan,
+        *,
+        predicate: Callable[[RecallResult], bool] | None = None,
+    ) -> list[RecallResult]:
+        """Materialize full ``Node`` bodies for lightweight results in one batch."""
+        needed_ids = list(dict.fromkeys(
+            result.node_id
+            for result in results
+            if isinstance(result.node, RecallCandidateNode)
+            and (predicate is None or predicate(result))
+        ))
+        if not needed_ids:
+            return results
+        hydrated = self.store.get_recall_nodes(
+            needed_ids, plan, include_embedding=self.include_candidate_embeddings,
+        )
+        missing = [node_id for node_id in needed_ids if node_id not in hydrated]
+        if missing:
+            hydrated.update(
+                self.store.get_nodes(missing, include_embedding=self.include_candidate_embeddings)
+            )
+        resolved: list[RecallResult] = []
+        for result in results:
+            node = result.node
+            if isinstance(node, RecallCandidateNode) and (predicate is None or predicate(result)):
+                full_node = hydrated.get(node.id)
+                if full_node is None:
+                    full_node = Node(
+                        id=node.id,
+                        level=node.level,
+                        content=node.content,
+                        scope=node.scope,
+                        task=node.task,
+                        decayed=node.decayed,
+                        access_count=node.access_count,
+                        usefulness_score=node.usefulness_score,
+                        confidence=node.confidence,
+                        context=dict(node.context),
+                        provenance=dict(node.provenance),
+                        source_traces=list(node.source_traces),
+                    )
+                result = replace(result, node=full_node)
+            resolved.append(result)
+        return resolved
+
+    def _prepare_residual_for_map(self, results: list[RecallResult]) -> list[RecallResult]:
+        """Populate only context and journal-kind provenance keys needed by RecallMapBuilder."""
+        reader = getattr(self.store, "get_recall_map_metadata", None)
+        if reader is None:
+            return results
+        needed_ids = list(dict.fromkeys(
+            result.node_id for result in results if isinstance(result.node, RecallCandidateNode)
+        ))
+        if not needed_ids:
+            return results
+        metadata = reader(needed_ids)
+        prepared: list[RecallResult] = []
+        for result in results:
+            node = result.node
+            if isinstance(node, RecallCandidateNode):
+                entry = metadata.get(node.id)
+                if entry is not None:
+                    ctx, prov = entry
+                    node = replace(node, context=ctx, provenance=prov)
+                    result = replace(result, node=node)
+            prepared.append(result)
+        return prepared
 
     def _collect_bm25(
         self,
@@ -2533,10 +2703,17 @@ class MemoryRecallService:
         # Keep surviving identities in the reader's order without reloading
         # bodies already selected by another channel in this recall.
         identities = self.store.get_node_scopes(scores)
+        missing_ids = [
+            node_id for node_id in identities
+            if node_id not in candidates or (
+                isinstance(candidates[node_id].node, RecallCandidateNode)
+                and candidates[node_id].node.level == "concept"
+            )
+        ]
         missing = self.store.get_nodes(
-            (node_id for node_id in identities if node_id not in candidates),
+            missing_ids,
             include_embedding=self.include_candidate_embeddings,
-        )
+        ) if missing_ids else {}
         for node_id in identities:
             candidate = candidates.get(node_id)
             if candidate is None:
@@ -2544,6 +2721,8 @@ class MemoryRecallService:
                 if node is None:
                     continue
                 candidate = candidates[node_id] = _Candidate(node=node)
+            elif node_id in missing:
+                candidate.node = missing[node_id]
             candidate.trigger_score = max(candidate.trigger_score, scores[node_id])
             candidate.trigger_coverage = max(candidate.trigger_coverage, coverages[node_id])
 
@@ -2669,14 +2848,33 @@ class MemoryRecallService:
             reusable: dict[str, list[tuple[str, float]]] = {}
             for node_id in requested_set:
                 cached = node_observations.get(node_id)
-                if (
-                    cached is not None
-                    and (not source_only or cached.source_clean)
-                    and all(
-                        (src in requested_set) == in_frontier
-                        for src, in_frontier in cached.tied_incoming_in_frontier
-                    )
+                if cached is None or not all(
+                    (src in requested_set) == in_frontier
+                    for src, in_frontier in cached.tied_incoming_in_frontier
                 ):
+                    continue
+                if source_only:
+                    if cached.source_clean:
+                        reusable[node_id] = cached.neighbors
+                    elif cached.source_neighbors is not None:
+                        reusable[node_id] = cached.source_neighbors
+                    elif cached.source_edges is not None:
+                        projected: list[tuple[float, str, tuple[str, float]]] = []
+                        for edge in cached.source_edges:
+                            sw = source_relation_weight(edge.type, edge.weight, edge.metadata)
+                            if sw <= 0.0:
+                                continue
+                            source_edge = edge if sw == edge.weight else replace(edge, weight=sw)
+                            trav = _traversal(
+                                source_edge, node_id, causal_mode=causal_mode,
+                                decision_mode=decision_mode,
+                            )
+                            if trav is not None:
+                                projected.append((sw, edge.created_at, trav))
+                        projected.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                        cached.source_neighbors = [item[2] for item in projected]
+                        reusable[node_id] = cached.source_neighbors
+                else:
                     reusable[node_id] = cached.neighbors
 
             if len(reusable) == len(requested_set):
@@ -2693,20 +2891,36 @@ class MemoryRecallService:
                     for node_id in reusable
                 )
             )
-            query_ids = missing if partial_safe else node_ids
-            query_frontier = missing_set if partial_safe else requested_set
+            optimistic_source_partial = (
+                source_only and bool(reusable) and not partial_safe and len(missing) <= 400
+            )
+            query_ids = missing if (partial_safe or optimistic_source_partial) else node_ids
+            query_frontier = missing_set if (partial_safe or optimistic_source_partial) else requested_set
             connections = self.store.list_recall_connections(
                 query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
             )
+            if optimistic_source_partial and any(
+                len(edges) >= MAX_NEIGHBORS_PER_NODE for edges in connections.values()
+            ):
+                query_ids = node_ids
+                query_frontier = requested_set
+                optimistic_source_partial = False
+                connections = self.store.list_recall_connections(
+                    query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
+                )
             fetched: dict[str, list[tuple[str, float]]] = {node_id: [] for node_id in connections}
             batch_needs_projection = False
             for node_id, edges in connections.items():
                 node_needs_projection = False
+                node_has_file_evidence = False
                 for edge in edges:
-                    if not source_only and needs_source_projection(edge.type, edge.weight, edge.metadata):
-                        historical_edges = True
-                        batch_needs_projection = True
-                        node_needs_projection = True
+                    if not source_only:
+                        if edge.type == "related" and has_file_evidence(edge.metadata):
+                            node_has_file_evidence = True
+                        if needs_source_projection(edge.type, edge.weight, edge.metadata):
+                            historical_edges = True
+                            batch_needs_projection = True
+                            node_needs_projection = True
                     traversal = _traversal(
                         edge, node_id, causal_mode=causal_mode,
                         decision_mode=decision_mode,
@@ -2735,11 +2949,17 @@ class MemoryRecallService:
                             edge.target_id for edge in edges if edge.source_id == node_id
                         ),
                         tied_incoming_in_frontier=tuple(tied_incoming.items()),
+                        source_edges=(
+                            tuple(edges)
+                            if node_needs_projection and not node_has_file_evidence
+                            else None
+                        ),
                     )
 
-            neighbors = {**reusable, **fetched} if partial_safe else fetched
+            merged = partial_safe or optimistic_source_partial
+            neighbors = {**reusable, **fetched} if merged else fetched
             observations[key] = neighbors
-            if not source_only and not batch_needs_projection and not partial_safe:
+            if not source_only and not batch_needs_projection and not merged:
                 observations[(True, batch_ids)] = neighbors
             return neighbors
 
@@ -3668,7 +3888,9 @@ def _is_rejected_alternative_connection(connection: Connection) -> bool:
     )
 
 
-def _is_rejected_alternative_node(node: Node) -> bool:
+def _is_rejected_alternative_node(node: Node | RecallCandidateNode) -> bool:
+    if isinstance(node, RecallCandidateNode):
+        return node.is_rejected_alternative
     return bool(node.context.get("is_rejected_alternative"))
 
 
