@@ -786,7 +786,6 @@ class _PreparedAnchorVectors:
                     ids_list.insert(pos, prepared.ids[prep_idx])
                 ids = tuple(ids_list)
                 ins_pos = _np.asarray([pos for pos, _, _ in inserts], dtype=_np.intp)
-                ins_pos = _np.asarray([pos for pos, _, _ in inserts], dtype=_np.intp)
                 scope_map = (
                     self.by_scope if isinstance(self.by_scope, _IncrementalScopes)
                     else _IncrementalScopes.from_compact(self.by_scope, len(self.ids))
