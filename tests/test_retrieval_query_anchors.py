@@ -831,14 +831,15 @@ def test_empty_anchor_corpus_runs_no_anchor_scan(probe: dict[str, Any]) -> None:
     Pulling a corpus of zero BLOBs would be cheap, but doing it on every recall
     of a database that will never have anchors is the kind of cost only ever
     noticed in aggregate. With anchors, the scan happens once and the cache
-    serves the rest — until a new anchor moves the revision.
+    serves the rest, including same-store anchor inserts synced via committed
+    deltas without rescanning the corpus.
     """
 
     counts = probe["scan_counts"]
     assert counts["empty_corpus"] == 0
     assert counts["first_recall"] == 1
     assert counts["second_recall"] == 1
-    assert counts["after_new_anchor"] == 1
+    assert counts["after_new_anchor"] == 0
     assert counts["new_anchor_target_found"] is True
 
 
