@@ -66,6 +66,8 @@ from living_memory.query_anchors import (
 from living_memory.schema_dedup import collapse_schema_duplicates
 from living_memory.relations import is_semantic_relation, needs_source_projection
 from living_memory.scope import (
+    ALL_SCOPES,
+    GLOBAL_SCOPE,
     ScopePlan,
     ScopeResolver,
     normalize_scope,
@@ -73,6 +75,8 @@ from living_memory.scope import (
 )
 from living_memory.score_gate import QueryRelevance, REFERENCE_WEIGHTS, apply_score_gate, min_score_from_env, passes_gate
 from living_memory.storage import (
+    AnchorRefreshDelta,
+    AnchorRefreshRow,
     CHUNK_EMBEDDING_DTYPE,
     CHUNK_EMBEDDING_ITEMSIZE,
     MemoryStore,
@@ -377,6 +381,29 @@ class _AnchorTextIndex:
         scores.update((key, 1.0) for key in self.postings.get(exact, ()))
         return scores
 
+    def remove_ids(self, anchor_ids: Collection[str]) -> bool:
+        """Drop ``anchor_ids`` in O(K * avg_terms) without rescanning remaining rows."""
+        present = [anchor_id for anchor_id in anchor_ids if anchor_id in self.texts]
+        if not present:
+            return False
+        removed = set(present)
+        affected_keys: set[str] = set()
+        for anchor_id in present:
+            text = self.texts.pop(anchor_id)
+            self.term_counts.pop(anchor_id, None)
+            affected_keys.update(tokenize(text, evidence=True))
+            affected_keys.add("=" + " ".join(text.split()))
+        for key in affected_keys:
+            posting = self.postings.get(key)
+            if posting is None:
+                continue
+            filtered = [anchor_id for anchor_id in posting if anchor_id not in removed]
+            if filtered:
+                self.postings[key] = filtered
+            else:
+                del self.postings[key]
+        return True
+
 
 @dataclass
 class _AnchorTextCache:
@@ -438,8 +465,126 @@ class _AnchorTextCache:
         self.checked_scopes = scopes
         return [index for _, index in selected.values()]
 
+    def apply_refresh(self, delta: AnchorRefreshDelta) -> bool:
+        """Advance warm scope postings for a committed refresh. Returns True if all scopes emptied."""
+        if self.encoder != delta.encoder_id or not self.scoped_revisions or not delta.rows:
+            return self.empty_all is not None
+        ids_by_scope: dict[str, list[str]] = defaultdict(list)
+        for row in delta.rows:
+            ids_by_scope[row.scope].append(row.anchor_id)
+        all_checked_synced = True
+        for scope, anchor_ids in ids_by_scope.items():
+            pre_rev = delta.pre_scope_text_revisions.get(scope)
+            post_rev = delta.post_scope_text_revisions.get(scope)
+            expected_delta = pre_rev is not None and post_rev == pre_rev + len(anchor_ids)
+            entry = self.by_scope.get(scope)
+            if entry is not None:
+                cached_rev, index = entry
+                if expected_delta and cached_rev == pre_rev:
+                    index.remove_ids(anchor_ids)
+                    if index.texts:
+                        self.by_scope[scope] = (post_rev, index)
+                    else:
+                        self.by_scope.pop(scope, None)
+                        self.empty_scopes[scope] = post_rev
+                else:
+                    all_checked_synced = False
+            elif scope in self.empty_scopes or self.checked_scopes is None or scope in self.checked_scopes:
+                all_checked_synced = False
+        if (
+            all_checked_synced
+            and delta.pre_query_revision is not None
+            and delta.post_query_revision == delta.pre_query_revision + len(delta.rows)
+            and self.checked_at == (delta.pre_query_revision, 0)
+        ):
+            self.checked_at = (delta.post_query_revision, 0)
+            if (
+                self.checked_scopes is None
+                and not self.by_scope
+                and delta.pre_all_foreign_text_revision is not None
+                and delta.post_all_foreign_text_revision
+                == delta.pre_all_foreign_text_revision + len(delta.rows)
+            ):
+                self.empty_scopes.clear()
+                self.empty_all = delta.post_all_foreign_text_revision
+        return self.empty_all is not None
+
 
 _AnchorBlockKey = tuple[int, tuple[str | None, bool] | None]
+
+
+def _detect_layout_order_mode(
+    layout: Sequence[tuple[str, str]], rowids: Sequence[int],
+) -> str | None:
+    if len(layout) != len(rowids):
+        return None
+    if len(layout) <= 1:
+        return "scope_rowid"
+    scope_rowid_ok = True
+    rowid_ok = True
+    prev_scope = layout[0][1]
+    prev_rowid = rowids[0]
+    for (_anchor_id, scope), rowid in zip(layout[1:], rowids[1:]):
+        if scope_rowid_ok and (scope, rowid) < (prev_scope, prev_rowid):
+            scope_rowid_ok = False
+        if rowid_ok and rowid < prev_rowid:
+            rowid_ok = False
+        if not scope_rowid_ok and not rowid_ok:
+            return None
+        prev_scope = scope
+        prev_rowid = rowid
+    if scope_rowid_ok:
+        return "scope_rowid"
+    return "rowid" if rowid_ok else None
+
+
+def _merge_layout_rows(
+    layout: list[tuple[str, str]],
+    rowids: list[int],
+    entering: Sequence[AnchorRefreshRow],
+    order_mode: str,
+) -> tuple[list[tuple[str, str]], list[int]]:
+    if order_mode == "scope_rowid":
+        additions = sorted(entering, key=lambda row: (row.scope, row.rowid))
+    else:
+        additions = sorted(entering, key=lambda row: row.rowid)
+    merged_layout: list[tuple[str, str]] = []
+    merged_rowids: list[int] = []
+    i = 0
+    j = 0
+    n = len(layout)
+    m = len(additions)
+    if order_mode == "scope_rowid":
+        while i < n and j < m:
+            row = additions[j]
+            if (layout[i][1], rowids[i]) <= (row.scope, row.rowid):
+                merged_layout.append(layout[i])
+                merged_rowids.append(rowids[i])
+                i += 1
+            else:
+                merged_layout.append((row.anchor_id, row.scope))
+                merged_rowids.append(row.rowid)
+                j += 1
+    else:
+        while i < n and j < m:
+            row = additions[j]
+            if rowids[i] <= row.rowid:
+                merged_layout.append(layout[i])
+                merged_rowids.append(rowids[i])
+                i += 1
+            else:
+                merged_layout.append((row.anchor_id, row.scope))
+                merged_rowids.append(row.rowid)
+                j += 1
+    if i < n:
+        merged_layout.extend(layout[i:])
+        merged_rowids.extend(rowids[i:])
+    while j < m:
+        row = additions[j]
+        merged_layout.append((row.anchor_id, row.scope))
+        merged_rowids.append(row.rowid)
+        j += 1
+    return merged_layout, merged_rowids
 
 
 @dataclass(frozen=True, slots=True)
@@ -461,6 +606,8 @@ class _AnchorVectorCache:
     encoder_id: str | None = None
     layouts: dict[_AnchorBlockKey, list[tuple[str, str]]] = field(default_factory=dict)
     pending: dict[_AnchorBlockKey, set[str]] = field(default_factory=dict)
+    rowids: dict[_AnchorBlockKey, list[int]] = field(default_factory=dict)
+    order_modes: dict[_AnchorBlockKey, str | None] = field(default_factory=dict)
 
     def query_anchor_corpus(
         self, width: int, scopes: Sequence[str] | None = None, *, space: tuple[str | None, bool] | None = None,
@@ -484,7 +631,19 @@ class _AnchorVectorCache:
                     width, index_scopes=True,
                 )
             if key not in self.layouts:
-                self.layouts[key] = self.store.query_anchor_vector_layout(width, space=space)
+                raw_layout = self.store.query_anchor_vector_layout(
+                    width, space=space, include_rowid=True,
+                )
+                if raw_layout and len(raw_layout[0]) == 3:
+                    self.layouts[key] = [(anchor_id, scope) for anchor_id, scope, _rowid in raw_layout]
+                    self.rowids[key] = [int(rowid) for _anchor_id, _scope, rowid in raw_layout]
+                    self.order_modes[key] = _detect_layout_order_mode(
+                        self.layouts[key], self.rowids[key],
+                    )
+                else:
+                    self.layouts[key] = [(anchor_id, scope) for anchor_id, scope in raw_layout]
+                    self.rowids[key] = []
+                    self.order_modes[key] = "scope_rowid" if not raw_layout else None
                 self.pending[key] = {scope for _anchor_id, scope in self.layouts[key]}
             if corpus is None:
                 corpus = _PreparedAnchorVectors((), (), (), ())
@@ -498,6 +657,116 @@ class _AnchorVectorCache:
                 self.pending[key].difference_update(missing)
             self.by_width[key] = corpus
         return corpus
+
+    def with_refresh(
+        self, delta: AnchorRefreshDelta, *, new_revision: int,
+    ) -> _AnchorVectorCache | None:
+        """Apply a committed refresh delta in scan order, or return None to reload."""
+        new_by_width: dict[_AnchorBlockKey, _PreparedAnchorVectors] = {}
+        new_layouts: dict[_AnchorBlockKey, list[tuple[str, str]]] = {}
+        new_pending: dict[_AnchorBlockKey, set[str]] = {}
+        new_rowids: dict[_AnchorBlockKey, list[int]] = {}
+        new_order_modes: dict[_AnchorBlockKey, str | None] = {}
+
+        for key, layout in self.layouts.items():
+            width, space = key
+            corpus = self.by_width.get(key)
+            old_pending = self.pending.get(key, set())
+            old_rowids = self.rowids.get(key, [])
+            order_mode = self.order_modes.get(key)
+
+            leaving_ids: set[str] = set()
+            entering: list[AnchorRefreshRow] = []
+            if space is None:
+                for row in delta.rows:
+                    if row.old_dimensions == width:
+                        leaving_ids.add(row.anchor_id)
+                    if row.new_dimensions == width:
+                        entering.append(row)
+            else:
+                target_encoder, compatible = space
+                if not compatible:
+                    return None
+                if target_encoder == delta.encoder_id:
+                    for row in delta.rows:
+                        if row.new_dimensions == width:
+                            entering.append(row)
+                else:
+                    for row in delta.rows:
+                        if row.old_encoder_id == target_encoder and row.old_dimensions == width:
+                            leaving_ids.add(row.anchor_id)
+
+            if not leaving_ids and not entering:
+                new_layouts[key] = layout
+                new_pending[key] = set(old_pending)
+                if key in self.rowids:
+                    new_rowids[key] = old_rowids
+                if key in self.order_modes:
+                    new_order_modes[key] = order_mode
+                if corpus is not None:
+                    new_by_width[key] = corpus
+                continue
+
+            if entering and order_mode is None:
+                return None
+
+            if leaving_ids:
+                if old_rowids and len(old_rowids) == len(layout):
+                    kept_layout: list[tuple[str, str]] = []
+                    kept_rowids: list[int] = []
+                    for item, rowid in zip(layout, old_rowids):
+                        if item[0] not in leaving_ids:
+                            kept_layout.append(item)
+                            kept_rowids.append(rowid)
+                    updated_layout = kept_layout
+                    updated_rowids = kept_rowids
+                else:
+                    updated_layout = [item for item in layout if item[0] not in leaving_ids]
+                    updated_rowids = []
+                if corpus is not None:
+                    corpus = corpus.remove_ids(leaving_ids)
+            else:
+                updated_layout = layout
+                updated_rowids = old_rowids
+
+            if entering:
+                assert order_mode is not None
+                updated_layout, updated_rowids = _merge_layout_rows(
+                    updated_layout, updated_rowids, entering, order_mode,
+                )
+                updated_pending = {scope for _aid, scope in updated_layout} & old_pending
+                to_materialize = [row for row in entering if row.scope not in updated_pending]
+                if to_materialize:
+                    prepared = _prepare_anchor_vectors(
+                        (
+                            (row.anchor_id, row.scope, row.new_dimensions, row.blob)
+                            for row in to_materialize
+                        ),
+                        width,
+                        index_scopes=True,
+                    )
+                    if corpus is None:
+                        corpus = _PreparedAnchorVectors((), (), (), ())
+                    corpus = corpus.extend(prepared, updated_layout)
+            else:
+                updated_pending = {scope for _aid, scope in updated_layout} & old_pending
+
+            new_layouts[key] = updated_layout
+            new_pending[key] = updated_pending
+            new_rowids[key] = updated_rowids
+            new_order_modes[key] = order_mode
+            if corpus is not None:
+                new_by_width[key] = corpus
+
+        return replace(
+            self,
+            revision=new_revision,
+            by_width=new_by_width,
+            layouts=new_layouts,
+            pending=new_pending,
+            rowids=new_rowids,
+            order_modes=new_order_modes,
+        )
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.store, name)
@@ -722,16 +991,59 @@ class MemoryRecallService:
                         and (expected_width is None or len(vectors[text]) == expected_width)
                     ]
                     if updates:
+                        delta: list[AnchorRefreshDelta] = []
                         try:
                             persisted = self.store.refresh_query_anchor_embeddings(
-                                updates, encoder_id=encoder,
+                                updates, encoder_id=encoder, _delta=delta,
                             )
                         except Exception as error:
                             logging.getLogger(__name__).warning(
                                 "%s anchor persistence deferred for %d anchors (%s)",
                                 label, len(updates), type(error).__name__,
                             )
+                        else:
+                            if delta:
+                                self._apply_anchor_refresh_delta(delta[0])
         return vectors, persisted
+
+    def _apply_anchor_refresh_delta(self, delta: AnchorRefreshDelta) -> None:
+        """Synchronize warm anchor caches in O(K) when no external write intervened."""
+        count = len(delta.rows)
+        if not count:
+            return
+        unlabelled_count = sum(1 for row in delta.rows if row.old_encoder_id is None)
+        all_foreign_empty = False
+        if self._anchor_text_cache is not None and self._anchor_text_cache.encoder == delta.encoder_id:
+            all_foreign_empty = self._anchor_text_cache.apply_refresh(delta)
+        if self._unlabelled_vectors is not None:
+            if all_foreign_empty:
+                self._unlabelled_vectors = None
+            elif (
+                delta.pre_unlabelled_revision is not None
+                and delta.post_unlabelled_revision == delta.pre_unlabelled_revision + unlabelled_count
+                and self._unlabelled_vectors.revision == delta.pre_unlabelled_revision
+            ):
+                if unlabelled_count > 0:
+                    updated = self._unlabelled_vectors.with_refresh(
+                        delta, new_revision=delta.post_unlabelled_revision,
+                    )
+                    if updated is None or (updated.layouts and not any(updated.layouts.values())):
+                        self._unlabelled_vectors = None
+                    else:
+                        self._unlabelled_vectors = updated
+            elif unlabelled_count > 0:
+                self._unlabelled_vectors = None
+        if self._anchor_vectors is not None:
+            if (
+                delta.pre_query_revision is not None
+                and delta.post_query_revision == delta.pre_query_revision + count
+                and self._anchor_vectors.revision == delta.pre_query_revision
+            ):
+                self._anchor_vectors = self._anchor_vectors.with_refresh(
+                    delta, new_revision=delta.post_query_revision,
+                )
+            else:
+                self._anchor_vectors = None
 
     def prepare_anchor_history(
         self, query: _PreparedQuery, *, scope: str | None, ambient_context: dict[str, Any] | None,
@@ -1114,6 +1426,82 @@ class MemoryRecallService:
                 len(deferred_errors), len(selected), deferred_errors[0],
             )
 
+    def _current_encoder_id(self) -> str | None:
+        """Resolve the active encoder id without running a full query embed."""
+        probe = getattr(self.embedder, "encoder_id", None)
+        if callable(probe):
+            value = probe()
+            return str(value) if value else None
+        if isinstance(probe, str) and probe:
+            return probe
+        return None
+
+    def has_pending_anchors(
+        self,
+        *,
+        encoder_id: str | None = None,
+        guard: Callable[[], AbstractContextManager[Any]] = nullcontext,
+    ) -> bool:
+        """True if at least one live anchor still needs encoding in ``encoder_id``."""
+        with guard():
+            if not self.store.has_live_query_anchors():
+                return False
+        resolved = encoder_id or self._current_encoder_id()
+        if not resolved:
+            return False
+        with guard():
+            plan = ScopePlan(GLOBAL_SCOPE, (GLOBAL_SCOPE, ALL_SCOPES))
+            return bool(self._list_pending_anchors(plan, resolved, None, limit=1))
+
+    def has_remaining_foreign_anchors(
+        self,
+        encoder_id: str | None = None,
+        *,
+        guard: Callable[[], AbstractContextManager[Any]] = nullcontext,
+    ) -> bool:
+        """O(1) in-memory check for foreign anchors still present in the warm text cache."""
+        with guard():
+            cache = self._anchor_text_cache
+            if cache is None or not cache.by_scope:
+                return False
+            if encoder_id is not None and cache.encoder != encoder_id:
+                return False
+            return True
+
+    def drain_pending_anchor_batch(
+        self,
+        *,
+        encoder_id: str | None = None,
+        guard: Callable[[], AbstractContextManager[Any]] = nullcontext,
+        limit: int | None = None,
+    ) -> str:
+        """Drain one unrestricted batch for a background worker: ``'more'``, ``'done'``, or ``'stalled'``."""
+        resolved = encoder_id or self._current_encoder_id()
+        batch_limit = LAZY_ANCHOR_LIMIT if limit is None else int(limit)
+        if not resolved or batch_limit <= 0:
+            return "done"
+        plan = ScopePlan(GLOBAL_SCOPE, (GLOBAL_SCOPE, ALL_SCOPES))
+        scopes = plan.search_scopes
+        cursor_key = (resolved, scopes)
+        with guard():
+            after = self._pending_anchor_positions.get(cursor_key)
+            pending = self._list_pending_anchors(plan, resolved, after, limit=batch_limit)
+            if not pending:
+                self._pending_anchor_positions.pop(cursor_key, None)
+                return "done"
+            self._pending_anchor_positions[cursor_key] = pending[-1][0]
+            self._pending_anchor_positions.move_to_end(cursor_key)
+            if len(self._pending_anchor_positions) > LAZY_CHUNK_PLAN_LIMIT:
+                self._pending_anchor_positions.popitem(last=False)
+        _vectors, persisted = self._encode_anchor_batch(
+            pending,
+            resolved,
+            guard=guard,
+            persist=True,
+            label="background",
+        )
+        return "more" if persisted else "stalled"
+
     def refresh_pending_anchors(
         self, *, scope: str | None = None,
         encoder_id: str | None = None,
@@ -1199,8 +1587,19 @@ class MemoryRecallService:
                 self._complete_anchor_plans.move_to_end(scopes)
                 if len(self._complete_anchor_plans) > LAZY_CHUNK_PLAN_LIMIT:
                     self._complete_anchor_plans.popitem(last=False)
-                if not plan.restricted and self._unlabelled_vectors is not None:
-                    self._unlabelled_vectors = None
+                if not plan.restricted:
+                    if self._unlabelled_vectors is not None:
+                        self._unlabelled_vectors = None
+                    if (
+                        self._anchor_text_cache is not None
+                        and self._anchor_text_cache.encoder == encoder_id
+                        and self._anchor_text_cache.scoped_revisions
+                    ):
+                        self._anchor_text_cache.by_scope.clear()
+                        self._anchor_text_cache.empty_scopes.clear()
+                        self._anchor_text_cache.empty_all = identity[0]
+                        self._anchor_text_cache.checked_at = None
+                        self._anchor_text_cache.checked_scopes = None
             return pending
 
     def _pending_plan_identity(self, plan: ScopePlan) -> tuple[int, ...] | None:

@@ -108,6 +108,9 @@ class AutoConsolidationScheduler:
         pending_transaction: Callable[[], AbstractContextManager[None]] = nullcontext,
         retry_delays: Iterable[float] = DEFAULT_RETRY_DELAYS,
         clock: Callable[[], float] = time.monotonic,
+        drain_anchors: Callable[[], str] | None = None,
+        anchor_handoff_seconds: float = 0.01,
+        max_anchor_stalls: int = 2,
     ) -> None:
         self._run_pass = run_pass
         self._load_pending = load_pending
@@ -117,6 +120,9 @@ class AutoConsolidationScheduler:
         self._persist_guard = persist_guard if persist_guard is not None else threading.RLock()
         self._retry_delays = tuple(float(delay) for delay in retry_delays)
         self._clock = clock
+        self._drain_anchors = drain_anchors
+        self._anchor_handoff_seconds = max(0.0, float(anchor_handoff_seconds))
+        self._max_anchor_stalls = max(1, int(max_anchor_stalls))
         self._cond = threading.Condition()
         # Accepted readiness and unsaved request time; insertion order is FIFO.
         self._queue: dict[str, _QueuedPass] = {}
@@ -129,6 +135,13 @@ class AutoConsolidationScheduler:
         self._running: str | None = None
         self._last: dict[str, dict[str, Any]] = {}
         self._passes_completed = 0
+        self._anchor_drain_needed = False
+        self._anchor_drain_running = False
+        self._anchor_drain_generation = 0
+        self._anchor_drain_next_at: float | None = None
+        self._anchor_drain_batches = 0
+        self._anchor_drain_stalls = 0
+        self._anchor_drain_last_outcome: str | None = None
         self._thread: threading.Thread | None = None
         self._closed = False
 
@@ -247,6 +260,22 @@ class AutoConsolidationScheduler:
                 return []
         return scopes
 
+    def request_anchor_drain(self) -> bool:
+        """Wake the shared worker to drain pending query anchors until exhausted."""
+
+        if self._drain_anchors is None:
+            return False
+        with self._cond:
+            if self._closed:
+                return False
+            self._anchor_drain_generation += 1
+            self._anchor_drain_needed = True
+            self._anchor_drain_stalls = 0
+            self._anchor_drain_next_at = None
+            started = self._ensure_worker()
+            self._cond.notify_all()
+            return started
+
     # -- observation -----------------------------------------------------
 
     def status(self) -> dict[str, Any]:
@@ -259,10 +288,32 @@ class AutoConsolidationScheduler:
                 "last": {scope: dict(entry) for scope, entry in self._last.items()},
             }
 
+    def anchor_drain_status(self) -> dict[str, Any]:
+        with self._cond:
+            return {
+                "running": self._anchor_drain_running,
+                "needed": self._anchor_drain_needed,
+                "batches_completed": self._anchor_drain_batches,
+                "last_outcome": self._anchor_drain_last_outcome,
+            }
+
     def last_result(self, scope: str) -> dict[str, Any] | None:
         with self._cond:
             entry = self._last.get(scope)
             return dict(entry) if entry is not None else None
+
+    def wait_anchor_drain_idle(self, timeout: float | None = None) -> bool:
+        """Block until background anchor draining is quiescent."""
+
+        deadline = None if timeout is None else self._clock() + timeout
+        with self._cond:
+            while True:
+                if not self._anchor_drain_running and not self._anchor_drain_needed:
+                    return True
+                remaining = None if deadline is None else deadline - self._clock()
+                if remaining is not None and remaining <= 0:
+                    return False
+                self._cond.wait(timeout=remaining if remaining is not None else 1.0)
 
     def wait_idle(self, timeout: float | None = None, *, include_retries: bool = False) -> bool:
         """Block until no pass runs and no request or snapshot awaits work.
@@ -327,8 +378,8 @@ class AutoConsolidationScheduler:
         self._thread = thread
         return True
 
-    def _next_scope(self) -> str | None:
-        """Pop the first ready scope, waiting for one; None once closed."""
+    def _next_work(self) -> tuple[str, Any] | None:
+        """Return the next ready consolidation scope or anchor-drain batch; None once closed."""
 
         with self._cond:
             while not self._closed:
@@ -339,19 +390,42 @@ class AutoConsolidationScheduler:
                         # it starts, even if their coalesced save failed.
                         del self._queue[scope]
                         self._running = scope
-                        return scope
-                wake = min(
-                    (queued.ready_at for queued in self._queue.values() if queued.ready_at is not None),
-                    default=None,
-                )
+                        return ("consolidate", scope)
+                if self._anchor_drain_needed and self._drain_anchors is not None:
+                    if self._anchor_drain_next_at is None or self._anchor_drain_next_at <= now:
+                        self._anchor_drain_running = True
+                        return ("anchors", self._anchor_drain_generation)
+                wake_times = [
+                    queued.ready_at for queued in self._queue.values() if queued.ready_at is not None
+                ]
+                if (
+                    self._anchor_drain_needed
+                    and self._drain_anchors is not None
+                    and self._anchor_drain_next_at is not None
+                ):
+                    wake_times.append(self._anchor_drain_next_at)
+                wake = min(wake_times, default=None)
                 self._cond.wait(timeout=None if wake is None else max(0.0, wake - now))
             return None
 
     def _work(self) -> None:
         while True:
-            scope = self._next_scope()
-            if scope is None:
+            item = self._next_work()
+            if item is None:
                 return
+            kind, payload = item
+            if kind == "anchors":
+                assert self._drain_anchors is not None
+                try:
+                    outcome = self._drain_anchors()
+                except Exception:
+                    if not self._closed:
+                        _LOG.warning("background query-anchor refresh failed", exc_info=True)
+                    self._finish_anchor_batch("error", payload)
+                else:
+                    self._finish_anchor_batch(outcome, payload)
+                continue
+            scope = payload
             started = self._clock()
             started_at = _utc_now()
             try:
@@ -361,6 +435,38 @@ class AutoConsolidationScheduler:
                 self._finish_failed(scope, exc, started, started_at)
             else:
                 self._finish_ok(scope, summary, started, started_at)
+
+    def _finish_anchor_batch(self, outcome: str, generation: int) -> None:
+        with self._cond:
+            self._anchor_drain_running = False
+            self._anchor_drain_last_outcome = outcome
+            if outcome == "more":
+                self._anchor_drain_batches += 1
+                self._anchor_drain_stalls = 0
+                self._anchor_drain_next_at = (
+                    self._clock() + self._anchor_handoff_seconds
+                    if self._anchor_handoff_seconds > 0.0
+                    else None
+                )
+            elif outcome == "stalled":
+                self._anchor_drain_stalls += 1
+                if (
+                    self._anchor_drain_stalls >= self._max_anchor_stalls
+                    and self._anchor_drain_generation == generation
+                ):
+                    self._anchor_drain_needed = False
+                    self._anchor_drain_next_at = None
+                else:
+                    self._anchor_drain_next_at = (
+                        self._clock() + self._anchor_handoff_seconds
+                        if self._anchor_handoff_seconds > 0.0
+                        else None
+                    )
+            else:
+                if self._anchor_drain_generation == generation:
+                    self._anchor_drain_needed = False
+                self._anchor_drain_next_at = None
+            self._cond.notify_all()
 
     def _finish_ok(
         self, scope: str, summary: dict[str, Any], started: float, started_at: str

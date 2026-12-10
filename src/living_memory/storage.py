@@ -1097,6 +1097,35 @@ class QueryAnchorLink:
     decayed: bool
 
 
+@dataclass(frozen=True, slots=True)
+class AnchorRefreshRow:
+    """Committed row transition produced by :meth:`MemoryStore.refresh_query_anchor_embeddings`."""
+
+    anchor_id: str
+    rowid: int
+    scope: str
+    old_encoder_id: str | None
+    old_dimensions: int
+    new_dimensions: int
+    blob: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class AnchorRefreshDelta:
+    """Exact committed revision delta for in-place synchronization of warm anchor caches."""
+
+    encoder_id: str
+    rows: tuple[AnchorRefreshRow, ...]
+    pre_query_revision: int | None
+    post_query_revision: int | None
+    pre_unlabelled_revision: int | None
+    post_unlabelled_revision: int | None
+    pre_all_foreign_text_revision: int | None
+    post_all_foreign_text_revision: int | None
+    pre_scope_text_revisions: dict[str, int]
+    post_scope_text_revisions: dict[str, int]
+
+
 @dataclass(frozen=True)
 class RecallAttestation:
     """One graded submission of session evidence against one recall event.
@@ -6170,6 +6199,7 @@ class MemoryStore:
         *,
         encoder_id: str,
         now: str | None = None,
+        _delta: list[AnchorRefreshDelta] | None = None,
     ) -> set[str]:
         """Persist refreshed vectors for active, unchanged foreign/unlabelled anchors."""
         if not updates or not encoder_id or not self._anchor_tables_present() or not self._anchor_has_encoder():
@@ -6187,7 +6217,45 @@ class MemoryStore:
         if not prepared:
             return set()
         updated: set[str] = set()
+        capture_delta = _delta is not None and not self._conn.in_transaction
+        applied_rows: list[AnchorRefreshRow] = []
+        pre_query_rev: int | None = None
+        post_query_rev: int | None = None
+        pre_unlabelled_rev: int | None = None
+        post_unlabelled_rev: int | None = None
+        pre_all_foreign_rev: int | None = None
+        post_all_foreign_rev: int | None = None
+        pre_scope_revs: dict[str, int] = {}
+        post_scope_revs: dict[str, int] = {}
         with self.transaction(immediate=True):
+            existing: dict[str, tuple[int, str, str | None, int]] = {}
+            has_scoped = False
+            if capture_delta:
+                candidate_ids = list(dict.fromkeys(item[0] for item in prepared))
+                step = self._variable_batch_size()
+                for offset in range(0, len(candidate_ids), step):
+                    chunk = candidate_ids[offset:offset + step]
+                    placeholders = ",".join("?" for _ in chunk)
+                    for row in self._conn.execute(
+                        f"SELECT id, rowid, scope, encoder_id, dimensions FROM {QUERY_ANCHOR_TABLE} "
+                        f"WHERE id IN ({placeholders}) AND decayed = 0",
+                        chunk,
+                    ):
+                        existing[str(row[0])] = (
+                            int(row[1]),
+                            str(row[2]),
+                            None if row[3] is None else str(row[3]),
+                            int(row[4]),
+                        )
+                pre_query_rev = self.query_anchor_revision()
+                pre_unlabelled_rev = self.unlabelled_anchor_vector_revision()
+                has_scoped = self.has_scoped_anchor_text_revisions()
+                if has_scoped:
+                    pre_all_foreign_rev = self.foreign_anchor_text_revision(encoder)
+                    for candidate_scope in {meta[1] for meta in existing.values()}:
+                        pre_scope_revs[candidate_scope] = self.foreign_anchor_text_revision(
+                            encoder, candidate_scope,
+                        )
             for anchor_id, expected_query, dimensions, blob in prepared:
                 cursor = self._conn.execute(
                     f"""
@@ -6200,16 +6268,67 @@ class MemoryStore:
                 )
                 if cursor.rowcount > 0:
                     updated.add(anchor_id)
+                    if capture_delta:
+                        meta = existing.get(anchor_id)
+                        if meta is not None:
+                            applied_rows.append(
+                                AnchorRefreshRow(
+                                    anchor_id=anchor_id,
+                                    rowid=meta[0],
+                                    scope=meta[1],
+                                    old_encoder_id=meta[2],
+                                    old_dimensions=meta[3],
+                                    new_dimensions=dimensions,
+                                    blob=blob,
+                                )
+                            )
+            if capture_delta and applied_rows:
+                post_query_rev = self.query_anchor_revision()
+                post_unlabelled_rev = self.unlabelled_anchor_vector_revision()
+                if has_scoped:
+                    post_all_foreign_rev = self.foreign_anchor_text_revision(encoder)
+                    for affected_scope in {row.scope for row in applied_rows}:
+                        post_scope_revs[affected_scope] = self.foreign_anchor_text_revision(
+                            encoder, affected_scope,
+                        )
+        if capture_delta and applied_rows and _delta is not None:
+            _delta.append(
+                AnchorRefreshDelta(
+                    encoder_id=encoder,
+                    rows=tuple(applied_rows),
+                    pre_query_revision=pre_query_rev,
+                    post_query_revision=post_query_rev,
+                    pre_unlabelled_revision=pre_unlabelled_rev,
+                    post_unlabelled_revision=post_unlabelled_rev,
+                    pre_all_foreign_text_revision=pre_all_foreign_rev,
+                    post_all_foreign_text_revision=post_all_foreign_rev,
+                    pre_scope_text_revisions=pre_scope_revs,
+                    post_scope_text_revisions=post_scope_revs,
+                )
+            )
         return updated
 
     def query_anchor_vector_layout(
-        self, dimensions: int, *, space: tuple[str | None, bool] | None = None,
-    ) -> list[tuple[str, str]]:
+        self,
+        dimensions: int,
+        *,
+        space: tuple[str | None, bool] | None = None,
+        include_rowid: bool = False,
+    ) -> list[tuple[str, str]] | list[tuple[str, str, int]]:
         """Live ids and scopes in vector scan order, without reading BLOBs."""
 
         if not self._anchor_tables_present():
             return []
         condition, params = self._anchor_space_filter(space)
+        if include_rowid:
+            return [
+                (str(row[0]), str(row[1]), int(row[2]))
+                for row in self._conn.execute(
+                    f"SELECT id, scope, rowid FROM {QUERY_ANCHOR_TABLE} "
+                    "WHERE decayed = 0 AND dimensions = ?" + condition,
+                    (int(dimensions), *params),
+                )
+            ]
         return [
             (str(row[0]), str(row[1]))
             for row in self._conn.execute(

@@ -77,6 +77,7 @@ def retrieval_context_prompt(
     agent: str | None = None,
     ambient_context: dict[str, Any] | None = None,
     repair_pending: bool = True,
+    refresh_anchor_backlog: bool = True,
     recall_service: MemoryRecallService | None = None,
     guard: Callable[[], AbstractContextManager[Any]] = nullcontext,
 ) -> str:
@@ -91,7 +92,8 @@ def retrieval_context_prompt(
         prepared = task if isinstance(task, _PreparedQuery) else service.prepare_query(query)
         if repair_pending:
             service.refresh_pending_chunks(query=prepared, scope=scope, ambient_context=ambient, guard=guard)
-            service.refresh_pending_anchors(query=prepared, scope=scope, ambient_context=ambient, guard=guard)
+            if refresh_anchor_backlog:
+                service.refresh_pending_anchors(query=prepared, scope=scope, ambient_context=ambient, guard=guard)
         task = service.prepare_anchor_history(
             prepared, scope=scope, ambient_context=ambient, guard=guard,
             repair_pending=repair_pending,
