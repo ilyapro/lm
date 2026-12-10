@@ -14,7 +14,7 @@ Storage owns the additive anchor tables and transactional edge migration hooks.
 from __future__ import annotations
 
 from array import array
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from heapq import nsmallest
@@ -487,6 +487,8 @@ class _PreparedAnchorVectors:
     ) -> _PreparedAnchorVectors:
         """Merge prepared rows once, keeping the width's original scan order."""
 
+        if not prepared.ids:
+            return self
         available = set(self.ids) | set(prepared.ids)
         rows = [(anchor_id, scope) for anchor_id, scope in layout if anchor_id in available]
         ids = tuple(anchor_id for anchor_id, _scope in rows)
@@ -521,6 +523,46 @@ class _PreparedAnchorVectors:
             ids, tuple(matrix), tuple(norms), (),
             {scope: tuple(indices) for scope, indices in by_scope.items()},
         )
+
+    def remove_ids(self, removed_ids: Collection[str]) -> _PreparedAnchorVectors:
+        """Drop rows in ``removed_ids`` while preserving exact relative scan order."""
+
+        if not self.ids or not removed_ids:
+            return self
+        removed = removed_ids if isinstance(removed_ids, (set, frozenset)) else set(removed_ids)
+        removed_positions = [index for index, anchor_id in enumerate(self.ids) if anchor_id in removed]
+        if not removed_positions:
+            return self
+        if len(removed_positions) == len(self.ids):
+            return _PreparedAnchorVectors((), (), (), ())
+        if _np is not None:
+            mask = _np.ones(len(self.ids), dtype=bool)
+            mask[removed_positions] = False
+            new_pos = _np.cumsum(mask, dtype=_np.intp) - 1
+            by_scope: dict[str, Any] = {}
+            for scope, indices in self.by_scope.items():
+                kept = indices[mask[indices]]
+                if kept.size:
+                    by_scope[scope] = new_pos[kept]
+            ids = tuple(anchor_id for anchor_id in self.ids if anchor_id not in removed)
+            return _PreparedAnchorVectors(
+                ids,
+                self.matrix[mask],
+                self.safe_norms[mask],
+                self.nonzero[mask],
+                by_scope,
+            )
+        keep_positions = [index for index, anchor_id in enumerate(self.ids) if anchor_id not in removed]
+        old_to_new = {old: new for new, old in enumerate(keep_positions)}
+        ids = tuple(self.ids[index] for index in keep_positions)
+        matrix = tuple(self.matrix[index] for index in keep_positions)
+        norms = tuple(self.safe_norms[index] for index in keep_positions)
+        by_scope = {}
+        for scope, indices in self.by_scope.items():
+            remapped = tuple(old_to_new[index] for index in indices if index in old_to_new)
+            if remapped:
+                by_scope[scope] = remapped
+        return _PreparedAnchorVectors(ids, matrix, norms, (), by_scope)
 
     def select(self, scopes: Sequence[str] | None) -> Any:
         """Select query scopes in plan order, using a view when contiguous.

@@ -75,6 +75,7 @@ from living_memory.resources import (
     project_concepts,
     recent_interactions,
 )
+from living_memory import retrieval as retrieval_module
 from living_memory.retrieval import MemoryRecallService, RecallResult
 from living_memory.scope import ScopePlan, normalize_scope, resolve_scope
 from living_memory.score_gate import QueryRelevance
@@ -1043,11 +1044,16 @@ def _register_tools(
     # which only holds if the thing remembering the structure outlives a call.
     recall_map_builder = RecallMapBuilder(store)
     consolidation_service = ConsolidationService(store)
-    scheduler = _build_auto_consolidation(store, runtime_lock, consolidation_service)
+    scheduler = _build_auto_consolidation(
+        store, runtime_lock, consolidation_service, recall_service=recall_service,
+    )
     _attach(mcp, "auto_consolidation", scheduler)
     auto_consolidation = scheduler if _auto_consolidate_policy() != "off" else None
     if auto_consolidation is not None:
         auto_consolidation.resume()
+    background_anchor_refresh = _background_anchor_refresh_enabled()
+    if background_anchor_refresh and recall_service.has_pending_anchors(guard=lambda: runtime_lock):
+        scheduler.request_anchor_drain()
     # Read once per server, like every description: the experiment switches
     # arms by restarting a sandbox server with LM_EXPLICIT_FEEDBACK_PROMPT.
     prompt_arm = _explicit_feedback_prompt_arm()
@@ -1359,13 +1365,18 @@ def _register_tools(
             recall_service.refresh_pending_chunks(
                 query=prepared_query, scope=scope, ambient_context=ambient_context, guard=lambda: runtime_lock,
             )
-            recall_service.refresh_pending_anchors(
-                query=prepared_query, scope=scope, ambient_context=ambient_context, guard=lambda: runtime_lock,
-            )
         prepared_query = recall_service.prepare_anchor_history(
             prepared_query, scope=scope, ambient_context=ambient_context, depth=depth, guard=lambda: runtime_lock,
             repair_pending=True,
         )
+        if (
+            background_anchor_refresh
+            and prepared_query.encoder_id
+            and recall_service.has_remaining_foreign_anchors(
+                prepared_query.encoder_id, guard=lambda: runtime_lock,
+            )
+        ):
+            scheduler.request_anchor_drain()
 
         def form_response(
             feedback_preparation: Mapping[tuple[str, str], Sequence[float]] | None,
@@ -1872,7 +1883,7 @@ def _register_prompts(
     ) -> str:
         """Return a formatted active memory context block."""
 
-        return retrieval_context_prompt(
+        result = retrieval_context_prompt(
             store,
             task=task,
             scope=scope,
@@ -1882,9 +1893,19 @@ def _register_prompts(
             retrieval_policy=retrieval_policy,
             agent=agent,
             ambient_context=ambient_context,
+            refresh_anchor_backlog=False,
             recall_service=recall_service,
             guard=lambda: runtime_lock,
         )
+        if (
+            task.strip()
+            and _background_anchor_refresh_enabled()
+            and recall_service.has_remaining_foreign_anchors(guard=lambda: runtime_lock)
+        ):
+            scheduler = getattr(mcp, "auto_consolidation", None)
+            if scheduler is not None:
+                scheduler.request_anchor_drain()
+        return result
 
 
 _ADAPTIVE_MIN_WRITES = 5
@@ -1908,6 +1929,12 @@ def _adaptive_trigger_step(write_count: int) -> int | None:
 
 def _auto_consolidate_policy() -> str:
     return os.environ.get("LM_AUTO_CONSOLIDATE_POLICY", "fixed").strip().lower()
+
+
+def _background_anchor_refresh_enabled() -> bool:
+    """Read ``LM_BACKGROUND_ANCHOR_REFRESH``: default on, ``"0"`` disables server drain."""
+
+    return os.environ.get("LM_BACKGROUND_ANCHOR_REFRESH", "").strip() != "0"
 
 
 def _recall_map_enabled() -> bool:
@@ -2197,16 +2224,24 @@ def _consolidation_step(runtime_lock: Any) -> Iterator[None]:
     _time.sleep(_AUTO_CONSOLIDATION_STEP_HANDOFF_SECONDS)
 
 
+_BACKGROUND_ANCHOR_BATCH_LIMIT = 16
+_BACKGROUND_ANCHOR_STEP_HANDOFF_SECONDS = 0.01
+
+
 def _build_auto_consolidation(
     store: MemoryStore,
     runtime_lock: Any,
     consolidation_service: ConsolidationService,
+    *,
+    recall_service: MemoryRecallService | None = None,
 ) -> AutoConsolidationScheduler:
     """One background worker per server, stepping under ``runtime_lock``.
 
     The pass takes the lock one short step at a time (see ``guard`` on
     ``memory_consolidate``), so recall, lookup and other clients' writes are
-    served between its steps instead of after it.
+    served between its steps instead of after it. The same worker also drains
+    pending query-anchor embeddings in bounded batches with encoding outside
+    ``runtime_lock`` and zero idle I/O once exhausted.
     """
 
     def run_pass(scope: str) -> dict[str, Any]:
@@ -2225,12 +2260,23 @@ def _build_auto_consolidation(
     def save_pending(raw: str) -> None:
         store.set_kv(AUTO_CONSOLIDATION_PENDING_KV_KEY, raw)
 
+    drain_anchors = None
+    if recall_service is not None:
+        def drain_anchors() -> str:
+            batch_limit = min(_BACKGROUND_ANCHOR_BATCH_LIMIT, retrieval_module.LAZY_ANCHOR_LIMIT)
+            return recall_service.drain_pending_anchor_batch(
+                guard=lambda: runtime_lock,
+                limit=batch_limit,
+            )
+
     return AutoConsolidationScheduler(
         run_pass,
         load_pending=load_pending,
         save_pending=save_pending,
         persist_guard=runtime_lock,
         pending_transaction=lambda: store.transaction(immediate=True),
+        drain_anchors=drain_anchors,
+        anchor_handoff_seconds=_BACKGROUND_ANCHOR_STEP_HANDOFF_SECONDS,
     )
 
 
