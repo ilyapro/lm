@@ -19,12 +19,14 @@ import pytest
 
 from living_memory import replay
 from living_memory.chunking import TextChunk, chunk_text, count_tokens
+from living_memory.consolidation import memory_consolidate
 from living_memory.embeddings import LocalEmbeddingModel
 from living_memory.health_audit import ReadOnlyAuditStore
 from living_memory.retrieval import MemoryRecallService
 from living_memory.storage import (
     CHUNK_EMBEDDING_DTYPE,
     CHUNK_EMBEDDING_TABLE,
+    CONSOLIDATION_EMBEDDING_TABLE,
     SCHEMA_VERSION,
     MemoryStore,
     pack_chunk_embedding,
@@ -525,20 +527,339 @@ def test_unchunkable_content_is_not_reported_as_pending_forever(store: MemorySto
     assert blank.id not in {node.id for node in store.list_unchunked_nodes()}
 
 
-def test_soft_deleted_nodes_keep_their_rows_but_leave_the_scan(store: MemoryStore) -> None:
-    """Nothing hard-deletes chunks, so liveness has to come from the parent."""
+def _revision_snapshot(store: MemoryStore, scope: str) -> tuple[int | None, tuple[int, ...] | None, dict[str, int] | None, int | None]:
+    return (
+        store.pending_chunk_revision(),
+        store.pending_scope_revisions([scope]),
+        store.chunk_corpus_revisions([scope]),
+        store.recall_map_revision(),
+    )
+
+
+def _consolidation_row_count(store: MemoryStore, node_id: str | None = None) -> int:
+    if node_id is None:
+        return int(store.connection.execute(f"SELECT COUNT(*) FROM {CONSOLIDATION_EMBEDDING_TABLE}").fetchone()[0])
+    return int(
+        store.connection.execute(
+            f"SELECT COUNT(*) FROM {CONSOLIDATION_EMBEDDING_TABLE} WHERE node_id = ?",
+            (node_id,),
+        ).fetchone()[0]
+    )
+
+
+def test_soft_delete_drops_derived_embeddings_and_preserves_history(store: MemoryStore) -> None:
+    """soft_delete_node drops chunk and consolidation vectors atomically while keeping node data."""
 
     embed, _calls = stub_embedder(4)
     store.set_chunk_embedder(embed)
-    node = store.create_node(level="concept", content=LONG_CONTENT, embedding=[0.1] * 4)
-    written = store.count_node_chunks(node.id)
+    node = store.create_node(
+        level="concept",
+        content=LONG_CONTENT,
+        embedding=[0.1] * 4,
+        context={"scope": "project:cleanup", "task": "keep-context"},
+        provenance={"origin": "unit-test"},
+    )
+    store.put_consolidation_embeddings([(node, [0.1, 0.2, 0.3, 0.4])], "hash:4")
+    assert store.count_node_chunks(node.id) > 1
+    assert _consolidation_row_count(store, node.id) == 1
 
-    store.soft_delete_node(node.id, reason="test")
+    before_pending, before_scope_pending, before_chunks, before_map = _revision_snapshot(
+        store, "project:cleanup"
+    )
+    deleted = store.soft_delete_node(node.id, reason="test-cleanup")
 
-    assert store.count_node_chunks(node.id) == written
+    assert deleted.decayed is True
+    assert deleted.decay_reason == "test-cleanup"
+    assert deleted.content == LONG_CONTENT
+    assert deleted.context["task"] == "keep-context"
+    assert deleted.provenance["origin"] == "unit-test"
+    assert store.count_node_chunks(node.id) == 0
+    assert _consolidation_row_count(store, node.id) == 0
     assert list(store.iter_chunk_embedding_rows()) == []
+    assert list(store.iter_chunk_embedding_rows(include_decayed=True)) == []
     assert store.chunk_embedding_dimensions() == ()
-    assert len(list(store.iter_chunk_embedding_rows(include_decayed=True))) == written
+
+    # chunk_corpus_membership advances live revisions exactly once; chunk_corpus_delete
+    # must not double-bump when removing rows of the now-decayed node.
+    after_pending, after_scope_pending, after_chunks, after_map = _revision_snapshot(
+        store, "project:cleanup"
+    )
+    assert after_pending == before_pending + 1
+    assert after_scope_pending == (before_scope_pending[0] + 1,)
+    assert after_chunks["project:cleanup"] == before_chunks["project:cleanup"] + 1
+    assert after_map == before_map + 1
+
+
+def test_duplicate_content_retirement_drops_retired_derived_embeddings(store: MemoryStore) -> None:
+    """Exact-copy retirement clears derived embeddings only for the retired peer."""
+
+    embed, _calls = stub_embedder(4)
+    store.set_chunk_embedder(embed)
+    first = store.create_node(
+        level="trace",
+        content=LONG_CONTENT,
+        embedding=[0.1] * 4,
+        context={"scope": "project:dedup"},
+    )
+    store.put_consolidation_embeddings([(first, [0.1, 0.2, 0.3, 0.4])], "hash:4")
+    first_chunks = store.count_node_chunks(first.id)
+    assert first_chunks > 1
+    assert _consolidation_row_count(store, first.id) == 1
+
+    second = store.create_node(
+        level="trace",
+        content=LONG_CONTENT,
+        embedding=[0.2] * 4,
+        context={"scope": "project:dedup"},
+    )
+    store.put_consolidation_embeddings([(second, [0.5, 0.6, 0.7, 0.8])], "hash:4")
+
+    retired = store.get_node(first.id)
+    assert retired is not None and retired.decayed is True
+    assert retired.decay_reason == "duplicate_content"
+    assert retired.content == LONG_CONTENT
+    assert store.count_node_chunks(first.id) == 0
+    assert _consolidation_row_count(store, first.id) == 0
+    assert store.count_node_chunks(second.id) == first_chunks
+    assert _consolidation_row_count(store, second.id) == 1
+
+
+def test_raw_sql_decay_keeps_defense_in_depth_and_silent_cleanup(store: MemoryStore) -> None:
+    """Raw SQL decayed=1 still leaves live scans immediately and cleans up without bumping caches."""
+
+    embed, _calls = stub_embedder(4)
+    store.set_chunk_embedder(embed)
+    live = store.create_node(
+        level="concept",
+        content="live survivor node",
+        embedding=[0.9] * 4,
+        context={"scope": "project:raw"},
+    )
+    target = store.create_node(
+        level="concept",
+        content=LONG_CONTENT,
+        embedding=[0.1] * 4,
+        context={"scope": "project:raw"},
+    )
+    store.put_consolidation_embeddings(
+        [(live, [0.9, 0.0, 0.0, 0.0]), (target, [0.1, 0.2, 0.3, 0.4])],
+        "hash:4",
+    )
+    written = store.count_node_chunks(target.id)
+    assert written > 1
+
+    with store.connection:
+        store.connection.execute(
+            "UPDATE nodes SET decayed = 1, decay_reason = 'raw-sql' WHERE id = ?",
+            (target.id,),
+        )
+
+    # Defense-in-depth: rows remain physically until purged, yet live readers exclude them.
+    assert store.count_node_chunks(target.id) == written
+    assert {nid for nid, _, _ in store.iter_chunk_embedding_rows()} == {live.id}
+    assert {nid for nid, _, _ in store.iter_chunk_embedding_rows(include_decayed=True)} == {
+        live.id,
+        target.id,
+    }
+
+    # Deleting chunks of an already-decayed node must leave all live revisions untouched.
+    revisions_before_purge = _revision_snapshot(store, "project:raw")
+    purged = store.purge_decayed_embeddings(limit=100)
+    assert purged == {"chunks": written, "consolidation": 1}
+    assert _revision_snapshot(store, "project:raw") == revisions_before_purge
+    assert store.count_node_chunks(target.id) == 0
+    assert _consolidation_row_count(store, target.id) == 0
+    assert store.count_node_chunks(live.id) == 1
+    assert _consolidation_row_count(store, live.id) == 1
+
+    # Deleting chunks of a live node still invalidates every revision clock.
+    live_before = _revision_snapshot(store, "project:raw")
+    assert store.delete_node_chunks(live.id) == 1
+    live_after = _revision_snapshot(store, "project:raw")
+    assert live_after[0] == live_before[0] + 1
+    assert live_after[1] == (live_before[1][0] + 1,)
+    assert live_after[2]["project:raw"] == live_before[2]["project:raw"] + 1
+    assert live_after[3] == live_before[3] + 1
+
+
+def test_reviving_soft_deleted_node_rebuilds_chunks_and_consolidation_cache(store: MemoryStore) -> None:
+    """Manual UPDATE nodes SET decayed = 0 remains fully reversible after derived cleanup."""
+
+    embed, _calls = stub_embedder(4)
+    store.set_chunk_embedder(embed)
+    node = store.create_node(
+        level="trace",
+        content="reversible deployment invariant for amber telemetry pipeline",
+        embedding=[0.25] * 4,
+        context={"scope": "project:revive"},
+    )
+    store.put_consolidation_embeddings([(node, [0.25, 0.25, 0.25, 0.25])], "hash:4")
+    store.soft_delete_node(node.id, reason="operator-reversible")
+    assert store.count_node_chunks(node.id) == 0
+    assert _consolidation_row_count(store, node.id) == 0
+    assert store.list_unchunked_nodes(scope="project:revive") == []
+
+    pending_before = store.pending_chunk_revision()
+    scope_pending_before = store.pending_scope_revisions(["project:revive"])
+    with store.connection:
+        store.connection.execute(
+            "UPDATE nodes SET decayed = 0, decay_reason = NULL WHERE decay_reason = ?",
+            ("operator-reversible",),
+        )
+
+    assert store.pending_chunk_revision() == pending_before + 1
+    assert store.pending_scope_revisions(["project:revive"]) == (scope_pending_before[0] + 1,)
+    assert [n.id for n in store.list_unchunked_nodes(scope="project:revive")] == [node.id]
+
+    service = MemoryRecallService(store)
+    service.refresh_pending_chunks(scope="project:revive")
+    assert store.count_node_chunks(node.id) >= 1
+    assert store.node_chunks_are_current(node.id)
+    hits = service.memory_recall(
+        "amber telemetry pipeline", scope="project:revive", depth=0, log_access=False, log_event=False
+    )
+    assert any(hit.node.id == node.id for hit in hits)
+
+    # Consolidation lazily recomputes and caches the revived trace's vector.
+    assert _consolidation_row_count(store, node.id) == 0
+    memory_consolidate(store, scope="project:revive")
+    assert _consolidation_row_count(store, node.id) == 1
+
+
+def test_purge_decayed_embeddings_is_bounded_idempotent_and_zero_write_when_empty(
+    tmp_path: Path,
+) -> None:
+    """Historical purge drains in small batches, skips live rows, and avoids writes when clean."""
+
+    db_path = tmp_path / "purge.sqlite3"
+    with MemoryStore(db_path) as writer, MemoryStore(db_path) as observer:
+        embed, _calls = stub_embedder(4)
+        writer.set_chunk_embedder(embed)
+        live = writer.create_node(
+            level="trace",
+            content="live node remains untouched",
+            embedding=[0.4] * 4,
+            context={"scope": "project:batch"},
+        )
+        dead_nodes = [
+            writer.create_node(
+                level="trace",
+                content=f"historical decayed node {idx} " + LONG_CONTENT,
+                embedding=[0.1] * 4,
+                context={"scope": "project:batch"},
+            )
+            for idx in range(3)
+        ]
+        writer.put_consolidation_embeddings(
+            [(n, [0.1, 0.2, 0.3, 0.4]) for n in (live, *dead_nodes)],
+            "hash:4",
+        )
+        total_dead_chunks = sum(writer.count_node_chunks(n.id) for n in dead_nodes)
+        assert total_dead_chunks > 5
+
+        with writer.connection:
+            writer.connection.executemany(
+                "UPDATE nodes SET decayed = 1, decay_reason = 'historical' WHERE id = ?",
+                [(n.id,) for n in dead_nodes],
+            )
+
+        revisions = _revision_snapshot(writer, "project:batch")
+        with pytest.raises(ValueError, match="limit"):
+            writer.purge_decayed_embeddings(limit=0)
+
+        first = writer.purge_decayed_embeddings(limit=2)
+        assert first == {"chunks": 2, "consolidation": 2}
+        assert _revision_snapshot(writer, "project:batch") == revisions
+
+        drained_chunks = first["chunks"]
+        drained_consolidation = first["consolidation"]
+        while True:
+            step = writer.purge_decayed_embeddings(limit=2)
+            drained_chunks += step["chunks"]
+            drained_consolidation += step["consolidation"]
+            if step == {"chunks": 0, "consolidation": 0}:
+                break
+        assert drained_chunks == total_dead_chunks
+        assert drained_consolidation == len(dead_nodes)
+        assert _revision_snapshot(writer, "project:batch") == revisions
+        assert writer.count_node_chunks(live.id) == 1
+        assert _consolidation_row_count(writer, live.id) == 1
+
+        # Empty purge must not open a write transaction (observer's data_version stays stable).
+        observer.connection.execute("SELECT 1 FROM nodes LIMIT 1").fetchall()
+        version_before = observer.connection.execute("PRAGMA main.data_version").fetchone()[0]
+        assert writer.purge_decayed_embeddings(limit=50) == {"chunks": 0, "consolidation": 0}
+        version_after = observer.connection.execute("PRAGMA main.data_version").fetchone()[0]
+        assert version_after == version_before
+
+
+def test_reopening_legacy_format6_trigger_upgrades_without_bumping_revisions(tmp_path: Path) -> None:
+    """Reopening a format-6 DB with the old chunk_corpus_delete refreshes it in place."""
+
+    db_path = tmp_path / "legacy_trigger.sqlite3"
+    with MemoryStore(db_path) as store:
+        embed, _calls = stub_embedder(4)
+        store.set_chunk_embedder(embed)
+        node = store.create_node(
+            level="concept",
+            content=LONG_CONTENT,
+            embedding=[0.2] * 4,
+            context={"scope": "project:upgrade"},
+        )
+        with store.connection:
+            store.connection.execute("UPDATE nodes SET decayed = 1 WHERE id = ?", (node.id,))
+            store.connection.execute("DROP TRIGGER chunk_corpus_delete")
+            store.connection.execute(
+                """CREATE TRIGGER chunk_corpus_delete
+                AFTER DELETE ON node_chunk_embeddings BEGIN
+                    UPDATE metadata SET value = value + 1 WHERE key = 'pending_chunk_revision';
+                END"""
+            )
+        revisions_before_reopen = _revision_snapshot(store, "project:upgrade")
+
+    with MemoryStore(db_path) as upgraded:
+        assert _revision_snapshot(upgraded, "project:upgrade") == revisions_before_reopen
+        trigger_sql = upgraded.connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'chunk_corpus_delete'"
+        ).fetchone()[0]
+        assert "decayed = 0" in trigger_sql
+        purged = upgraded.purge_decayed_embeddings(limit=100)
+        assert purged["chunks"] > 1
+        assert _revision_snapshot(upgraded, "project:upgrade") == revisions_before_reopen
+
+
+def test_consolidation_drains_historical_decayed_embeddings_in_guarded_steps(store: MemoryStore) -> None:
+    """memory_consolidate drains historical decayed embeddings without touching live revisions."""
+
+    embed, _calls = stub_embedder(4)
+    store.set_chunk_embedder(embed)
+    live = store.create_node(
+        level="trace",
+        content="live trace retained during consolidation cleanup",
+        embedding=[0.3] * 4,
+        context={"scope": "project:maint"},
+    )
+    stale = store.create_node(
+        level="trace",
+        content=LONG_CONTENT,
+        embedding=[0.1] * 4,
+        context={"scope": "project:maint"},
+    )
+    store.put_consolidation_embeddings(
+        [(live, [0.3, 0.3, 0.3, 0.3]), (stale, [0.1, 0.1, 0.1, 0.1])],
+        "hash:4",
+    )
+    with store.connection:
+        store.connection.execute("UPDATE nodes SET decayed = 1 WHERE id = ?", (stale.id,))
+    revisions = _revision_snapshot(store, "project:maint")
+
+    memory_consolidate(store, scope="project:maint")
+
+    assert store.count_node_chunks(stale.id) == 0
+    assert _consolidation_row_count(store, stale.id) == 0
+    assert store.count_node_chunks(live.id) == 1
+    assert _consolidation_row_count(store, live.id) == 1
+    assert _revision_snapshot(store, "project:maint") == revisions
 
 
 # ---------------------------------------------------------------------------
@@ -839,6 +1160,8 @@ def test_read_only_audit_store_tolerates_both_shapes(tmp_path: Path, shape: str)
 
         with pytest.raises(RuntimeError):
             audit.replace_node_chunks("whatever", [])
+        with pytest.raises(RuntimeError):
+            audit.purge_decayed_embeddings()
         with pytest.raises(RuntimeError):
             audit.drop_node_embedding_column()
     finally:

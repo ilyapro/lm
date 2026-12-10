@@ -448,7 +448,35 @@ def memory_consolidate(
     with step():
         decay_result: DecayResult = apply_decay(store, scope=scope)
     result.decayed.extend(decay_result.nodes)
+    _drain_decayed_embeddings(store, step=step)
     return result
+
+
+DEFAULT_DECAYED_EMBEDDING_PURGE_BATCH = 500
+DEFAULT_DECAYED_EMBEDDING_PURGE_STEPS = 4
+
+
+def _drain_decayed_embeddings(
+    store: MemoryStore,
+    *,
+    step: Callable[[], AbstractContextManager[Any]],
+    batch_limit: int = DEFAULT_DECAYED_EMBEDDING_PURGE_BATCH,
+    max_steps: int = DEFAULT_DECAYED_EMBEDDING_PURGE_STEPS,
+) -> dict[str, int]:
+    """Drain historical derived embeddings for decayed nodes in bounded guarded steps."""
+
+    total_chunks = 0
+    total_consolidation = 0
+    for _ in range(max_steps):
+        with step():
+            purged = store.purge_decayed_embeddings(limit=batch_limit)
+        chunks = purged["chunks"]
+        consolidation = purged["consolidation"]
+        total_chunks += chunks
+        total_consolidation += consolidation
+        if chunks < batch_limit and consolidation < batch_limit:
+            break
+    return {"chunks": total_chunks, "consolidation": total_consolidation}
 
 
 consolidate = memory_consolidate

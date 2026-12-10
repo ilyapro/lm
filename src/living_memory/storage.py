@@ -147,8 +147,10 @@ _CHUNK_CORPUS_TRIGGERS = (
         {_chunk_revision_write("SELECT scope FROM nodes WHERE id = NEW.node_id OR id IN (SELECT node_id FROM node_chunk_embeddings WHERE id = NEW.id OR rowid = NEW.rowid)")}
     END""",
     f"""CREATE TRIGGER chunk_corpus_delete
-    AFTER DELETE ON node_chunk_embeddings BEGIN
-        {_chunk_revision_write("SELECT scope FROM nodes WHERE id = OLD.node_id")}
+    AFTER DELETE ON node_chunk_embeddings
+    WHEN EXISTS (SELECT 1 FROM nodes WHERE id = OLD.node_id AND decayed = 0)
+    BEGIN
+        {_chunk_revision_write("SELECT scope FROM nodes WHERE id = OLD.node_id AND decayed = 0")}
     END""",
     f"""CREATE TRIGGER chunk_corpus_update
     BEFORE UPDATE OF id, rowid, oid, _rowid_, node_id, chunk_index, embedding, encoder_id, content_fingerprint ON node_chunk_embeddings
@@ -1421,6 +1423,40 @@ class MemoryStore:
         self._chunk_table_cache = present
         return present
 
+    def _consolidation_embedding_table_present(self, *, refresh: bool = False) -> bool:
+        """Whether ``consolidation_embeddings`` exists (false on an unmigrated snapshot)."""
+
+        cached = getattr(self, "_consolidation_embedding_table_cache", None)
+        if cached is not None and not refresh:
+            return bool(cached)
+        row = self._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (CONSOLIDATION_EMBEDDING_TABLE,),
+        ).fetchone()
+        present = row is not None
+        self._consolidation_embedding_table_cache = present
+        return present
+
+    def _delete_derived_embeddings(self, node_id: str) -> None:
+        """Remove derived vectors for ``node_id`` inside the caller's transaction.
+
+        Call after setting ``nodes.decayed = 1`` so ``chunk_corpus_membership``
+        advances live revisions once while chunks still exist and
+        ``chunk_corpus_delete`` leaves live caches untouched.
+        """
+
+        target_id = str(node_id)
+        if self._chunk_table_present():
+            self._conn.execute(
+                f"DELETE FROM {CHUNK_EMBEDDING_TABLE} WHERE node_id = ?",
+                (target_id,),
+            )
+        if self._consolidation_embedding_table_present():
+            self._conn.execute(
+                f"DELETE FROM {CONSOLIDATION_EMBEDDING_TABLE} WHERE node_id = ?",
+                (target_id,),
+            )
+
     def _chunk_columns(self) -> frozenset[str]:
         """Columns of ``node_chunk_embeddings`` for this read.
 
@@ -1565,6 +1601,7 @@ class MemoryStore:
                 """,
                 (_DUPLICATE_CONTENT_DECAY_REASON, now, old_id),
             )
+            self._delete_derived_embeddings(old_id)
         return duplicate_ids
 
     def _insert_node(
@@ -2336,6 +2373,7 @@ class MemoryStore:
                 """,
                 (reason, now, node_id),
             )
+            self._delete_derived_embeddings(node_id)
         return self.get_node(node_id)  # type: ignore[return-value]
 
     def delete_node(self, node_id: str, reason: str | None = None) -> Node:
@@ -4754,9 +4792,10 @@ class MemoryStore:
         sorting. That is a promise of the ``ORDER BY``, not of a query plan:
         the scoped form pays a temp b-tree for it (~3 ms of the scan below),
         which is worth not having the grouping silently break the day the
-        planner picks a different join order. Liveness comes from the join to
-        ``nodes``: soft deletion only sets ``nodes.decayed``, and nothing
-        hard-deletes chunk rows, so absence of a row never means "node is gone".
+        planner picks a different join order. Liveness still comes from the
+        join to ``nodes``: soft deletion drops derived embeddings atomically,
+        and filtering ``n.decayed = 0`` remains defense-in-depth for direct SQL
+        updates or unpurged historical rows.
 
         Measured on an on-disk 12840-node / 44940-chunk database (65.8 MB of
         vectors, against 134.6 MB of JSON for the same corpus today): ~44 ms to
@@ -5249,6 +5288,92 @@ class MemoryStore:
                 (str(node_id),),
             )
         return int(cur.rowcount or 0)
+
+    def purge_decayed_embeddings(self, *, limit: int = 500) -> dict[str, int]:
+        """Delete bounded batches of derived embeddings for already-decayed nodes.
+
+        Probes covering indexes before opening any write transaction so an
+        empty corpus performs zero write I/O. Re-checks ``nodes.decayed = 1``
+        inside the write transaction so a concurrent revival cannot lose its
+        vectors, and relies on ``chunk_corpus_delete`` to leave live cache
+        revisions unchanged.
+        """
+
+        batch_limit = int(limit)
+        if batch_limit < 1:
+            raise ValueError("limit must be positive")
+
+        chunk_rowids: list[int] = []
+        if self._chunk_table_present():
+            chunk_rowids = [
+                int(row[0])
+                for row in self._conn.execute(
+                    f"""
+                    SELECT c.rowid
+                    FROM {CHUNK_EMBEDDING_TABLE} c
+                    JOIN nodes n ON n.id = c.node_id
+                    WHERE n.decayed = 1
+                    LIMIT ?
+                    """,
+                    (batch_limit,),
+                ).fetchall()
+            ]
+
+        consolidation_ids: list[str] = []
+        if self._consolidation_embedding_table_present():
+            consolidation_ids = [
+                str(row[0])
+                for row in self._conn.execute(
+                    f"""
+                    SELECT e.node_id
+                    FROM {CONSOLIDATION_EMBEDDING_TABLE} e
+                    JOIN nodes n ON n.id = e.node_id
+                    WHERE n.decayed = 1
+                    LIMIT ?
+                    """,
+                    (batch_limit,),
+                ).fetchall()
+            ]
+
+        if not chunk_rowids and not consolidation_ids:
+            return {"chunks": 0, "consolidation": 0}
+
+        deleted_chunks = 0
+        deleted_consolidation = 0
+        with self.transaction(immediate=True):
+            for start in range(0, len(chunk_rowids), 500):
+                batch = chunk_rowids[start : start + 500]
+                placeholders = ",".join("?" for _ in batch)
+                cur = self._conn.execute(
+                    f"""
+                    DELETE FROM {CHUNK_EMBEDDING_TABLE}
+                    WHERE rowid IN ({placeholders})
+                      AND EXISTS (
+                          SELECT 1 FROM nodes n
+                          WHERE n.id = {CHUNK_EMBEDDING_TABLE}.node_id
+                            AND n.decayed = 1
+                      )
+                    """,
+                    batch,
+                )
+                deleted_chunks += int(cur.rowcount or 0)
+            for start in range(0, len(consolidation_ids), 500):
+                batch = consolidation_ids[start : start + 500]
+                placeholders = ",".join("?" for _ in batch)
+                cur = self._conn.execute(
+                    f"""
+                    DELETE FROM {CONSOLIDATION_EMBEDDING_TABLE}
+                    WHERE node_id IN ({placeholders})
+                      AND EXISTS (
+                          SELECT 1 FROM nodes n
+                          WHERE n.id = {CONSOLIDATION_EMBEDDING_TABLE}.node_id
+                            AND n.decayed = 1
+                      )
+                    """,
+                    batch,
+                )
+                deleted_consolidation += int(cur.rowcount or 0)
+        return {"chunks": deleted_chunks, "consolidation": deleted_consolidation}
 
     def replace_node_chunks(
         self,
@@ -6509,6 +6634,26 @@ class MemoryStore:
         ).fetchall()
         return [str(row["target_id"]) for row in rows]
 
+    def _sync_chunk_triggers(self) -> None:
+        """Install or refresh chunk revision triggers without bumping counters."""
+
+        expected = {
+            sql.split()[2]: sql
+            for sql in (*_CHUNK_CORPUS_TRIGGERS, *_CHUNK_MEMBERSHIP_TRIGGERS)
+        }
+        placeholders = ",".join("?" for _ in expected)
+        actual = dict(
+            self._conn.execute(
+                f"SELECT name, sql FROM sqlite_master "
+                f"WHERE type = 'trigger' AND name IN ({placeholders})",
+                tuple(expected),
+            ).fetchall()
+        )
+        for name, sql in expected.items():
+            if actual.get(name) != sql:
+                self._conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+                self._conn.execute(sql)
+
     def _initialize_chunk_revisions(self) -> None:
         """Install scope revisions atomically, including existing membership."""
 
@@ -6524,6 +6669,7 @@ class MemoryStore:
                 (_CHUNK_SCOPE_REVISION_FORMAT,),
             ).fetchone()
             if row is not None and row[0] == _CHUNK_SCOPE_REVISION_VERSION:
+                self._sync_chunk_triggers()
                 return
             preserves_map = row is not None and row[0] == "5"
             if row is not None and row[0] in _LEGACY_CHUNK_SCOPE_REVISION_VERSIONS:
@@ -6569,10 +6715,7 @@ class MemoryStore:
                 "INSERT OR IGNORE INTO metadata (key, value) VALUES (?, '0')",
                 [(_PENDING_SCOPE_REVISION_PREFIX + scope,) for scope in sorted(pending_scopes)],
             )
-            for sql in (*_CHUNK_CORPUS_TRIGGERS, *_CHUNK_MEMBERSHIP_TRIGGERS):
-                name = sql.split()[2]
-                self._conn.execute(f"DROP TRIGGER IF EXISTS {name}")
-                self._conn.execute(sql)
+            self._sync_chunk_triggers()
             self._conn.execute(
                 ("INSERT OR IGNORE" if preserves_map else "INSERT OR REPLACE")
                 + " INTO metadata (key, value) "
@@ -6698,10 +6841,9 @@ class MemoryStore:
                 -- inferred from the blob length, and `content_fingerprint` is
                 -- the parent's fingerprint at embed time so an edit to the
                 -- parent's content is detectable without re-embedding.
-                -- Node deletion is soft (soft_delete_node only sets decayed=1),
-                -- so a chunk row outliving its node's usefulness is normal:
-                -- readers must join nodes and filter decayed = 0 rather than
-                -- treat row presence as liveness.
+                -- Soft deletion drops derived chunk rows atomically, while
+                -- readers still join nodes and filter decayed = 0 as
+                -- defense-in-depth for direct SQL updates or unpurged rows.
                 CREATE TABLE IF NOT EXISTS node_chunk_embeddings (
                     id TEXT PRIMARY KEY,
                     node_id TEXT NOT NULL REFERENCES nodes(id),

@@ -318,6 +318,9 @@ class ReadOnlyAuditStore(MemoryStore):
     def delete_node_chunks(self, *args: Any, **kwargs: Any) -> int:
         raise RuntimeError("health audit store is read-only")
 
+    def purge_decayed_embeddings(self, *args: Any, **kwargs: Any) -> dict[str, int]:
+        raise RuntimeError("health audit store is read-only")
+
     def drop_node_embedding_column(self, *args: Any, **kwargs: Any) -> bool:
         raise RuntimeError("health audit store is read-only")
 
