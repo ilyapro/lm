@@ -2642,13 +2642,70 @@ class MemoryStore:
             pairs.update((str(row["source_id"]), str(row["target_id"])) for row in rows)
         return sorted(pairs)
 
+    def list_connections_for_endpoints(
+        self,
+        node_ids: Iterable[str],
+        *,
+        by: Literal["source", "target"],
+        relation_type: ConnectionType | None = None,
+    ) -> dict[str, list[Connection]]:
+        """Read semantic connections grouped by source or target endpoint."""
+        ids = list(dict.fromkeys(node_ids))
+        result: dict[str, list[Connection]] = {node_id: [] for node_id in ids}
+        if not ids:
+            return result
+        if by == "source":
+            column, index = "source_id", "idx_connections_source_type"
+        elif by == "target":
+            column, index = "target_id", "idx_connections_target_type"
+        else:
+            raise ValueError(f"Unsupported endpoint direction: {by!r}")
+        if relation_type is not None:
+            self._validate_connection_type(relation_type)
+        if relation_type == "supersedes":
+            predicate = correction_sql()
+            weight_expr = "weight"
+            filter_checked = False
+        else:
+            predicate = semantic_relation_sql()
+            weight_expr = checked_weight_sql()
+            filter_checked = True
+        for batch in _node_read_batches(ids, batch_size=900):
+            placeholders = ",".join("?" for _ in batch)
+            clauses = [predicate, f"{column} IN ({placeholders})"]
+            params: list[Any] = list(batch)
+            if relation_type is not None:
+                clauses.append("type = ?")
+                params.append(relation_type)
+            where = " AND ".join(clauses)
+            rows = self._conn.execute(
+                f"SELECT *, {weight_expr} AS checked_weight FROM connections INDEXED BY {index}"
+                f" WHERE {where} ORDER BY checked_weight DESC, created_at DESC",
+                params,
+            ).fetchall()
+            for row in rows:
+                if filter_checked and row["checked_weight"] is None:
+                    continue
+                conn = _connection_from_row(row)
+                endpoint = conn.source_id if by == "source" else conn.target_id
+                result[endpoint].append(conn)
+        return result
+
     def list_duplicate_replacements(self, node_id: str) -> list[Node]:
         """Live exact copies, separately from semantic corrections."""
         return duplicate_replacements(self._conn, node_id)
 
+    def list_duplicate_replacements_batch(self, node_ids: Iterable[str]) -> dict[str, list[Node]]:
+        """Live exact copies grouped by original id."""
+        return _duplicate_nodes_batch(self._conn, node_ids, successors=True)
+
     def list_duplicate_predecessors(self, node_id: str) -> list[Node]:
         """Exact prior copies for source lineage, including retained history."""
         return _duplicate_nodes(self._conn, node_id, successors=False)
+
+    def list_duplicate_predecessors_batch(self, node_ids: Iterable[str]) -> dict[str, list[Node]]:
+        """Exact prior copies for source lineage grouped by successor id."""
+        return _duplicate_nodes_batch(self._conn, node_ids, successors=False)
 
     def list_connections_for_nodes(self, node_ids: Iterable[str]) -> dict[str, list[Connection]]:
         ids = list(set(node_ids))
@@ -7786,31 +7843,60 @@ def duplicate_replacements(connection: sqlite3.Connection, node_id: str) -> list
 def _duplicate_nodes(
     connection: sqlite3.Connection, node_id: str, *, successors: bool,
 ) -> list[Node]:
+    return _duplicate_nodes_batch(connection, (node_id,), successors=successors)[node_id]
+
+
+def _duplicate_nodes_batch(
+    connection: sqlite3.Connection, node_ids: Iterable[str], *, successors: bool,
+) -> dict[str, list[Node]]:
+    ids = list(dict.fromkeys(node_ids))
+    result: dict[str, list[Node]] = {node_id: [] for node_id in ids}
+    if not ids:
+        return result
     endpoint, peer = ("target_id", "source_id") if successors else ("source_id", "target_id")
     live = "AND n.decayed = 0" if successors else ""
     candidates = f"AND {_DUPLICATE_CANDIDATE_SQL}" if successors else ""
-    rows = connection.execute(
-        f"""
-        SELECT n.* FROM connections c JOIN nodes n ON n.id = c.{peer}
-        WHERE c.{endpoint} = ? AND c.{peer} <> ? {live}
-          AND c.type IN ('related', 'supersedes')
-          AND json_extract(c.metadata, '$.kind') = 'duplicate_content' {candidates}
-        ORDER BY c.weight DESC, c.created_at DESC
-        """,
-        (node_id, node_id),
-    ).fetchall()
-    if not rows:
-        return []
-    row = connection.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
-    if row is None:
-        return []
-    original = _node_from_row(row)
-    # Correction history changes validity, not the source of an exact copy.
-    # Keep its lineage so a later teach can refresh owners of the prior copy.
-    identity = content_identity(replace(original, corrections=[]))
-    return [node for row in rows if (node := _node_from_row(row)).level == original.level
-            and identity is not None
-            and content_identity(replace(node, corrections=[])) == identity]
+    matched_rows: list[sqlite3.Row] = []
+    matched_endpoints: set[str] = set()
+    for batch in _node_read_batches(ids, batch_size=900):
+        placeholders = ",".join("?" for _ in batch)
+        rows = connection.execute(
+            f"""
+            SELECT c.{endpoint} AS _dup_endpoint_id, n.*
+            FROM connections c JOIN nodes n ON n.id = c.{peer}
+            WHERE c.{endpoint} IN ({placeholders}) AND c.{peer} <> c.{endpoint} {live}
+              AND c.type IN ('related', 'supersedes')
+              AND json_extract(c.metadata, '$.kind') = 'duplicate_content' {candidates}
+            ORDER BY c.weight DESC, c.created_at DESC
+            """,
+            batch,
+        ).fetchall()
+        for row in rows:
+            matched_rows.append(row)
+            matched_endpoints.add(str(row["_dup_endpoint_id"]))
+    if not matched_rows:
+        return result
+    identities: dict[str, tuple[str, Any]] = {}
+    for batch in _node_read_batches(matched_endpoints, batch_size=900):
+        placeholders = ",".join("?" for _ in batch)
+        for row in connection.execute(
+            f"SELECT * FROM nodes WHERE id IN ({placeholders})", batch,
+        ).fetchall():
+            original = _node_from_row(row)
+            # Correction history changes validity, not the source of an exact copy.
+            # Keep its lineage so a later teach can refresh owners of the prior copy.
+            identity = content_identity(replace(original, corrections=[]))
+            if identity is not None:
+                identities[original.id] = (original.level, identity)
+    for row in matched_rows:
+        endpoint_id = str(row["_dup_endpoint_id"])
+        expected = identities.get(endpoint_id)
+        if expected is None:
+            continue
+        node = _node_from_row(row)
+        if node.level == expected[0] and content_identity(replace(node, corrections=[])) == expected[1]:
+            result[endpoint_id].append(node)
+    return result
 
 
 # Recognize compact numeric vectors without allocating their Python values.
