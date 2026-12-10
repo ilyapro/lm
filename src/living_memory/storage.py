@@ -3452,23 +3452,28 @@ class MemoryStore:
             self._mark_recall_history_unavailable("malformed_event_timestamp")
             return
         result_ids = _recall_result_node_ids(results)
-        self._conn.execute(
+        inserted = self._conn.execute(
             f"""
             INSERT INTO {RECALL_HISTORY_EVENT_TABLE} (
                 recall_event_id, occurred_at, transport_session_id, scope, task
             ) VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(recall_event_id) DO UPDATE SET
-                occurred_at = excluded.occurred_at,
-                transport_session_id = excluded.transport_session_id,
-                scope = excluded.scope,
-                task = excluded.task
+            ON CONFLICT(recall_event_id) DO NOTHING
             """,
             (event_id, normalized_at, transport_session_id, scope, task),
-        )
-        self._conn.execute(
-            f"DELETE FROM {RECALL_HISTORY_RESULT_TABLE} WHERE recall_event_id = ?",
-            (event_id,),
-        )
+        ).rowcount == 1
+        if not inserted:
+            self._conn.execute(
+                f"""
+                UPDATE {RECALL_HISTORY_EVENT_TABLE}
+                SET occurred_at = ?, transport_session_id = ?, scope = ?, task = ?
+                WHERE recall_event_id = ?
+                """,
+                (normalized_at, transport_session_id, scope, task, event_id),
+            )
+            self._conn.execute(
+                f"DELETE FROM {RECALL_HISTORY_RESULT_TABLE} WHERE recall_event_id = ?",
+                (event_id,),
+            )
         self._conn.executemany(
             f"""
             INSERT INTO {RECALL_HISTORY_RESULT_TABLE} (recall_event_id, node_id)
@@ -3480,6 +3485,8 @@ class MemoryStore:
             event_id,
             recall_map,
             result_ids=result_ids,
+            event=(normalized_at, transport_session_id, scope, task),
+            delete_existing=not inserted,
         )
         self._apply_recall_history_consumer(
             occurred_at=normalized_at,
@@ -3496,20 +3503,30 @@ class MemoryStore:
         *,
         result_ids: Sequence[str] | None = None,
         stored_results: str | None = None,
+        event: tuple[str, str | None, str, str | None] | None = None,
+        delete_existing: bool = True,
     ) -> None:
         """Replace one event's organic/map union and resolve later outcomes."""
 
-        event = self._conn.execute(
-            f"""
-            SELECT occurred_at, transport_session_id, scope, task
-            FROM {RECALL_HISTORY_EVENT_TABLE}
-            WHERE recall_event_id = ?
-            """,
-            (event_id,),
-        ).fetchone()
         if event is None:
-            self._mark_recall_history_unavailable("history_event_missing")
-            return
+            row = self._conn.execute(
+                f"""
+                SELECT occurred_at, transport_session_id, scope, task
+                FROM {RECALL_HISTORY_EVENT_TABLE}
+                WHERE recall_event_id = ?
+                """,
+                (event_id,),
+            ).fetchone()
+            if row is None:
+                self._mark_recall_history_unavailable("history_event_missing")
+                return
+            delivered_at = str(row["occurred_at"])
+            transport_session_id = row["transport_session_id"]
+            scope = row["scope"]
+            task = row["task"]
+        else:
+            delivered_at, transport_session_id, scope, task = event
+
         attaching_map = result_ids is None
         if result_ids is None:
             parsed = _decode_recall_results(stored_results)
@@ -3521,7 +3538,6 @@ class MemoryStore:
         delivered_ids = _organic_tail_node_ids(result_ids)
         delivered_ids.extend(_recall_map_medoid_ids(recall_map))
         delivered_ids = list(dict.fromkeys(delivered_ids))
-        delivered_at = str(event["occurred_at"])
         outcome_end = _shift_recall_history_hours(
             delivered_at, RECALL_DELIVERY_HISTORY_HORIZON_HOURS
         )
@@ -3549,16 +3565,35 @@ class MemoryStore:
                             (event_id,),
                         )
                 return
-        self._conn.execute(
-            f"DELETE FROM {RECALL_DELIVERY_HISTORY_TABLE} WHERE delivery_event_id = ?",
-            (event_id,),
+            delete_existing = bool(existing)
+        if delete_existing:
+            self._conn.execute(
+                f"DELETE FROM {RECALL_DELIVERY_HISTORY_TABLE} WHERE delivery_event_id = ?",
+                (event_id,),
+            )
+        if not delivered_ids:
+            return
+        (
+            transport_matched,
+            transport_consumed,
+            fallback_consumed,
+            lookup_consumed,
+        ) = self._compute_recall_history_delivery_outcomes(
+            delivered_ids,
+            delivered_at,
+            outcome_end,
+            transport_session_id=transport_session_id,
+            scope=scope,
+            task=task,
         )
         self._conn.executemany(
             f"""
             INSERT INTO {RECALL_DELIVERY_HISTORY_TABLE} (
                 delivery_event_id, node_id, delivered_at, outcome_end,
-                transport_session_id, scope, task
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                transport_session_id, scope, task,
+                transport_matched, transport_consumed,
+                fallback_consumed, lookup_consumed
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 (
@@ -3566,41 +3601,35 @@ class MemoryStore:
                     node_id,
                     delivered_at,
                     outcome_end,
-                    event["transport_session_id"],
-                    event["scope"],
-                    event["task"],
+                    transport_session_id,
+                    scope,
+                    task,
+                    int(transport_matched),
+                    int(node_id in transport_consumed),
+                    int(node_id in fallback_consumed),
+                    None if lookup_consumed is None
+                    else int(node_id in lookup_consumed),
                 )
                 for node_id in delivered_ids
             ),
         )
-        if delivered_ids:
-            self._refresh_recall_history_delivery_outcomes(
-                event_id, delivered_ids, delivered_at, outcome_end
-            )
 
-    def _refresh_recall_history_delivery_outcomes(
+    def _compute_recall_history_delivery_outcomes(
         self,
-        event_id: str,
         node_ids: Sequence[str],
         delivered_at: str,
         outcome_end: str,
-    ) -> None:
-        """Resolve consumers already present when a map is attached late."""
+        *,
+        transport_session_id: str | None,
+        scope: str,
+        task: str | None,
+    ) -> tuple[bool, set[str], set[str], set[str] | None]:
+        """Resolve consumers already present for a set of delivered nodes."""
 
-        event = self._conn.execute(
-            f"""
-            SELECT transport_session_id, scope, task
-            FROM {RECALL_HISTORY_EVENT_TABLE}
-            WHERE recall_event_id = ?
-            """,
-            (event_id,),
-        ).fetchone()
-        if event is None:  # pragma: no cover - caller just fetched this row
-            return
         marks = ",".join("?" for _ in node_ids)
         transport_matched = False
         transport_consumed: set[str] = set()
-        transport = _optional_str(event["transport_session_id"])
+        transport = _optional_str(transport_session_id)
         if transport:
             transport_matched = self._conn.execute(
                 f"""
@@ -3630,8 +3659,8 @@ class MemoryStore:
                 }
 
         fallback_consumed: set[str] = set()
-        task = _optional_str(event["task"])
-        if event["scope"] and task:
+        normalized_task = _optional_str(task)
+        if scope and normalized_task:
             fallback_consumed = {
                 str(row["node_id"])
                 for row in self._conn.execute(
@@ -3645,7 +3674,7 @@ class MemoryStore:
                       AND consumer.occurred_at <= ?
                       AND result.node_id IN ({marks})
                     """,
-                    (event["scope"], task, delivered_at, outcome_end, *node_ids),
+                    (scope, normalized_task, delivered_at, outcome_end, *node_ids),
                 )
             }
         # ``None`` means this window is outside what the lookup recorder ever
@@ -3675,25 +3704,11 @@ class MemoryStore:
                     (*node_ids, delivered_at, outcome_end),
                 )
             }
-        self._conn.executemany(
-            f"""
-            UPDATE {RECALL_DELIVERY_HISTORY_TABLE}
-            SET transport_matched = ?, transport_consumed = ?,
-                fallback_consumed = ?, lookup_consumed = ?
-            WHERE delivery_event_id = ? AND node_id = ?
-            """,
-            (
-                (
-                    int(transport_matched),
-                    int(node_id in transport_consumed),
-                    int(node_id in fallback_consumed),
-                    None if lookup_consumed is None
-                    else int(node_id in lookup_consumed),
-                    event_id,
-                    node_id,
-                )
-                for node_id in node_ids
-            ),
+        return (
+            transport_matched,
+            transport_consumed,
+            fallback_consumed,
+            lookup_consumed,
         )
 
     def _apply_recall_history_consumer(
