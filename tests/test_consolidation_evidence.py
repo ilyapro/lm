@@ -57,10 +57,11 @@ async def native_evidence_probe(path):
                 store.append_trace(f"Unrelated garden observation {i}", {"scope": "project:unrelated"})
             after = await call("memory_consolidate", scope=SCOPE)
             assert after["concepts_created"] == []
-            updated, = after["concepts_updated"]
-            assert updated["id"] == concept["id"]
-            assert updated["content"] == concept["content"]
-            assert updated["provenance"]["source_traces"] == concept["provenance"]["source_traces"]
+            assert after["concepts_updated"] == []
+            stored = store.get_node(concept["id"])
+            assert stored is not None
+            assert stored.content == concept["content"]
+            assert stored.source_traces == concept["provenance"]["source_traces"]
             assert before["traces_considered"] == after["traces_considered"] == 3
             assert before["clusters_considered"] == after["clusters_considered"] == 1
             assert before_sources == {key: asdict(node) for key, node in store.get_nodes(sources).items()}
@@ -226,7 +227,7 @@ def test_pass_reuses_candidates_and_cached_trace_encodings(tmp_path, monkeypatch
         assert Counter(encoded) == Counter(t.content for t in traces)
         encoded.clear()
         c.memory_consolidate(store, scope=SCOPE)
-        assert counts["candidate_reads"] == 4
+        assert counts["candidate_reads"] == 2
         assert encoded == []
 
 
@@ -306,6 +307,7 @@ def test_promotion_pages_do_not_expand_to_new_insertions(tmp_path, monkeypatch):
 
         monkeypatch.setattr(store, "promotion_candidate_page", insert_after_selection)
         assert c.memory_consolidate(store, scope=SCOPE).concepts_promoted == []
+        store.append_trace(f"{TEXTS[0]} Confirmed in follow-up review.", {"scope": SCOPE, "agent": "writer-3"})
         assert len(c.memory_consolidate(store, scope=SCOPE).concepts_promoted) == 1
 
 

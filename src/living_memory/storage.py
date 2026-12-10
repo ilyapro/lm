@@ -2965,6 +2965,60 @@ class MemoryStore:
                 result[endpoint].append(conn)
         return result
 
+    def read_related_edge_states(
+        self,
+        *,
+        source_id: str | None = None,
+        source_ids: Iterable[str] | None = None,
+        target_ids: Iterable[str] | None = None,
+    ) -> dict[tuple[str, str], tuple[float, str]]:
+        """Read raw ``(weight, metadata_json)`` for existing ``related`` edges.
+
+        Unfiltered read used by batch diff-only merge writers to skip unchanged
+        edges without losing non-semantic, file-evidence, or duplicate rows.
+        """
+        sources = [source_id] if source_id is not None else list(dict.fromkeys(source_ids or ()))
+        if not sources:
+            return {}
+        targets = list(dict.fromkeys(target_ids)) if target_ids is not None else None
+        if targets is not None and not targets:
+            return {}
+
+        states: dict[tuple[str, str], tuple[float, str]] = {}
+        if targets is None:
+            for batch in _node_read_batches(sources, batch_size=900):
+                placeholders = ",".join("?" for _ in batch)
+                rows = self._conn.execute(
+                    f"SELECT source_id, target_id, weight, metadata"
+                    f" FROM connections INDEXED BY idx_connections_source_type"
+                    f" WHERE source_id IN ({placeholders}) AND type = 'related'",
+                    batch,
+                ).fetchall()
+                for row in rows:
+                    states[(str(row["source_id"]), str(row["target_id"]))] = (
+                        float(row["weight"]),
+                        str(row["metadata"]),
+                    )
+            return states
+
+        for src_batch in _node_read_batches(sources, batch_size=450):
+            src_ph = ",".join("?" for _ in src_batch)
+            for tgt_batch in _node_read_batches(targets, batch_size=450):
+                tgt_ph = ",".join("?" for _ in tgt_batch)
+                rows = self._conn.execute(
+                    f"SELECT source_id, target_id, weight, metadata"
+                    f" FROM connections INDEXED BY idx_connections_source_type"
+                    f" WHERE source_id IN ({src_ph}) AND type = 'related'"
+                    f" AND target_id IN ({tgt_ph})",
+                    [*src_batch, *tgt_batch],
+                ).fetchall()
+                for row in rows:
+                    states[(str(row["source_id"]), str(row["target_id"]))] = (
+                        float(row["weight"]),
+                        str(row["metadata"]),
+                    )
+        return states
+
     def list_duplicate_replacements(self, node_id: str) -> list[Node]:
         """Live exact copies, separately from semantic corrections."""
         return duplicate_replacements(self._conn, node_id)
