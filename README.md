@@ -92,12 +92,16 @@ and exercises all nine registered core tools locally.
 
 `scripts/test.sh` gives the suite its own short temporary root under `/tmp` and
 removes it afterwards, so an inherited host `TMPDIR` cannot push fixture paths
-past the postsession privacy guard. Child interpreters keep the selected
-`.cache/python-deps` directory on `PYTHONPATH`; selecting another backend,
-tokenizer, or dependency directory through `npm test` still overrides the
-defaults.
+past the postsession privacy guard. Full runs collect test IDs once and execute
+them across balanced parallel shards (`LM_TEST_JOBS`, defaulting to
+`min(max(cores / 2, 2), 8)` with an isolated short `TMPDIR` per shard; set
+`LM_TEST_JOBS=1` for a single serial process). Child interpreters keep the
+selected `.cache/python-deps` directory on `PYTHONPATH`; selecting another
+backend, tokenizer, or dependency directory through `npm test` still overrides
+the defaults.
 
-Explicit pytest targets are passed through unchanged; missing files and
+Explicit pytest targets and control flags (`-k`, `-x`, `--pdb`, `--co`, etc.)
+are passed through unchanged to a single pytest process; missing files and
 directories fail the run. Select individual node IDs to check them independently.
 When selecting a whole file or directory together with a node ID inside it, use
 `--keep-duplicates` to prevent pytest from absorbing the narrower selection.
