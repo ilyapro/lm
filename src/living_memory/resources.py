@@ -12,8 +12,7 @@ import json
 from living_memory.config import RetrievalSkewThresholds
 from living_memory.health_audit import (
     DEFAULT_LATENCY_QUERY,
-    access_metrics,
-    duplicate_density,
+    _duplicate_density_result,
     feedback_metrics,
     hot_recall_latency,
     instructions_metrics,
@@ -85,8 +84,10 @@ def memory_stats(store: MemoryStore) -> dict[str, Any]:
     """Return current counts, confidence, promotions and retrieval weights."""
 
     with store.read_snapshot():
-        counts, scopes = _stats_population(store)
-        confidence = confidence_summary(store)
+        population = _population_summary(store, include_scopes=True)
+        counts = population["counts"]
+        confidence = population["confidence"]
+        scopes = population["scopes"]
         promotions = promotion_summary(store)
     return {
         "uri": "memory://stats",
@@ -123,8 +124,9 @@ def memory_status(store: MemoryStore, scope: str | None = None) -> dict[str, Any
 
     normalized_scope = normalize_scope(scope) if scope else None
     with store.read_snapshot():
-        counts = count_nodes(store, scope=normalized_scope)
-        confidence = confidence_summary(store, scope=normalized_scope)
+        population = _population_summary(store, scope=normalized_scope)
+        counts = population["counts"]
+        confidence = population["confidence"]
         coverage = coverage_summary(store, scope=normalized_scope)
         promotions = promotion_summary(store, scope=normalized_scope)
     return {
@@ -298,42 +300,127 @@ def promotion_summary(store: MemoryStore, scope: str | None = None) -> dict[str,
     }
 
 
-def _stats_population(store: MemoryStore) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Reduce one population observation into stats counts and ordered scopes."""
+class _ScopeCounts:
+    """Collect the dynamic stats scope dimension during the population pass."""
 
-    rows = store.connection.execute(
-        """
-        SELECT scope, level, decayed, COUNT(*) AS count
+    def __init__(self) -> None:
+        self.scopes: dict[str, list[int]] = {}
+
+    def step(self, scope: Any, decayed: Any) -> None:
+        counts = self.scopes.setdefault(str(scope), [0, 0])
+        counts[0] += 1
+        if not int(decayed):
+            counts[1] += 1
+
+    def finalize(self) -> str:
+        return json.dumps([
+            {"scope": scope, "count": counts[0], "active": counts[1]}
+            for scope, counts in sorted(self.scopes.items())
+        ])
+
+
+def _population_summary(
+    store: MemoryStore,
+    *,
+    scope: str | None = None,
+    window_cutoff: str | None = None,
+    include_scopes: bool = False,
+) -> dict[str, Any]:
+    """Read counts, confidence, access and activity in one nodes pass."""
+
+    scope_clause = "WHERE scope = ?" if scope is not None else ""
+    scope_params = [scope] if scope is not None else []
+    scopes_select = ""
+    if include_scopes:
+        store.connection.create_aggregate("_lm_scope_counts", 2, _ScopeCounts)
+        scopes_select = ", COALESCE(_lm_scope_counts(scope, decayed), '[]') AS scope_counts"
+    row = store.connection.execute(
+        f"""
+        SELECT
+            COUNT(*) AS total,
+            SUM(CASE WHEN decayed = 0 THEN 1 ELSE 0 END) AS active,
+            SUM(CASE WHEN level = 'trace' AND decayed = 0 THEN 1 ELSE 0 END)
+                AS trace_active,
+            SUM(CASE WHEN level = 'trace' AND decayed != 0 THEN 1 ELSE 0 END)
+                AS trace_decayed,
+            SUM(CASE WHEN level = 'concept' AND decayed = 0 THEN 1 ELSE 0 END)
+                AS concept_active,
+            SUM(CASE WHEN level = 'concept' AND decayed != 0 THEN 1 ELSE 0 END)
+                AS concept_decayed,
+            SUM(CASE WHEN level = 'schema' AND decayed = 0 THEN 1 ELSE 0 END)
+                AS schema_active,
+            SUM(CASE WHEN level = 'schema' AND decayed != 0 THEN 1 ELSE 0 END)
+                AS schema_decayed,
+            SUM(CASE WHEN level NOT IN ('trace', 'concept', 'schema') THEN 1 ELSE 0 END)
+                AS other_levels,
+            COALESCE(AVG(CASE WHEN decayed = 0 THEN confidence END), 0.0)
+                AS avg_confidence,
+            COALESCE(MIN(CASE WHEN decayed = 0 THEN confidence END), 0.0)
+                AS min_confidence,
+            COALESCE(MAX(CASE WHEN decayed = 0 THEN confidence END), 0.0)
+                AS max_confidence,
+            SUM(CASE WHEN decayed = 0 AND access_count = 0 THEN 1 ELSE 0 END)
+                AS never_accessed_nodes,
+            SUM(CASE WHEN level = 'trace' AND decayed = 0 AND access_count = 0
+                     THEN 1 ELSE 0 END) AS never_accessed_traces,
+            SUM(CASE WHEN level = 'trace' AND decayed = 0 AND timestamp >= ?
+                     THEN 1 ELSE 0 END) AS remember_window
+            {scopes_select}
         FROM nodes
-        GROUP BY scope, level, decayed
-        ORDER BY scope, level
-        """
-    ).fetchall()
-    by_level = {
-        "trace": {"active": 0, "decayed": 0, "total": 0},
-        "concept": {"active": 0, "decayed": 0, "total": 0},
-        "schema": {"active": 0, "decayed": 0, "total": 0},
-    }
-    scopes: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        scope = str(row["scope"])
-        level = str(row["level"])
-        state = "decayed" if int(row["decayed"]) else "active"
-        count = int(row["count"])
-        level_counts = by_level.setdefault(level, {"active": 0, "decayed": 0, "total": 0})
-        level_counts[state] += count
-        level_counts["total"] += count
-        scope_counts = scopes.setdefault(scope, {"scope": scope, "count": 0, "active": 0})
-        scope_counts["count"] += count
-        if state == "active":
-            scope_counts["active"] += count
+        {scope_clause}
+        """,
+        [window_cutoff, *scope_params],
+    ).fetchone()
 
-    return {
+    active = int(row["active"] or 0)
+    trace_active = int(row["trace_active"] or 0)
+    by_level = {}
+    for level in ("trace", "concept", "schema"):
+        level_active = int(row[f"{level}_active"] or 0)
+        level_decayed = int(row[f"{level}_decayed"] or 0)
+        by_level[level] = {
+            "active": level_active,
+            "decayed": level_decayed,
+            "total": level_active + level_decayed,
+        }
+    counts = {
         "by_level": by_level,
-        "total": sum(level_counts["total"] for level_counts in by_level.values()),
-        "active": sum(level_counts["active"] for level_counts in by_level.values()),
-        "decayed": sum(level_counts["decayed"] for level_counts in by_level.values()),
-    }, list(scopes.values())
+        "total": int(row["total"]),
+        "active": active,
+        "decayed": int(row["total"]) - active,
+    }
+    if row["other_levels"]:
+        counts = count_nodes(store, scope=scope)
+
+    never_accessed_nodes = int(row["never_accessed_nodes"] or 0)
+    never_accessed_traces = int(row["never_accessed_traces"] or 0)
+    return {
+        "counts": counts,
+        "confidence": {
+            "count": active,
+            "average": float(row["avg_confidence"]),
+            "minimum": float(row["min_confidence"]),
+            "maximum": float(row["max_confidence"]),
+        },
+        "access": {
+            "active_nodes": {
+                "total": active,
+                "never_accessed": never_accessed_nodes,
+                "never_accessed_ratio": (
+                    never_accessed_nodes / active if active else None
+                ),
+            },
+            "active_traces": {
+                "total": trace_active,
+                "never_accessed": never_accessed_traces,
+                "never_accessed_ratio": (
+                    never_accessed_traces / trace_active if trace_active else None
+                ),
+            },
+        },
+        "remember_window": int(row["remember_window"] or 0),
+        "scopes": json.loads(row["scope_counts"]) if include_scopes else None,
+    }
 
 
 def retrieval_weights_summary(store: MemoryStore) -> list[dict[str, Any]]:
@@ -426,34 +513,42 @@ def _health_population(
         trace_params.append(normalized_scope)
     trace_where = " AND ".join(trace_clauses)
 
-    remember_window = int(
-        store.connection.execute(
-            f"SELECT COUNT(*) AS c FROM nodes WHERE {trace_where} AND timestamp >= ?",
-            list(trace_params) + [window_cutoff],
-        ).fetchone()["c"]
+    population = _population_summary(
+        store,
+        scope=normalized_scope,
+        window_cutoff=window_cutoff,
     )
+    remember_window = population["remember_window"]
     ratio = (recall_window / remember_window) if remember_window > 0 else None
 
-    dedup = duplicate_density(store, scope=normalized_scope)
-
     ages: list[float] = []
+    distinct_contents: set[Any] = set()
+    total_traces = 0
     now_epoch = now.timestamp()
 
     def dated_traces() -> Iterator[tuple[str, float]]:
+        nonlocal total_traces
         for row in age_rows:
+            total_traces += 1
+            if row["content"] is not None:
+                distinct_contents.add(row["content"])
             ref = row["last_accessed"] or row["timestamp"]
             if not ref:
                 continue
+            text = str(ref)
             try:
-                parsed = datetime.fromisoformat(str(ref).replace("Z", "+00:00"))
+                parsed = datetime.fromisoformat(text)
             except ValueError:
-                continue
+                try:
+                    parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+                except ValueError:
+                    continue
             age = max(0.0, now_epoch - parsed.timestamp())
             ages.append(age)
             yield str(row["id"]), age
 
     with closing(store.connection.execute(
-        f"SELECT id, timestamp, last_accessed FROM nodes WHERE {trace_where}",
+        f"SELECT id, timestamp, last_accessed, content FROM nodes WHERE {trace_where}",
         trace_params,
     )) as age_rows:
         if top_stale >= 1:
@@ -467,6 +562,7 @@ def _health_population(
                 pass
             stale_ids = []
     ages.sort()
+    dedup = _duplicate_density_result(total_traces, len(distinct_contents))
 
     stale_rows: list[Any] = []
     if stale_ids:
@@ -480,7 +576,7 @@ def _health_population(
             [json.dumps(stale_ids), *trace_params],
         ).fetchall()
 
-    counts = count_nodes(store, scope=normalized_scope)
+    counts = population["counts"]
     trace_counts = counts["by_level"]["trace"]
     decay_pool = trace_counts["active"] + trace_counts["decayed"]
     decay_rate = (trace_counts["decayed"] / decay_pool) if decay_pool > 0 else 0.0
@@ -524,7 +620,7 @@ def _health_population(
             cutoff=window_cutoff,
         ),
         "feedback": feedback,
-        "access": access_metrics(store, scope=normalized_scope),
+        "access": population["access"],
     }
 
 
