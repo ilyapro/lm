@@ -64,26 +64,61 @@ def source_relation_weight(
     return weight
 
 
-def source_relation_weight_sql(alias: str = "") -> str:
+def source_relation_weight_sql(alias: str = "", *, assume_semantic: bool = False) -> str:
     """SQL equivalent of source_relation_weight, before adjacency limits."""
     prefix = f"{alias}." if alias else ""
+    meta = f"{prefix}metadata"
     weight = f"MAX(0.0, {prefix}weight)"
-    kind = f"COALESCE(json_extract({prefix}metadata, '$.kind'), '')"
-    rule = f"COALESCE(json_extract({prefix}metadata, '$.rule'), '')"
-    basis = f"COALESCE(json_extract({prefix}metadata, '$.basis'), '')"
+    bs = "\\"
+    kind = f"COALESCE(json_extract({meta}, '$.kind'), '')"
+    rule = f"COALESCE(json_extract({meta}, '$.rule'), '')"
+    basis = f"COALESCE(json_extract({meta}, '$.basis'), '')"
     historical = f"{basis} IN ('implicit_recall_feedback', 'co_access', 'cluster')"
+    sem_clause = "" if assume_semantic else f" WHEN NOT {semantic_relation_sql(alias)} THEN 0.0"
     return (
-        f"CASE WHEN NOT {semantic_relation_sql(alias)} THEN 0.0"
+        f"CASE{sem_clause}"
         f" WHEN {prefix}type <> 'related' THEN {weight}"
-        f" WHEN {kind} = 'content_reference' AND ({historical} OR {rule} = 'R6')"
+        f" WHEN NOT (instr({meta}, 'co_access') OR instr({meta}, 'cluster')"
+        f" OR instr({meta}, 'implicit_recall_feedback') OR instr({meta}, 'R')"
+        f" OR instr({meta}, '{bs}')) THEN {weight}"
+        f" WHEN (instr({meta}, 'content_reference') OR instr({meta}, '{bs}'))"
+        f" AND {kind} = 'content_reference' AND ({historical} OR {rule} = 'R6')"
         f" THEN MIN({weight}, {CONTENT_REFERENCE_WEIGHT})"
-        f" WHEN {kind} = 'derived_from' AND ({historical} OR {rule} = 'R5a')"
+        f" WHEN (instr({meta}, 'derived_from') OR instr({meta}, '{bs}'))"
+        f" AND {kind} = 'derived_from' AND ({historical} OR {rule} = 'R5a')"
         f" THEN MIN({weight}, {DERIVED_FROM_WEIGHT})"
-        f" WHEN {rule} = 'R4a' THEN MIN({weight}, {CONTENT_REFERENCE_WEIGHT})"
-        f" WHEN {rule} = 'R4b' AND json_type({prefix}metadata, '$.files') = 'array'"
-        f" THEN MIN({weight}, 0.95, 0.5 + 0.15 * json_array_length({prefix}metadata, '$.files'))"
-        f" WHEN {basis} = 'cluster' THEN MIN({weight}, {CLUSTER_MEMBERSHIP_WEIGHT})"
-        f" WHEN {basis} = 'co_access' THEN 0.0 ELSE {weight} END"
+        f" WHEN (instr({meta}, 'R4a') OR instr({meta}, '{bs}'))"
+        f" AND {rule} = 'R4a' THEN MIN({weight}, {CONTENT_REFERENCE_WEIGHT})"
+        f" WHEN (instr({meta}, 'R4b') OR instr({meta}, '{bs}'))"
+        f" AND {rule} = 'R4b' AND json_type({meta}, '$.files') = 'array'"
+        f" THEN MIN({weight}, 0.95, 0.5 + 0.15 * json_array_length({meta}, '$.files'))"
+        f" WHEN (instr({meta}, 'cluster') OR instr({meta}, '{bs}'))"
+        f" AND {basis} = 'cluster' THEN MIN({weight}, {CLUSTER_MEMBERSHIP_WEIGHT})"
+        f" WHEN (instr({meta}, 'co_access') OR instr({meta}, '{bs}'))"
+        f" AND {basis} = 'co_access' THEN 0.0 ELSE {weight} END"
+    )
+
+
+def source_only_nonzero_hint_sql(alias: str = "connections") -> str:
+    """Strictly sound SQL pre-filter skipping rows proven to project to 0.0.
+
+    Excludes pure ``co_access`` edges (no file/reference/derivation/escape markers)
+    before endpoint admission probes. Every JSON escape (``\\``) bypasses the skip.
+    """
+    prefix = f"{alias}." if alias else ""
+    meta = f"{prefix}metadata"
+    bs = "\\"
+    return (
+        f"({prefix}weight > 0"
+        f" AND NOT ({prefix}type = 'related' AND instr({meta}, 'co_access')"
+        f" AND NOT instr({meta}, '{bs}')"
+        f" AND NOT instr({meta}, 'files')"
+        f" AND NOT instr({meta}, 'R4')"
+        f" AND NOT instr({meta}, 'R5a')"
+        f" AND NOT instr({meta}, 'R6')"
+        f" AND NOT instr({meta}, 'content_reference')"
+        f" AND NOT instr({meta}, 'derived_from')"
+        f" AND json_extract({meta}, '$.basis') = 'co_access'))"
     )
 
 
@@ -180,14 +215,23 @@ def needs_source_projection(relation_type: str, weight: float, metadata: Mapping
     return False
 
 
-def checked_weight_sql(alias: str = "connections", *, source_only: bool = False) -> str:
+def checked_weight_sql(
+    alias: str = "connections", *, source_only: bool = False, assume_semantic: bool = False,
+) -> str:
     """Only file-derived edges fetch endpoint contexts, by primary key."""
     meta = f"{alias}.metadata"
     weight = f"{alias}.weight"
-    other = source_relation_weight_sql(alias) if source_only else weight
+    bs = "\\"
+    other = (
+        source_relation_weight_sql(alias, assume_semantic=assume_semantic)
+        if source_only
+        else weight
+    )
     fields = "'$.repo', '$.worktree', '$.project', '$.files'"
     return (
-        f"CASE WHEN {alias}.type = 'related' AND (json_extract({meta}, '$.rule') = 'R4b'"
+        f"CASE WHEN {alias}.type = 'related'"
+        f" AND (instr({meta}, 'files') OR instr({meta}, 'R4b') OR instr({meta}, '{bs}'))"
+        f" AND (json_extract({meta}, '$.rule') = 'R4b'"
         f" OR json_extract({meta}, '$.basis') = 'shared_files'"
         f" OR json_extract({meta}, '$.rule_basis') = 'shared_files'"
         f" OR (json_type({meta}, '$.files') = 'array'"
@@ -267,14 +311,17 @@ def correction_sql(alias: str = "") -> str:
 def semantic_relation_sql(alias: str = "") -> str:
     """SQL equivalent of is_semantic_relation; filter before graph limits."""
     prefix = f"{alias}." if alias else ""
+    meta = f"{prefix}metadata"
+    bs = "\\"
     return (
         f"(({prefix}type <> 'supersedes' OR {correction_sql(alias)})"
         f" AND ({prefix}type <> 'caused'"
-        f" OR COALESCE(json_extract({prefix}metadata, '$.basis'), '') = 'explicit'"
-        f" OR (COALESCE(json_extract({prefix}metadata, '$.rule'), '') <> 'R2a'"
-        f" AND COALESCE(json_extract({prefix}metadata, '$.kind'), '') <> 'failure_resolution'))"
-        f" AND NOT ({prefix}type = 'related' AND "
-        f"COALESCE(json_extract({prefix}metadata, '$.basis'), '') = 'implicit_recall_feedback'"
-        f" AND COALESCE(json_extract({prefix}metadata, '$.kind'), '')"
+        f" OR COALESCE(json_extract({meta}, '$.basis'), '') = 'explicit'"
+        f" OR (COALESCE(json_extract({meta}, '$.rule'), '') <> 'R2a'"
+        f" AND COALESCE(json_extract({meta}, '$.kind'), '') <> 'failure_resolution'))"
+        f" AND NOT ({prefix}type = 'related'"
+        f" AND (instr({meta}, 'implicit_recall_feedback') OR instr({meta}, '{bs}'))"
+        f" AND COALESCE(json_extract({meta}, '$.basis'), '') = 'implicit_recall_feedback'"
+        f" AND COALESCE(json_extract({meta}, '$.kind'), '')"
         f" NOT IN ('content_reference', 'derived_from')))"
     )
