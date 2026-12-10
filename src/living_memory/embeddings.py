@@ -19,6 +19,14 @@ from typing import Any
 
 DEFAULT_EMBEDDING_MODEL = "paraphrase-multilingual-MiniLM-L12-v2"
 EMBEDDING_DIMENSIONS = 384
+DEFAULT_EMBEDDING_CPU_THREADS = 2
+_EMBEDDING_THREADS_ENV_VAR = "LIVING_MEMORY_EMBEDDING_THREADS"
+_OPERATOR_THREAD_ENV_VARS = (
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "TORCH_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+)
 
 _LOG = logging.getLogger(__name__)
 _WARNED_FALLBACKS: set[str] = set()
@@ -701,9 +709,9 @@ class LocalEmbeddingModel:
         if cache_key in _MODEL_CACHE:
             self._model = _MODEL_CACHE[cache_key]
             self._load_attempted = True
-            dimension = self._model.get_sentence_embedding_dimension()
+            dimension = _model_embedding_dimension(self._model)
             if dimension:
-                self.dimensions = int(dimension)
+                self.dimensions = dimension
             return self._model
 
         if self._load_attempted:
@@ -731,15 +739,16 @@ class LocalEmbeddingModel:
             self._warn_fallback("sentence-transformers is not installed", exc)
             return None
 
+        _configure_embedding_cpu_threads()
         try:
             if enforce_offline:
                 with _offline_model_loading():
                     self._model = SentenceTransformer(model_source)
             else:
                 self._model = SentenceTransformer(model_source)
-            dimension = self._model.get_sentence_embedding_dimension()
+            dimension = _model_embedding_dimension(self._model)
             if dimension:
-                self.dimensions = int(dimension)
+                self.dimensions = dimension
             _MODEL_CACHE[cache_key] = self._model
         except Exception as exc:  # pragma: no cover - depends on local model cache/network
             self._warn_fallback(f"could not load embedding model {model_source!r}", exc)
@@ -759,6 +768,66 @@ class LocalEmbeddingModel:
             reason,
             exc_info=(type(exc), exc, exc.__traceback__),
         )
+
+
+def _parse_positive_thread_count(raw: str) -> int | None:
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def _configure_embedding_cpu_threads() -> None:
+    """Bound PyTorch intra-op CPU threads before loading a local encoder.
+
+    Respects explicit ``LIVING_MEMORY_EMBEDDING_THREADS`` or operator OpenMP/BLAS
+    thread variables; otherwise caps PyTorch's default to
+    ``DEFAULT_EMBEDDING_CPU_THREADS`` to avoid OpenMP spin-barrier convoying on
+    small MiniLM matmuls under concurrent workloads.
+    """
+
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+
+    torch = sys.modules.get("torch")
+    if torch is None:
+        if getattr(sys.modules.get("sentence_transformers"), "__file__", None) is None:
+            return
+        try:
+            import torch as imported_torch
+        except ImportError:
+            return
+        torch = imported_torch
+
+    raw_override = os.environ.get(_EMBEDDING_THREADS_ENV_VAR)
+    if raw_override is not None and raw_override.strip():
+        requested = _parse_positive_thread_count(raw_override.strip())
+        if requested is not None:
+            torch.set_num_threads(requested)
+            return
+        _LOG.warning(
+            "ignoring invalid %s=%r; applying default CPU thread policy",
+            _EMBEDDING_THREADS_ENV_VAR,
+            raw_override,
+        )
+
+    if any((os.environ.get(name) or "").strip() for name in _OPERATOR_THREAD_ENV_VARS):
+        return
+
+    current = int(torch.get_num_threads())
+    target = min(current, DEFAULT_EMBEDDING_CPU_THREADS)
+    if target > 0 and target != current:
+        torch.set_num_threads(target)
+
+
+def _model_embedding_dimension(model: Any) -> int | None:
+    getter = getattr(model, "get_embedding_dimension", None)
+    if not callable(getter):
+        getter = getattr(model, "get_sentence_embedding_dimension", None)
+    if not callable(getter):
+        return None
+    dimension = getter()
+    return int(dimension) if dimension else None
 
 
 def _sentence_transformers_installed() -> bool:
