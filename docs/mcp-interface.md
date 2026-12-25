@@ -759,7 +759,7 @@ Input:
 event's own* result nodes from its own database and recomputes containment with
 `grounding.ground_results(..., min_containment=RECALL_CREDIT_MIN_CONTAINMENT)` —
 the same gate the live credit path uses (0.22 since the September 2026
-recalibration, `artifacts/grounding/recalibration-2026-09.md`;
+recalibration, `artifacts/grounding/recalibration-2026-09.json`;
 `LM_GROUNDING_MIN_CONTAINMENT` overrides it for a process). A `grounded`,
 `containment` or
 `useful` verdict asserted anywhere in the payload is never read. Grounding runs
@@ -881,7 +881,7 @@ lookup and a later grounded closure credit the pair once, whichever comes
 first; ids the recall never delivered, lookups from another transport, and
 lookups outside the window credit nothing. `LM_LOOKUP_CREDIT_POLICY=off`
 keeps the record and skips the credit. The credit is derived from the lookup
-and never fails it. Measured in `artifacts/grounding/lookup-credit.md`.
+and never fails it.
 
 ### `memory_consolidate`
 

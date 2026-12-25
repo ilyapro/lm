@@ -150,7 +150,7 @@ without changing the other surface.
    `memory_*` payload); the server loads *that event's own* result nodes from
    its own database and recomputes containment with the same gate the live
    path uses (`RECALL_CREDIT_MIN_CONTAINMENT`, 0.22 since the September 2026
-   recalibration in `artifacts/grounding/recalibration-2026-09.md`), so a
+   recalibration in `artifacts/grounding/recalibration-2026-09.json`), so a
    verdict asserted by the client is never read. Grounded
    results earn the same `feedback.apply_retrieval_feedback` call with the same
    `max(0.2, 1 / (rank + 1))` decay under the *event's* scope, plus anchor
@@ -465,7 +465,7 @@ Lexical normalization has one switch of its own: `LM_TOKENIZE_CYRILLIC_STEM`
 stemmer and the BM25 prefix terms off, see [`nodes_fts`](#nodes_fts)). The
 grounding gate has one too: `LM_GROUNDING_MIN_CONTAINMENT`, a decimal in
 `(0, 1]` that replaces `grounding.DEFAULT_MIN_CONTAINMENT` (0.22, calibrated in
-`artifacts/grounding/recalibration-2026-09.md`) for the process; it is read
+`artifacts/grounding/recalibration-2026-09.json`) for the process; it is read
 once at import, so it must be in the server's environment before start, and a
 value that is not a finite number in that range is logged and ignored. The
 lookup usage signal has two: `LM_LOOKUP_CREDIT_POLICY` (`delivered` by
@@ -476,8 +476,6 @@ recording the lookup event and credits nothing; an unknown value falls back
 to the default, like `LM_RECALL_CREDIT_POLICY`) and
 `LM_LOOKUP_CREDIT_WINDOW_SECONDS` (how far back a lookup may reach for its
 delivering event, 86400 by default; unparsable or non-positive falls back).
-Measurements: `artifacts/grounding/lookup-credit.md` and the integrated
-`artifacts/grounding/usage-signal-after.md`.
 
 ```toml
 [storage]

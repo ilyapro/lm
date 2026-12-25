@@ -3,14 +3,8 @@
 This is for the operator. Nothing here has been deployed, restarted or put
 into any host's env. Every valve below is **off by default**, and turning one
 on is the operator's decision. The numbers come from the pre-registered
-live-path measurement:
-
-- `artifacts/recall-precision/prereg.md`: arms, pass lines and frozen values,
-  committed before the holdout run
-- `artifacts/recall-precision/report.md`: per-host verdicts
-- `artifacts/recall-precision/results.json`: the underlying numbers
-
-sfx and alt are measured separately, and the numbers are never merged.
+live-path measurement (sfx and alt were measured separately, and the numbers
+are never merged).
 
 ## Recommendation per valve
 
@@ -172,18 +166,6 @@ valves do not need it.
 
 ## Re-measuring
 
-The snapshots and split are frozen, and their sha256 values are in
-`artifacts/recall-precision/split.json`. To re-measure on fresh data, take new
-snapshots and a new split with `scripts/recall_precision_replay.py`
-`snapshot`/`split`. Then run the driver on each host separately, with thread
-limits because sfx is shared:
-
-```
-OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4 nice -n 10 \
-  python3 artifacts/recall-precision/runs/driver.py --host sfx --segment holdout \
-  --arm gate:LM_RECALL_MIN_SCORE=0.35,LM_RECALL_GATE_FORM=drop \
-  --workdir /tmp/rp --out /tmp/rp/holdout-sfx.json
-```
-
-The driver sets the production LM_* env itself. The demotion census is
-`scripts/query_demotion_strength_census.py --db <snapshot> --since <holdout start>`.
+To re-measure on fresh data, take new snapshots and a new split with
+`scripts/recall_precision_replay.py` `snapshot`/`split`/`run`. The demotion
+census is `scripts/query_demotion_strength_census.py --db <snapshot> --since <holdout start>`.

@@ -50,9 +50,9 @@ post-session stage is graded on a metric it cannot write to.
 ## Why grounding runs per item, with a maximum, and not over one concatenation
 
 Containment is the IDF-weighted share of a **node's** tokens that appear in the
-graded document. The threshold was calibrated (0.25 in June,
-`artifacts/grounding/calibration.md`, 72,023 result/trace pairs; 0.22 since
-September 2026, `artifacts/grounding/recalibration-2026-09.md`) with the
+graded document. The threshold was calibrated (0.25 initially over 72,023
+result/trace pairs; 0.22 since September 2026,
+`artifacts/grounding/recalibration-2026-09.json`) with the
 consuming `memory_remember` trace as that document — a trace-sized text.
 
 Concatenating a whole session into one document and grading against it would
@@ -319,13 +319,13 @@ Adopted, in `attestation.py`:
   should still be able to send them all; the total is what bounds the noise.
 
 Nothing else moved at the time. `ATTESTATION_MIN_CONTAINMENT` and
-`RECALL_CREDIT_MIN_CONTAINMENT` stayed at 0.25: that value was calibrated in
-`artifacts/grounding/calibration.md` and moving it to make a number look better
+`RECALL_CREDIT_MIN_CONTAINMENT` stayed at 0.25: moving a calibrated grounding
+threshold to make a number look better
 is exactly the "optimize the applicability metric" failure the design forbids.
 Since September 2026 both are 0.22 through the shared
 `grounding.DEFAULT_MIN_CONTAINMENT`, recalibrated on the live credit corpus
 against an encoder-relatedness signal/noise criterion
-(`artifacts/grounding/recalibration-2026-09.md`), not on this metric. The
+(`artifacts/grounding/recalibration-2026-09.json`), not on this metric. The
 shuffled-session bounds in the table above were measured at 0.25 and have not
 been re-measured at 0.22; a lower gate can only raise them, so the attestation
 applicability rate needs a fresh shuffled run before it is read against the
