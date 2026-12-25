@@ -219,6 +219,10 @@ class AutoConsolidationScheduler:
         session_weight_handoff_seconds: float = 0.01,
         purge_decayed_embeddings: Callable[[], _DrainResult] | None = None,
         decayed_embedding_handoff_seconds: float = 0.01,
+        purge_decayed_connections: Callable[[], _DrainResult] | None = None,
+        decayed_connection_handoff_seconds: float = 0.01,
+        prune_recall_telemetry: Callable[[], _DrainResult] | None = None,
+        recall_telemetry_handoff_seconds: float = 0.01,
     ) -> None:
         self._run_pass = run_pass
         self._load_pending = load_pending
@@ -258,6 +262,17 @@ class AutoConsolidationScheduler:
                 purge_decayed_embeddings,
                 "decayed embedding purge",
                 handoff_seconds=decayed_embedding_handoff_seconds,
+            ),
+            "decayed_connections": _BackgroundDrainTask(
+                purge_decayed_connections,
+                "decayed connection purge",
+                handoff_seconds=decayed_connection_handoff_seconds,
+            ),
+            "recall_telemetry": _BackgroundDrainTask(
+                prune_recall_telemetry,
+                "recall telemetry prune",
+                handoff_seconds=recall_telemetry_handoff_seconds,
+                report_scheduled=True,
             ),
         }
         self._thread: threading.Thread | None = None
@@ -425,6 +440,18 @@ class AutoConsolidationScheduler:
         """Wake the shared worker to purge derived embeddings of decayed nodes."""
         return self._activate_drain("decayed_embeddings")
 
+    def request_decayed_connection_purge(self) -> bool:
+        """Wake the shared worker to purge dead non-correction connections of decayed nodes."""
+        return self._activate_drain("decayed_connections")
+
+    def request_recall_telemetry_prune(self) -> bool:
+        """Wake the shared worker to prune/compact expired recall telemetry in batches."""
+        return self._activate_drain("recall_telemetry")
+
+    def schedule_recall_telemetry_prune(self, delay_seconds: float) -> bool:
+        """Schedule a future background check for expired recall telemetry."""
+        return self._activate_drain("recall_telemetry", delay_seconds)
+
     # -- observation -----------------------------------------------------
 
     def status(self) -> dict[str, Any]:
@@ -446,6 +473,12 @@ class AutoConsolidationScheduler:
     def decayed_embedding_purge_status(self) -> dict[str, Any]:
         return self._drain_status("decayed_embeddings")
 
+    def decayed_connection_purge_status(self) -> dict[str, Any]:
+        return self._drain_status("decayed_connections")
+
+    def recall_telemetry_prune_status(self) -> dict[str, Any]:
+        return self._drain_status("recall_telemetry")
+
     def last_result(self, scope: str) -> dict[str, Any] | None:
         with self._cond:
             entry = self._last.get(scope)
@@ -462,6 +495,14 @@ class AutoConsolidationScheduler:
     def wait_decayed_embedding_purge_idle(self, timeout: float | None = None) -> bool:
         """Block until background decayed-embedding purging is quiescent."""
         return self._wait_until(self._drain_tasks["decayed_embeddings"].is_idle, timeout)
+
+    def wait_decayed_connection_purge_idle(self, timeout: float | None = None) -> bool:
+        """Block until background decayed-connection purging is quiescent."""
+        return self._wait_until(self._drain_tasks["decayed_connections"].is_idle, timeout)
+
+    def wait_recall_telemetry_prune_idle(self, timeout: float | None = None) -> bool:
+        """Block until background recall-telemetry pruning is quiescent."""
+        return self._wait_until(self._drain_tasks["recall_telemetry"].is_idle, timeout)
 
     def wait_idle(self, timeout: float | None = None, *, include_retries: bool = False) -> bool:
         """Block until no pass runs and no request or snapshot awaits work.

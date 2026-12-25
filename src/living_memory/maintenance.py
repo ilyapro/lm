@@ -16,6 +16,8 @@ from living_memory.health_audit import open_read_only_store
 from living_memory.models import RetrievalPolicyFloors, RetrievalWeights
 from living_memory.scope import scope_family
 from living_memory.storage import (
+    DEFAULT_DECAYED_CONNECTION_PURGE_BATCH,
+    DEFAULT_RECALL_TELEMETRY_PRUNE_BATCH,
     DEFAULT_SESSION_RETRIEVAL_WEIGHT_PRUNE_BATCH,
     MemoryStore,
     _weights_from_row,
@@ -198,6 +200,143 @@ def prune_stale_session_retrieval_weights(
     }
 
 
+def prune_recall_telemetry(
+    store: MemoryStore,
+    *,
+    max_age_days: float | None = None,
+    limit: int | None = None,
+    batch_size: int = DEFAULT_RECALL_TELEMETRY_PRUNE_BATCH,
+    now: datetime | None = None,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Audit or prune/compact expired recall telemetry in bounded batches.
+
+    Dry-run mode is the default and performs zero writes. Apply mode drains in
+    bounded batches using :meth:`MemoryStore.prune_recall_telemetry`.
+    """
+
+    effective_ttl = (
+        store.config.recall_telemetry_retention_days
+        if max_age_days is None
+        else float(max_age_days)
+    )
+    if not apply:
+        with store.read_snapshot():
+            summary = store.recall_telemetry_prune_summary(
+                max_age_days=effective_ttl, now=now,
+            )
+        return {
+            "mode": "dry-run",
+            "applied": False,
+            "max_age_days": effective_ttl,
+            "cutoff": summary["cutoff"],
+            "counts": summary["counts"],
+            "affected_count": summary["total_affected"],
+        }
+
+    step_limit = int(batch_size)
+    if step_limit < 1:
+        raise ValueError("batch_size must be positive")
+    remaining = None if limit is None else int(limit)
+    if remaining is not None and remaining < 1:
+        raise ValueError("limit must be positive")
+
+    totals: dict[str, int] = {
+        "recall_delivery_history": 0,
+        "recall_history_result_nodes": 0,
+        "recall_history_events": 0,
+        "recall_map_observations": 0,
+        "recall_feedback_marks": 0,
+        "recall_events_compacted": 0,
+        "recall_events_deleted": 0,
+    }
+    batches = 0
+    while True:
+        chunk_limit = step_limit if remaining is None else min(step_limit, remaining)
+        if chunk_limit < 1:
+            break
+        step = store.prune_recall_telemetry(
+            max_age_days=effective_ttl,
+            limit=chunk_limit,
+            now=now,
+        )
+        step_total = sum(step.values())
+        if step_total == 0:
+            break
+        batches += 1
+        for key, value in step.items():
+            totals[key] = totals.get(key, 0) + value
+        if remaining is not None:
+            remaining -= step_total
+            if remaining <= 0:
+                break
+
+    return {
+        "mode": "apply",
+        "applied": True,
+        "max_age_days": effective_ttl,
+        "counts": totals,
+        "affected_count": sum(totals.values()),
+        "batches": batches,
+    }
+
+
+def prune_decayed_connections(
+    store: MemoryStore,
+    *,
+    limit: int | None = None,
+    batch_size: int = DEFAULT_DECAYED_CONNECTION_PURGE_BATCH,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Audit or purge dead non-correction connections touching decayed nodes.
+
+    Dry-run mode is the default and performs zero writes. Apply mode drains in
+    bounded batches using :meth:`MemoryStore.purge_decayed_connections`,
+    strictly preserving ``supersedes`` and provenance edges.
+    """
+
+    if not apply:
+        with store.read_snapshot():
+            count = store.count_decayed_connections()
+        return {
+            "mode": "dry-run",
+            "applied": False,
+            "affected_count": count,
+        }
+
+    step_limit = int(batch_size)
+    if step_limit < 1:
+        raise ValueError("batch_size must be positive")
+    remaining = None if limit is None else int(limit)
+    if remaining is not None and remaining < 1:
+        raise ValueError("limit must be positive")
+
+    deleted_total = 0
+    batches = 0
+    while True:
+        chunk_limit = step_limit if remaining is None else min(step_limit, remaining)
+        if chunk_limit < 1:
+            break
+        deleted = store.purge_decayed_connections(limit=chunk_limit)
+        if deleted == 0:
+            break
+        batches += 1
+        deleted_total += deleted
+        if remaining is not None:
+            remaining -= deleted
+            if remaining <= 0:
+                break
+        if deleted < chunk_limit:
+            break
+
+    return {
+        "mode": "apply",
+        "applied": True,
+        "affected_count": deleted_total,
+        "batches": batches,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -205,6 +344,10 @@ def main(argv: list[str] | None = None) -> int:
         return _run_reseat_floors(args)
     if args.command == "prune-session-weights":
         return _run_prune_session_weights(args)
+    if args.command == "prune-recall-telemetry":
+        return _run_prune_recall_telemetry(args)
+    if args.command == "prune-decayed-connections":
+        return _run_prune_decayed_connections(args)
     parser.error("missing command")
     return 2
 
@@ -252,6 +395,53 @@ def _run_prune_session_weights(args: Any) -> int:
         print(f"prune-session-weights: {exc}", file=sys.stderr)
         return 2
     payload = {"command": "prune-session-weights", **result}
+    print(json.dumps(payload, ensure_ascii=True, sort_keys=True, indent=2))
+    return 0
+
+
+def _run_prune_recall_telemetry(args: Any) -> int:
+    try:
+        config = _resolve_config(db_path=args.db or args.sqlite_file, config_path=args.config)
+        store = (
+            MemoryStore(config)
+            if args.apply
+            else open_read_only_store(config.db_path, config=config)
+        )
+        with store:
+            result = prune_recall_telemetry(
+                store,
+                max_age_days=args.max_age_days,
+                limit=args.limit,
+                batch_size=args.batch_size,
+                apply=args.apply,
+            )
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        print(f"prune-recall-telemetry: {exc}", file=sys.stderr)
+        return 2
+    payload = {"command": "prune-recall-telemetry", **result}
+    print(json.dumps(payload, ensure_ascii=True, sort_keys=True, indent=2))
+    return 0
+
+
+def _run_prune_decayed_connections(args: Any) -> int:
+    try:
+        config = _resolve_config(db_path=args.db or args.sqlite_file, config_path=args.config)
+        store = (
+            MemoryStore(config)
+            if args.apply
+            else open_read_only_store(config.db_path, config=config)
+        )
+        with store:
+            result = prune_decayed_connections(
+                store,
+                limit=args.limit,
+                batch_size=args.batch_size,
+                apply=args.apply,
+            )
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        print(f"prune-decayed-connections: {exc}", file=sys.stderr)
+        return 2
+    payload = {"command": "prune-decayed-connections", **result}
     print(json.dumps(payload, ensure_ascii=True, sort_keys=True, indent=2))
     return 0
 
@@ -334,6 +524,64 @@ def _build_parser() -> ArgumentParser:
         "--apply",
         action="store_true",
         help="Delete eligible stale session:* retrieval-weight rows in bounded batches.",
+    )
+
+    telemetry = subcommands.add_parser(
+        "prune-recall-telemetry",
+        help="Audit or prune/compact expired recall telemetry outside active windows.",
+    )
+    telemetry.add_argument("sqlite_file", nargs="?", help="SQLite database file. Defaults to the configured path.")
+    telemetry.add_argument("--db", dest="db", help="SQLite database file. Overrides the optional positional path.")
+    telemetry.add_argument("--config", help="Optional TOML config path.")
+    telemetry.add_argument(
+        "--max-age-days",
+        type=float,
+        default=None,
+        help="Retention TTL in days (defaults to config; <= 0 disables pruning).",
+    )
+    telemetry.add_argument("--limit", type=int, default=None, help="Optional maximum number of rows to affect.")
+    telemetry.add_argument(
+        "--batch-size",
+        type=int,
+        default=DEFAULT_RECALL_TELEMETRY_PRUNE_BATCH,
+        help="Maximum rows processed per write transaction batch.",
+    )
+    telemetry_mode = telemetry.add_mutually_exclusive_group()
+    telemetry_mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Audit an existing database read-only, without initialization or migration (default).",
+    )
+    telemetry_mode.add_argument(
+        "--apply",
+        action="store_true",
+        help="Prune and compact expired recall telemetry in bounded batches.",
+    )
+
+    dead_conns = subcommands.add_parser(
+        "prune-decayed-connections",
+        help="Audit or purge dead non-correction connections touching decayed nodes.",
+    )
+    dead_conns.add_argument("sqlite_file", nargs="?", help="SQLite database file. Defaults to the configured path.")
+    dead_conns.add_argument("--db", dest="db", help="SQLite database file. Overrides the optional positional path.")
+    dead_conns.add_argument("--config", help="Optional TOML config path.")
+    dead_conns.add_argument("--limit", type=int, default=None, help="Optional maximum number of edges to delete.")
+    dead_conns.add_argument(
+        "--batch-size",
+        type=int,
+        default=DEFAULT_DECAYED_CONNECTION_PURGE_BATCH,
+        help="Maximum edges deleted per write transaction batch.",
+    )
+    dead_conns_mode = dead_conns.add_mutually_exclusive_group()
+    dead_conns_mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Audit an existing database read-only, without initialization or migration (default).",
+    )
+    dead_conns_mode.add_argument(
+        "--apply",
+        action="store_true",
+        help="Delete eligible dead non-correction connections in bounded batches.",
     )
     return parser
 

@@ -95,6 +95,8 @@ from living_memory.feedback import (
 from living_memory.http_sessions import install_persistent_http_sessions
 from living_memory import storage as storage_module
 from living_memory.storage import (
+    DEFAULT_DECAYED_CONNECTION_PURGE_BATCH,
+    DEFAULT_RECALL_TELEMETRY_PRUNE_BATCH,
     DEFAULT_SESSION_RETRIEVAL_WEIGHT_PRUNE_BATCH,
     MemoryStore,
 )
@@ -509,10 +511,16 @@ def _register_admin_routes(
                 {"ok": False, "error": str(exc), "duration_ms": duration_ms},
                 status_code=500,
             )
-        if _decayed_embedding_purge_due_after_sweep(result):
-            scheduler = getattr(mcp, "auto_consolidation", None)
-            if scheduler is not None:
+        scheduler = getattr(mcp, "auto_consolidation", None)
+        if scheduler is not None:
+            if _decayed_embedding_purge_due_after_sweep(result):
                 scheduler.request_decayed_embedding_purge()
+                scheduler.request_decayed_connection_purge()
+            if result is not None and result.get("swept") is True:
+                with runtime_lock:
+                    telemetry_due = _recall_telemetry_prune_due_after_sweep(store, result)
+                if telemetry_due:
+                    scheduler.request_recall_telemetry_prune()
         duration_ms = int((_time.perf_counter() - started) * 1000)
         payload: dict[str, Any] = {"ok": True, "duration_ms": duration_ms}
         if result is None:
@@ -1109,6 +1117,8 @@ def _register_tools(
         scheduler.request_anchor_drain()
     _schedule_initial_session_weight_prune(store, runtime_lock, scheduler)
     _schedule_initial_decayed_embedding_purge(store, runtime_lock, scheduler)
+    _schedule_initial_decayed_connection_purge(store, runtime_lock, scheduler)
+    _schedule_initial_recall_telemetry_prune(store, runtime_lock, scheduler)
     # Read once per server, like every description: the experiment switches
     # arms by restarting a sandbox server with LM_EXPLICIT_FEEDBACK_PROMPT.
     prompt_arm = _explicit_feedback_prompt_arm()
@@ -1173,6 +1183,7 @@ def _register_tools(
             auto_decay = _maybe_decay_sweep(store)
             stale_session_weights_due = _session_weight_prune_due_after_sweep(store, auto_decay)
             decayed_embeddings_due = _decayed_embedding_purge_due_after_sweep(auto_decay)
+            recall_telemetry_due = _recall_telemetry_prune_due_after_sweep(store, auto_decay)
             # Knowledge and required recall feedback have one durable outcome.
             # Optional marks remain nonfatal, but roll back with a failed write.
             with store.transaction():
@@ -1240,6 +1251,9 @@ def _register_tools(
         )
         if decayed_embeddings_due:
             scheduler.request_decayed_embedding_purge()
+            scheduler.request_decayed_connection_purge()
+        if recall_telemetry_due:
+            scheduler.request_recall_telemetry_prune()
         return response
 
     @mcp.tool(description=protocol_texts["memory_teach"])
@@ -1441,10 +1455,14 @@ def _register_tools(
         with runtime_lock:
             auto_decay = _maybe_decay_sweep(store)
             stale_session_weights_due = _session_weight_prune_due_after_sweep(store, auto_decay)
+            recall_telemetry_due = _recall_telemetry_prune_due_after_sweep(store, auto_decay)
         if stale_session_weights_due:
             scheduler.request_session_weight_prune()
         if _decayed_embedding_purge_due_after_sweep(auto_decay):
             scheduler.request_decayed_embedding_purge()
+            scheduler.request_decayed_connection_purge()
+        if recall_telemetry_due:
+            scheduler.request_recall_telemetry_prune()
         if prepared_query.text:
             recall_service.refresh_pending_chunks(
                 query=prepared_query, scope=scope, ambient_context=ambient_context, guard=lambda: runtime_lock,
@@ -1876,10 +1894,16 @@ def _register_tools(
             stale_session_weights_due = _session_weight_prune_due_after_sweep(
                 store, auto_decay, check_always=True,
             )
+            recall_telemetry_due = _recall_telemetry_prune_due_after_sweep(
+                store, auto_decay, check_always=True,
+            )
         if stale_session_weights_due:
             scheduler.request_session_weight_prune()
         if _decayed_embedding_purge_due_after_sweep(auto_decay):
             scheduler.request_decayed_embedding_purge()
+            scheduler.request_decayed_connection_purge()
+        if recall_telemetry_due:
+            scheduler.request_recall_telemetry_prune()
         result = consolidation_service.memory_consolidate(
             scope=scope, force=force, guard=lambda: _consolidation_step(runtime_lock),
         )
@@ -1897,7 +1921,8 @@ def _register_tools(
             try:
                 with runtime_lock, store.transaction():
                     node = consolidation_service.memory_forget(id, reason, preparation=preparation)
-                    return {"node": node_to_dict(node)}
+                scheduler.request_decayed_connection_purge()
+                return {"node": node_to_dict(node)}
             except _DerivedOutputRequired as needed:
                 needed.prepare(store, preparation)
 
@@ -2330,6 +2355,10 @@ _BACKGROUND_SESSION_WEIGHT_PRUNE_BATCH_LIMIT = DEFAULT_SESSION_RETRIEVAL_WEIGHT_
 _BACKGROUND_SESSION_WEIGHT_PRUNE_HANDOFF_SECONDS = 0.01
 _BACKGROUND_DECAYED_EMBEDDING_PURGE_BATCH_LIMIT = DEFAULT_DECAYED_EMBEDDING_PURGE_BATCH
 _BACKGROUND_DECAYED_EMBEDDING_PURGE_HANDOFF_SECONDS = 0.01
+_BACKGROUND_DECAYED_CONNECTION_PURGE_BATCH_LIMIT = DEFAULT_DECAYED_CONNECTION_PURGE_BATCH
+_BACKGROUND_DECAYED_CONNECTION_PURGE_HANDOFF_SECONDS = 0.01
+_BACKGROUND_RECALL_TELEMETRY_PRUNE_BATCH_LIMIT = DEFAULT_RECALL_TELEMETRY_PRUNE_BATCH
+_BACKGROUND_RECALL_TELEMETRY_PRUNE_HANDOFF_SECONDS = 0.01
 
 
 def _has_decayed_embeddings(store: MemoryStore) -> bool:
@@ -2387,6 +2416,84 @@ def _schedule_initial_decayed_embedding_purge(
         return
     if has_decayed:
         scheduler.request_decayed_embedding_purge()
+
+
+def _schedule_initial_decayed_connection_purge(
+    store: MemoryStore,
+    runtime_lock: Any,
+    scheduler: AutoConsolidationScheduler,
+) -> None:
+    try:
+        with runtime_lock:
+            has_dead = store.has_decayed_connections()
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "could not inspect initial decayed connections", exc_info=True,
+        )
+        return
+    if has_dead:
+        scheduler.request_decayed_connection_purge()
+
+
+def _recall_telemetry_retention_days(store: MemoryStore) -> float:
+    """Read ``LM_RECALL_TELEMETRY_RETENTION_DAYS`` (default from config; <= 0 disables)."""
+
+    raw = os.environ.get("LM_RECALL_TELEMETRY_RETENTION_DAYS")
+    if raw is not None and raw.strip():
+        try:
+            value = float(raw.strip())
+        except ValueError:
+            value = store.config.recall_telemetry_retention_days
+        else:
+            if not math.isfinite(value):
+                value = store.config.recall_telemetry_retention_days
+        return value
+    return float(store.config.recall_telemetry_retention_days)
+
+
+def _recall_telemetry_prune_due_after_sweep(
+    store: MemoryStore,
+    auto_decay: Mapping[str, Any] | None,
+    *,
+    check_always: bool = False,
+) -> bool:
+    if not check_always and not (auto_decay is not None and auto_decay.get("swept") is True):
+        return False
+    ttl_days = _recall_telemetry_retention_days(store)
+    if ttl_days <= 0.0:
+        return False
+    try:
+        delay = store.next_recall_telemetry_prune_delay(max_age_days=ttl_days)
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "could not check recall telemetry retention", exc_info=True,
+        )
+        return False
+    return delay is not None and delay <= 0.0
+
+
+def _schedule_initial_recall_telemetry_prune(
+    store: MemoryStore,
+    runtime_lock: Any,
+    scheduler: AutoConsolidationScheduler,
+) -> None:
+    ttl_days = _recall_telemetry_retention_days(store)
+    if ttl_days <= 0.0:
+        return
+    try:
+        with runtime_lock:
+            delay = store.next_recall_telemetry_prune_delay(max_age_days=ttl_days)
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "could not inspect initial recall telemetry retention", exc_info=True,
+        )
+        return
+    if delay is None:
+        return
+    if delay <= 0.0:
+        scheduler.request_recall_telemetry_prune()
+    else:
+        scheduler.schedule_recall_telemetry_prune(delay_seconds=max(1.0, delay))
 
 
 def _session_retrieval_weight_ttl_days(store: MemoryStore) -> float:
@@ -2535,6 +2642,34 @@ def _build_auto_consolidation(
             return "more"
         return "done"
 
+    def purge_decayed_connections() -> str:
+        batch_limit = _BACKGROUND_DECAYED_CONNECTION_PURGE_BATCH_LIMIT
+        with runtime_lock:
+            purged = store.purge_decayed_connections(limit=batch_limit)
+        if purged >= batch_limit:
+            return "more"
+        return "done"
+
+    def prune_recall_telemetry() -> tuple[str, float | None]:
+        ttl_days = _recall_telemetry_retention_days(store)
+        if ttl_days <= 0.0:
+            return ("done", None)
+        batch_limit = _BACKGROUND_RECALL_TELEMETRY_PRUNE_BATCH_LIMIT
+        with runtime_lock:
+            pruned = store.prune_recall_telemetry(
+                max_age_days=ttl_days,
+                limit=batch_limit,
+            )
+            if any(value >= batch_limit for value in pruned.values()) or sum(pruned.values()) > 0:
+                next_delay = store.next_recall_telemetry_prune_delay(max_age_days=ttl_days)
+                if next_delay is not None and next_delay <= 0.0:
+                    return ("more", None)
+            else:
+                next_delay = store.next_recall_telemetry_prune_delay(max_age_days=ttl_days)
+        if next_delay is not None:
+            return ("done", max(1.0, next_delay))
+        return ("done", None)
+
     return AutoConsolidationScheduler(
         run_pass,
         load_pending=load_pending,
@@ -2547,6 +2682,10 @@ def _build_auto_consolidation(
         session_weight_handoff_seconds=_BACKGROUND_SESSION_WEIGHT_PRUNE_HANDOFF_SECONDS,
         purge_decayed_embeddings=purge_decayed_embeddings,
         decayed_embedding_handoff_seconds=_BACKGROUND_DECAYED_EMBEDDING_PURGE_HANDOFF_SECONDS,
+        purge_decayed_connections=purge_decayed_connections,
+        decayed_connection_handoff_seconds=_BACKGROUND_DECAYED_CONNECTION_PURGE_HANDOFF_SECONDS,
+        prune_recall_telemetry=prune_recall_telemetry,
+        recall_telemetry_handoff_seconds=_BACKGROUND_RECALL_TELEMETRY_PRUNE_HANDOFF_SECONDS,
     )
 
 

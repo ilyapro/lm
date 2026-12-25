@@ -13,12 +13,18 @@ from typing import Any
 
 
 PENDING_RECALL_INDEXES = {
-    "idx_recall_pending_session",
     "idx_recall_pending_task_session",
-    "idx_recall_pending_transport",
     "idx_recall_pending_transport_task_session",
     "idx_recall_pending_transport_session",
+}
+
+RETIRED_RECALL_INDEXES = {
+    "idx_recall_pending_agent",
+    "idx_recall_events_fingerprint_created",
+    "idx_recall_events_session_pending_created",
     "idx_recall_events_requested_scope_pending_created",
+    "idx_recall_pending_transport",
+    "idx_recall_pending_session",
 }
 
 _ADDITIVE_TABLES = {
@@ -34,6 +40,7 @@ ADDITIVE_OBJECTS = _ADDITIVE_TABLES | PENDING_RECALL_INDEXES | {
     "idx_recall_map_offers",
     "idx_recall_feedback_marks_event",
     "idx_recall_events_session_created",
+    "idx_recall_events_created",
 }
 
 
@@ -119,6 +126,16 @@ def prepare_pre_ledger_schema(db_path: Path) -> dict[str, str]:
         conn.execute("""CREATE INDEX idx_recall_pending_agent
             ON recall_events(COALESCE(agent, ''), created_at DESC)
             WHERE feedback_applied = 0""")
+        conn.execute("""CREATE INDEX idx_recall_events_session_pending_created
+            ON recall_events(session_id, feedback_applied, created_at DESC)""")
+        conn.execute("""CREATE INDEX idx_recall_events_requested_scope_pending_created
+            ON recall_events(requested_scope, feedback_applied, created_at DESC)""")
+        conn.execute("""CREATE INDEX idx_recall_pending_transport
+            ON recall_events(COALESCE(transport_session_id, ''), created_at DESC)
+            WHERE feedback_applied = 0""")
+        conn.execute("""CREATE INDEX idx_recall_pending_session
+            ON recall_events(COALESCE(session_id, ''), created_at DESC)
+            WHERE feedback_applied = 0""")
         for name in ("nodes_fts_insert", "nodes_fts_delete", "nodes_fts_update"):
             conn.execute(f"DROP TRIGGER {name}")
         conn.execute("DROP TABLE nodes_fts_vocab")
@@ -149,10 +166,10 @@ def assert_schema_upgrade(before: dict[str, str], after: dict[str, str]) -> None
 
 
 def assert_preserved_schema(before: dict[str, str], after: dict[str, str]) -> None:
-    """Preserve DDL except task FTS and the unused agent-only pending index."""
+    """Preserve DDL except task FTS and retired recall_events indexes."""
 
     for name, sql in before.items():
-        if name == "idx_recall_pending_agent":
+        if name in RETIRED_RECALL_INDEXES:
             assert name not in after
             continue
         assert name in after, f"{name} disappeared"

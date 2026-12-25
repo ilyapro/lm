@@ -474,6 +474,7 @@ def memory_consolidate(
         decay_result: DecayResult = apply_decay(store, scope=scope)
     result.decayed.extend(decay_result.nodes)
     _drain_decayed_embeddings(store, step=step)
+    _drain_decayed_connections(store, step=step)
     return result
 
 
@@ -502,6 +503,25 @@ def _drain_decayed_embeddings(
         if chunks < batch_limit and consolidation < batch_limit:
             break
     return {"chunks": total_chunks, "consolidation": total_consolidation}
+
+
+def _drain_decayed_connections(
+    store: MemoryStore,
+    *,
+    step: Callable[[], AbstractContextManager[Any]],
+    batch_limit: int = DEFAULT_DECAYED_EMBEDDING_PURGE_BATCH,
+    max_steps: int = DEFAULT_DECAYED_EMBEDDING_PURGE_STEPS,
+) -> int:
+    """Drain dead non-correction connections for decayed nodes in bounded guarded steps."""
+
+    total = 0
+    for _ in range(max_steps):
+        with step():
+            purged = store.purge_decayed_connections(limit=batch_limit)
+        total += purged
+        if purged < batch_limit:
+            break
+    return total
 
 
 consolidate = memory_consolidate

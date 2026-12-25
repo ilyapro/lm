@@ -47,6 +47,7 @@ DEFAULT_RETRIEVAL_POLICY_FLOORS: dict[str, RetrievalPolicyFloors] = {
 }
 
 DEFAULT_SESSION_RETRIEVAL_WEIGHT_TTL_DAYS: float = 7.0
+DEFAULT_RECALL_TELEMETRY_RETENTION_DAYS: float = 14.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +64,7 @@ class MemoryConfig:
     )
     retrieval_skew_thresholds: RetrievalSkewThresholds = DEFAULT_RETRIEVAL_SKEW_THRESHOLDS
     session_retrieval_weight_ttl_days: float = DEFAULT_SESSION_RETRIEVAL_WEIGHT_TTL_DAYS
+    recall_telemetry_retention_days: float = DEFAULT_RECALL_TELEMETRY_RETENTION_DAYS
 
     @classmethod
     def from_toml(cls, path: str | Path) -> "MemoryConfig":
@@ -144,6 +146,15 @@ def load_config(path: str | Path | None = None) -> MemoryConfig:
     if not math.isfinite(session_weight_ttl_days):
         raise ValueError("storage.session_retrieval_weight_ttl_days must be finite")
 
+    recall_telemetry_retention_days = float(
+        storage.get(
+            "recall_telemetry_retention_days",
+            defaults.recall_telemetry_retention_days,
+        )
+    )
+    if not math.isfinite(recall_telemetry_retention_days):
+        raise ValueError("storage.recall_telemetry_retention_days must be finite")
+
     return MemoryConfig(
         db_path=Path(storage.get("db_path", defaults.db_path)),
         default_scope=str(storage.get("default_scope", defaults.default_scope)),
@@ -164,6 +175,7 @@ def load_config(path: str | Path | None = None) -> MemoryConfig:
         retrieval_policy_floors=retrieval_policy_floors,
         retrieval_skew_thresholds=retrieval_skew_thresholds,
         session_retrieval_weight_ttl_days=session_weight_ttl_days,
+        recall_telemetry_retention_days=recall_telemetry_retention_days,
     )
 
 

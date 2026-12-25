@@ -58,11 +58,77 @@ from living_memory.temporal import parse_timestamp
 SCHEMA_VERSION = 8
 WAL_JOURNAL_SIZE_LIMIT_BYTES = 16 * 1024 * 1024
 DEFAULT_SESSION_RETRIEVAL_WEIGHT_PRUNE_BATCH = 500
+DEFAULT_RECALL_TELEMETRY_PRUNE_BATCH = 500
+DEFAULT_DECAYED_CONNECTION_PURGE_BATCH = 500
 _RECALL_CONNECTION_COLUMNS = (
     "id, source_id, target_id, type, weight, metadata, created_at, updated_at"
 )
 _RECALL_CONNECTION_INDEX_EXCESS = 32
 _IMMUTABLE_JSON_SCALARS = (str, int, float, bool, type(None))
+
+
+def _dead_connection_sql(alias: str = "") -> str:
+    """Non-correction, non-provenance edges eligible for cleanup once decayed."""
+    prefix = f"{alias}." if alias else ""
+    return (
+        f"{prefix}type != 'supersedes' "
+        f"AND json_valid({prefix}metadata) "
+        f"AND COALESCE(json_extract({prefix}metadata, '$.kind'), '') "
+        f"NOT IN ('duplicate_content', 'derived_from')"
+    )
+
+
+_UNCOMPACTED_RECALL_EVENT_SQL = (
+    "results != '[]' OR recall_map IS NOT NULL OR ambient_context != '{}' "
+    "OR resolved_scopes != '[]' OR agent IS NOT NULL OR task IS NOT NULL "
+    "OR session_id IS NOT NULL OR transport_session_id IS NOT NULL OR task_pattern IS NOT NULL"
+)
+
+_RETIRED_RECALL_EVENT_INDEXES: tuple[str, ...] = (
+    "idx_recall_pending_agent",
+    "idx_recall_events_fingerprint_created",
+    "idx_recall_events_session_pending_created",
+    "idx_recall_events_requested_scope_pending_created",
+    "idx_recall_pending_transport",
+    "idx_recall_pending_session",
+)
+
+_RECALL_EVENT_CANONICAL_INDEXES: tuple[tuple[str, str], ...] = (
+    (
+        "idx_recall_events_created",
+        "CREATE INDEX idx_recall_events_created ON recall_events(created_at)",
+    ),
+    (
+        "idx_recall_events_transport_created",
+        "CREATE INDEX idx_recall_events_transport_created ON recall_events(transport_session_id, created_at)",
+    ),
+    (
+        "idx_recall_events_session_created",
+        "CREATE INDEX idx_recall_events_session_created ON recall_events(session_id, created_at)",
+    ),
+    (
+        "idx_recall_pending_task_session",
+        "CREATE INDEX idx_recall_pending_task_session "
+        "ON recall_events(COALESCE(task, ''), COALESCE(session_id, ''), created_at) "
+        "WHERE feedback_applied = 0 AND (COALESCE(task, '') != '' OR COALESCE(session_id, '') != '')",
+    ),
+    (
+        "idx_recall_pending_transport_session",
+        "CREATE INDEX idx_recall_pending_transport_session "
+        "ON recall_events(transport_session_id, created_at) "
+        "WHERE feedback_applied = 0 "
+        "AND transport_session_id IS NOT NULL AND transport_session_id != '' "
+        "AND (session_id IS NULL OR session_id = '')",
+    ),
+    (
+        "idx_recall_pending_transport_task_session",
+        "CREATE INDEX idx_recall_pending_transport_task_session "
+        "ON recall_events(transport_session_id, COALESCE(session_id, ''), created_at) "
+        "WHERE feedback_applied = 0 "
+        "AND transport_session_id IS NOT NULL AND transport_session_id != '' "
+        "AND (task IS NULL OR task = '')",
+    ),
+)
 
 
 class _ReverseOrder:
@@ -6212,6 +6278,125 @@ class MemoryStore:
                 deleted_consolidation += int(cur.rowcount or 0)
         return {"chunks": deleted_chunks, "consolidation": deleted_consolidation}
 
+    def has_decayed_connections(self) -> bool:
+        """Fast read-only probe for dead non-correction connections on decayed nodes."""
+
+        pred = _dead_connection_sql("c")
+        for col in ("source_id", "target_id"):
+            row = self._conn.execute(
+                f"""
+                SELECT 1
+                FROM nodes n
+                CROSS JOIN connections c ON c.{col} = n.id
+                WHERE n.decayed = 1 AND {pred}
+                LIMIT 1
+                """
+            ).fetchone()
+            if row is not None:
+                return True
+        return False
+
+    def count_decayed_connections(self) -> int:
+        """Count dead non-correction connections touching at least one decayed node."""
+
+        pred = _dead_connection_sql("c")
+        row = self._conn.execute(
+            f"""
+            SELECT COUNT(*) FROM (
+                SELECT c.id FROM nodes n
+                CROSS JOIN connections c ON c.source_id = n.id
+                WHERE n.decayed = 1 AND {pred}
+                UNION
+                SELECT c.id FROM nodes n
+                CROSS JOIN connections c ON c.target_id = n.id
+                WHERE n.decayed = 1 AND {pred}
+            )
+            """
+        ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def purge_decayed_connections(
+        self, *, limit: int = DEFAULT_DECAYED_CONNECTION_PURGE_BATCH,
+    ) -> int:
+        """Delete a bounded batch of dead non-correction connections on decayed nodes.
+
+        Probes read-only before opening any write transaction so a clean store
+        performs zero write I/O. Re-checks both the non-correction predicate and
+        ``nodes.decayed = 1`` inside ``BEGIN IMMEDIATE`` so concurrent revivals
+        and ``supersedes`` / provenance edges are never lost.
+        """
+
+        batch_limit = int(limit)
+        if batch_limit < 1:
+            raise ValueError("limit must be positive")
+
+        pred = _dead_connection_sql("c")
+        candidates: list[str] = []
+        # Two disjoint scans: source-decayed edges first, then target-decayed edges
+        # whose source is live, so a batch never shrinks from overlap.
+        queries = (
+            (
+                f"""
+                SELECT c.id
+                FROM nodes n
+                CROSS JOIN connections c ON c.source_id = n.id
+                WHERE n.decayed = 1 AND {pred}
+                LIMIT ?
+                """,
+                batch_limit,
+            ),
+            (
+                f"""
+                SELECT c.id
+                FROM nodes n
+                CROSS JOIN connections c ON c.target_id = n.id
+                WHERE n.decayed = 1 AND {pred}
+                  AND NOT EXISTS (
+                      SELECT 1 FROM nodes s WHERE s.id = c.source_id AND s.decayed = 1
+                  )
+                LIMIT ?
+                """,
+                None,
+            ),
+        )
+        for sql, fixed_limit in queries:
+            remaining = batch_limit - len(candidates) if fixed_limit is None else fixed_limit
+            if remaining <= 0:
+                break
+            rows = self._conn.execute(sql, (remaining,)).fetchall()
+            candidates.extend(str(row[0]) for row in rows)
+
+        if not candidates:
+            return 0
+
+        deleted = 0
+        bare_pred = _dead_connection_sql()
+        chunk_size = max(1, self._variable_batch_size())
+        with self.transaction(immediate=True):
+            for offset in range(0, len(candidates), chunk_size):
+                batch = candidates[offset : offset + chunk_size]
+                placeholders = ",".join("?" for _ in batch)
+                cur = self._conn.execute(
+                    f"""
+                    DELETE FROM connections
+                    WHERE id IN ({placeholders})
+                      AND {bare_pred}
+                      AND (
+                          EXISTS (
+                              SELECT 1 FROM nodes n
+                              WHERE n.id = connections.source_id AND n.decayed = 1
+                          )
+                          OR EXISTS (
+                              SELECT 1 FROM nodes n
+                              WHERE n.id = connections.target_id AND n.decayed = 1
+                          )
+                      )
+                    """,
+                    batch,
+                )
+                deleted += int(cur.rowcount or 0)
+        return deleted
+
     def replace_node_chunks(
         self,
         node_id: str,
@@ -6876,6 +7061,575 @@ class MemoryStore:
                 )
                 deleted += int(cur.rowcount or 0)
         return deleted
+
+    # ------------------------------------------------------------------
+    # Recall telemetry retention and compaction
+    # ------------------------------------------------------------------
+
+    def _present_tables(self, *names: str) -> set[str]:
+        if not names:
+            return set()
+        placeholders = ",".join("?" for _ in names)
+        rows = self._conn.execute(
+            f"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ({placeholders})",
+            names,
+        ).fetchall()
+        return {str(row[0]) for row in rows}
+
+    def _resolve_recall_telemetry_cutoff(
+        self, max_age_days: float | None, now: datetime | None,
+    ) -> tuple[float, datetime, str, str] | None:
+        ttl = (
+            self.config.recall_telemetry_retention_days
+            if max_age_days is None
+            else float(max_age_days)
+        )
+        if not math.isfinite(ttl):
+            raise ValueError("max_age_days must be finite")
+        if ttl <= 0.0:
+            return None
+        current = (
+            now.astimezone(UTC)
+            if now is not None
+            else (parse_timestamp(_utc_now()) or datetime.now(UTC))
+        )
+        cutoff_dt = current - timedelta(days=ttl)
+        cutoff_iso = cutoff_dt.isoformat(timespec="seconds").replace("+00:00", "Z")
+        cutoff_hist = _normalize_recall_history_instant(cutoff_dt)
+        assert cutoff_hist is not None
+        return ttl, current, cutoff_iso, cutoff_hist
+
+    def _protected_recall_event_clauses(self, present: set[str], alias: str = "e") -> list[str]:
+        """Predicates excluding recall events that must stay intact."""
+        clauses: list[str] = []
+        if RECALL_ATTESTATION_TABLE in present:
+            clauses.append(
+                f"NOT EXISTS (SELECT 1 FROM {RECALL_ATTESTATION_TABLE} a "
+                f"WHERE a.recall_event_id = {alias}.id)"
+            )
+        if "recall_map_reads" in present:
+            clauses.append(
+                f"NOT EXISTS (SELECT 1 FROM recall_map_reads r WHERE r.event_id = {alias}.id)"
+            )
+        return clauses
+
+    def _hub_referenced_event_sql(self, present: set[str], alias: str = "e") -> str:
+        """Predicate identifying recall events needed by hub suppression (query, scope)."""
+        if RECALL_FEEDBACK_MARKS_TABLE not in present:
+            return "0"
+        return (
+            f"EXISTS (SELECT 1 FROM {RECALL_FEEDBACK_MARKS_TABLE} m "
+            f"WHERE m.recall_event_id = {alias}.id AND m.accepted = 1 AND m.mark = 'irrelevant')"
+        )
+
+    def _expired_map_observation_where(
+        self, present: set[str], cutoff_iso: str, cutoff_hist: str,
+    ) -> tuple[str, list[Any]]:
+        parts = [
+            "(o.action = 'offer' AND ("
+            "(o.offered_at IS NOT NULL AND o.offered_at < ?) "
+            "OR NOT EXISTS (SELECT 1 FROM recall_events e WHERE e.id = o.event_id)"
+            "))",
+            "(o.action = 'recall' AND ("
+            "EXISTS (SELECT 1 FROM recall_events e WHERE e.id = o.event_id AND e.created_at < ?) "
+            "OR NOT EXISTS (SELECT 1 FROM recall_events e WHERE e.id = o.event_id)"
+            "))",
+        ]
+        params: list[Any] = [cutoff_iso, cutoff_iso]
+        if RECALL_LOOKUP_EVENT_TABLE in present:
+            parts.append(
+                f"(o.action = 'lookup' AND ("
+                f"EXISTS (SELECT 1 FROM {RECALL_LOOKUP_EVENT_TABLE} l "
+                f"WHERE l.lookup_event_id = o.event_id AND l.occurred_at < ?) "
+                f"OR NOT EXISTS (SELECT 1 FROM {RECALL_LOOKUP_EVENT_TABLE} l "
+                f"WHERE l.lookup_event_id = o.event_id)"
+                f"))"
+            )
+            params.append(cutoff_hist)
+        return " OR ".join(parts), params
+
+    def recall_telemetry_prune_summary(
+        self,
+        *,
+        max_age_days: float | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Read-only audit of expired recall telemetry eligible for pruning or compaction."""
+
+        resolved = self._resolve_recall_telemetry_cutoff(max_age_days, now)
+        counts = {
+            "recall_delivery_history": 0,
+            "recall_history_result_nodes": 0,
+            "recall_history_events": 0,
+            "recall_map_observations": 0,
+            "recall_feedback_marks": 0,
+            "recall_events_compacted": 0,
+            "recall_events_deleted": 0,
+        }
+        if resolved is None:
+            return {
+                "max_age_days": (
+                    self.config.recall_telemetry_retention_days
+                    if max_age_days is None
+                    else float(max_age_days)
+                ),
+                "cutoff": None,
+                "counts": counts,
+                "total_affected": 0,
+            }
+        ttl, _, cutoff_iso, cutoff_hist = resolved
+        present = self._present_tables(
+            "recall_events",
+            RECALL_DELIVERY_HISTORY_TABLE,
+            RECALL_HISTORY_RESULT_TABLE,
+            RECALL_HISTORY_EVENT_TABLE,
+            "recall_map_observations",
+            RECALL_FEEDBACK_MARKS_TABLE,
+            RECALL_LOOKUP_EVENT_TABLE,
+            RECALL_ATTESTATION_TABLE,
+            "recall_map_reads",
+        )
+        if RECALL_DELIVERY_HISTORY_TABLE in present:
+            counts["recall_delivery_history"] = int(self._conn.execute(
+                f"SELECT COUNT(*) FROM {RECALL_DELIVERY_HISTORY_TABLE} WHERE outcome_end < ?",
+                (cutoff_hist,),
+            ).fetchone()[0])
+        if RECALL_HISTORY_EVENT_TABLE in present:
+            counts["recall_history_events"] = int(self._conn.execute(
+                f"SELECT COUNT(*) FROM {RECALL_HISTORY_EVENT_TABLE} WHERE occurred_at < ?",
+                (cutoff_hist,),
+            ).fetchone()[0])
+            if RECALL_HISTORY_RESULT_TABLE in present:
+                counts["recall_history_result_nodes"] = int(self._conn.execute(
+                    f"""
+                    SELECT COUNT(*) FROM {RECALL_HISTORY_RESULT_TABLE} r
+                    JOIN {RECALL_HISTORY_EVENT_TABLE} h ON h.recall_event_id = r.recall_event_id
+                    WHERE h.occurred_at < ?
+                    """,
+                    (cutoff_hist,),
+                ).fetchone()[0])
+        if "recall_map_observations" in present and "recall_events" in present:
+            where, params = self._expired_map_observation_where(present, cutoff_iso, cutoff_hist)
+            counts["recall_map_observations"] = int(self._conn.execute(
+                f"SELECT COUNT(*) FROM recall_map_observations o WHERE {where}",
+                params,
+            ).fetchone()[0])
+        if RECALL_FEEDBACK_MARKS_TABLE in present:
+            counts["recall_feedback_marks"] = int(self._conn.execute(
+                f"""
+                SELECT COUNT(*) FROM {RECALL_FEEDBACK_MARKS_TABLE}
+                WHERE accepted = 0 AND marked_at < ?
+                  AND id < COALESCE((SELECT MAX(id) FROM {RECALL_FEEDBACK_MARKS_TABLE}), 0)
+                """,
+                (cutoff_iso,),
+            ).fetchone()[0])
+        if "recall_events" in present:
+            protected = self._protected_recall_event_clauses(present, "e")
+            hub_ref = self._hub_referenced_event_sql(present, "e")
+            base_clauses = [
+                "e.created_at < ?",
+                "(e.feedback_applied_at IS NULL OR e.feedback_applied_at < ?)",
+                *protected,
+            ]
+            base_where = " AND ".join(base_clauses)
+            counts["recall_events_deleted"] = int(self._conn.execute(
+                f"SELECT COUNT(*) FROM recall_events e WHERE {base_where} AND NOT ({hub_ref})",
+                (cutoff_iso, cutoff_iso),
+            ).fetchone()[0])
+            counts["recall_events_compacted"] = int(self._conn.execute(
+                f"""
+                SELECT COUNT(*) FROM recall_events e
+                WHERE {base_where} AND ({hub_ref}) AND ({_UNCOMPACTED_RECALL_EVENT_SQL})
+                """,
+                (cutoff_iso, cutoff_iso),
+            ).fetchone()[0])
+
+        return {
+            "max_age_days": ttl,
+            "cutoff": cutoff_iso,
+            "counts": counts,
+            "total_affected": sum(counts.values()),
+        }
+
+    def next_recall_telemetry_prune_delay(
+        self,
+        *,
+        max_age_days: float | None = None,
+        now: datetime | None = None,
+    ) -> float | None:
+        """Seconds until recall telemetry next needs pruning/compaction, or None."""
+
+        resolved = self._resolve_recall_telemetry_cutoff(max_age_days, now)
+        if resolved is None:
+            return None
+        ttl, current, cutoff_iso, cutoff_hist = resolved
+        present = self._present_tables(
+            "recall_events",
+            RECALL_DELIVERY_HISTORY_TABLE,
+            RECALL_HISTORY_EVENT_TABLE,
+            "recall_map_observations",
+            RECALL_FEEDBACK_MARKS_TABLE,
+            RECALL_LOOKUP_EVENT_TABLE,
+            RECALL_ATTESTATION_TABLE,
+            "recall_map_reads",
+        )
+        if RECALL_HISTORY_EVENT_TABLE in present and self._conn.execute(
+            f"SELECT 1 FROM {RECALL_HISTORY_EVENT_TABLE} WHERE occurred_at < ? LIMIT 1",
+            (cutoff_hist,),
+        ).fetchone() is not None:
+            return 0.0
+        if RECALL_DELIVERY_HISTORY_TABLE in present and self._conn.execute(
+            f"SELECT 1 FROM {RECALL_DELIVERY_HISTORY_TABLE} WHERE outcome_end < ? LIMIT 1",
+            (cutoff_hist,),
+        ).fetchone() is not None:
+            return 0.0
+        if "recall_map_observations" in present and "recall_events" in present:
+            where, params = self._expired_map_observation_where(present, cutoff_iso, cutoff_hist)
+            if self._conn.execute(
+                f"SELECT 1 FROM recall_map_observations o WHERE {where} LIMIT 1",
+                params,
+            ).fetchone() is not None:
+                return 0.0
+        if RECALL_FEEDBACK_MARKS_TABLE in present and self._conn.execute(
+            f"""
+            SELECT 1 FROM {RECALL_FEEDBACK_MARKS_TABLE}
+            WHERE accepted = 0 AND marked_at < ?
+              AND id < COALESCE((SELECT MAX(id) FROM {RECALL_FEEDBACK_MARKS_TABLE}), 0)
+            LIMIT 1
+            """,
+            (cutoff_iso,),
+        ).fetchone() is not None:
+            return 0.0
+        if "recall_events" in present:
+            protected = self._protected_recall_event_clauses(present, "e")
+            hub_ref = self._hub_referenced_event_sql(present, "e")
+            base_where = " AND ".join([
+                "e.created_at < ?",
+                "(e.feedback_applied_at IS NULL OR e.feedback_applied_at < ?)",
+                *protected,
+            ])
+            if self._conn.execute(
+                f"""
+                SELECT 1 FROM recall_events e
+                WHERE {base_where}
+                  AND (NOT ({hub_ref}) OR ({_UNCOMPACTED_RECALL_EVENT_SQL}))
+                LIMIT 1
+                """,
+                (cutoff_iso, cutoff_iso),
+            ).fetchone() is not None:
+                return 0.0
+            row = self._conn.execute(
+                "SELECT MIN(created_at) FROM recall_events WHERE created_at >= ?",
+                (cutoff_iso,),
+            ).fetchone()
+            earliest = parse_timestamp(row[0]) if row is not None and row[0] else None
+            if earliest is not None:
+                delay = (earliest + timedelta(days=ttl) - current).total_seconds()
+                return max(0.0, delay)
+        return None
+
+    def prune_recall_telemetry(
+        self,
+        *,
+        max_age_days: float | None = None,
+        limit: int = DEFAULT_RECALL_TELEMETRY_PRUNE_BATCH,
+        now: datetime | None = None,
+    ) -> dict[str, int]:
+        """Prune and compact one bounded batch of expired recall telemetry.
+
+        Probes read-only before opening any write transaction so clean stores
+        perform zero write I/O. Preserves active windows, accepted feedback
+        marks (hub suppression), attestations, and map-read receipts.
+        """
+
+        batch_limit = int(limit)
+        if batch_limit < 1:
+            raise ValueError("limit must be positive")
+        counts = {
+            "recall_delivery_history": 0,
+            "recall_history_result_nodes": 0,
+            "recall_history_events": 0,
+            "recall_map_observations": 0,
+            "recall_feedback_marks": 0,
+            "recall_events_compacted": 0,
+            "recall_events_deleted": 0,
+        }
+        resolved = self._resolve_recall_telemetry_cutoff(max_age_days, now)
+        if resolved is None:
+            return counts
+        _, _, cutoff_iso, cutoff_hist = resolved
+        present = self._present_tables(
+            "recall_events",
+            RECALL_DELIVERY_HISTORY_TABLE,
+            RECALL_HISTORY_RESULT_TABLE,
+            RECALL_HISTORY_EVENT_TABLE,
+            "recall_map_observations",
+            RECALL_FEEDBACK_MARKS_TABLE,
+            RECALL_LOOKUP_EVENT_TABLE,
+            RECALL_ATTESTATION_TABLE,
+            "recall_map_reads",
+        )
+
+        # Read-only candidate probes before any BEGIN IMMEDIATE.
+        history_event_ids: list[str] = []
+        if RECALL_HISTORY_EVENT_TABLE in present:
+            history_event_ids = [
+                str(row[0])
+                for row in self._conn.execute(
+                    f"SELECT recall_event_id FROM {RECALL_HISTORY_EVENT_TABLE} "
+                    f"WHERE occurred_at < ? LIMIT ?",
+                    (cutoff_hist, batch_limit),
+                ).fetchall()
+            ]
+        delivery_only_event_ids: list[str] = []
+        if not history_event_ids and RECALL_DELIVERY_HISTORY_TABLE in present:
+            delivery_only_event_ids = [
+                str(row[0])
+                for row in self._conn.execute(
+                    f"SELECT DISTINCT delivery_event_id FROM {RECALL_DELIVERY_HISTORY_TABLE} "
+                    f"WHERE outcome_end < ? LIMIT ?",
+                    (cutoff_hist, batch_limit),
+                ).fetchall()
+            ]
+
+        map_obs_positions: list[int] = []
+        if "recall_map_observations" in present and "recall_events" in present:
+            obs_where, obs_params = self._expired_map_observation_where(
+                present, cutoff_iso, cutoff_hist,
+            )
+            map_obs_positions = [
+                int(row[0])
+                for row in self._conn.execute(
+                    f"SELECT o.position FROM recall_map_observations o WHERE {obs_where} LIMIT ?",
+                    (*obs_params, batch_limit),
+                ).fetchall()
+            ]
+
+        dropped_mark_ids: list[int] = []
+        if RECALL_FEEDBACK_MARKS_TABLE in present:
+            dropped_mark_ids = [
+                int(row[0])
+                for row in self._conn.execute(
+                    f"""
+                    SELECT id FROM {RECALL_FEEDBACK_MARKS_TABLE}
+                    WHERE accepted = 0 AND marked_at < ?
+                      AND id < COALESCE((SELECT MAX(id) FROM {RECALL_FEEDBACK_MARKS_TABLE}), 0)
+                    LIMIT ?
+                    """,
+                    (cutoff_iso, batch_limit),
+                ).fetchall()
+            ]
+
+        compact_event_ids: list[str] = []
+        delete_event_ids: list[str] = []
+        if "recall_events" in present:
+            protected = self._protected_recall_event_clauses(present, "e")
+            hub_ref = self._hub_referenced_event_sql(present, "e")
+            base_where = " AND ".join([
+                "e.created_at < ?",
+                "(e.feedback_applied_at IS NULL OR e.feedback_applied_at < ?)",
+                *protected,
+            ])
+            compact_event_ids = [
+                str(row[0])
+                for row in self._conn.execute(
+                    f"""
+                    SELECT e.id FROM recall_events e
+                    WHERE {base_where} AND ({hub_ref}) AND ({_UNCOMPACTED_RECALL_EVENT_SQL})
+                    LIMIT ?
+                    """,
+                    (cutoff_iso, cutoff_iso, batch_limit),
+                ).fetchall()
+            ]
+            no_hist = (
+                f"AND NOT EXISTS (SELECT 1 FROM {RECALL_HISTORY_EVENT_TABLE} h "
+                f"WHERE h.recall_event_id = e.id)"
+                if RECALL_HISTORY_EVENT_TABLE in present
+                else ""
+            )
+            delete_event_ids = [
+                str(row[0])
+                for row in self._conn.execute(
+                    f"""
+                    SELECT e.id FROM recall_events e
+                    WHERE {base_where} AND NOT ({hub_ref}) {no_hist}
+                    LIMIT ?
+                    """,
+                    (cutoff_iso, cutoff_iso, batch_limit),
+                ).fetchall()
+            ]
+
+        if not (
+            history_event_ids
+            or delivery_only_event_ids
+            or map_obs_positions
+            or dropped_mark_ids
+            or compact_event_ids
+            or delete_event_ids
+        ):
+            return counts
+
+        chunk_size = max(1, self._variable_batch_size() - 4)
+        with self.transaction(immediate=True):
+            # 1. Normalized delivery-history projection (FK-safe order).
+            deliv_ids = history_event_ids or delivery_only_event_ids
+            if deliv_ids and RECALL_DELIVERY_HISTORY_TABLE in present:
+                for offset in range(0, len(deliv_ids), chunk_size):
+                    batch = deliv_ids[offset : offset + chunk_size]
+                    ph = ",".join("?" for _ in batch)
+                    cur = self._conn.execute(
+                        f"""
+                        DELETE FROM {RECALL_DELIVERY_HISTORY_TABLE}
+                        WHERE delivery_event_id IN ({ph}) AND outcome_end < ?
+                        """,
+                        (*batch, cutoff_hist),
+                    )
+                    counts["recall_delivery_history"] += int(cur.rowcount or 0)
+            if history_event_ids and RECALL_HISTORY_RESULT_TABLE in present:
+                no_deliv = (
+                    f"AND NOT EXISTS (SELECT 1 FROM {RECALL_DELIVERY_HISTORY_TABLE} d "
+                    f"WHERE d.delivery_event_id = {RECALL_HISTORY_RESULT_TABLE}.recall_event_id)"
+                    if RECALL_DELIVERY_HISTORY_TABLE in present
+                    else ""
+                )
+                for offset in range(0, len(history_event_ids), chunk_size):
+                    batch = history_event_ids[offset : offset + chunk_size]
+                    ph = ",".join("?" for _ in batch)
+                    cur = self._conn.execute(
+                        f"""
+                        DELETE FROM {RECALL_HISTORY_RESULT_TABLE}
+                        WHERE recall_event_id IN ({ph})
+                          AND EXISTS (
+                              SELECT 1 FROM {RECALL_HISTORY_EVENT_TABLE} h
+                              WHERE h.recall_event_id = {RECALL_HISTORY_RESULT_TABLE}.recall_event_id
+                                AND h.occurred_at < ?
+                          )
+                          {no_deliv}
+                        """,
+                        (*batch, cutoff_hist),
+                    )
+                    counts["recall_history_result_nodes"] += int(cur.rowcount or 0)
+            if history_event_ids and RECALL_HISTORY_EVENT_TABLE in present:
+                no_deliv = (
+                    f"AND NOT EXISTS (SELECT 1 FROM {RECALL_DELIVERY_HISTORY_TABLE} d "
+                    f"WHERE d.delivery_event_id = {RECALL_HISTORY_EVENT_TABLE}.recall_event_id)"
+                    if RECALL_DELIVERY_HISTORY_TABLE in present
+                    else ""
+                )
+                no_res = (
+                    f"AND NOT EXISTS (SELECT 1 FROM {RECALL_HISTORY_RESULT_TABLE} r "
+                    f"WHERE r.recall_event_id = {RECALL_HISTORY_EVENT_TABLE}.recall_event_id)"
+                    if RECALL_HISTORY_RESULT_TABLE in present
+                    else ""
+                )
+                for offset in range(0, len(history_event_ids), chunk_size):
+                    batch = history_event_ids[offset : offset + chunk_size]
+                    ph = ",".join("?" for _ in batch)
+                    cur = self._conn.execute(
+                        f"""
+                        DELETE FROM {RECALL_HISTORY_EVENT_TABLE}
+                        WHERE recall_event_id IN ({ph}) AND occurred_at < ?
+                          {no_deliv} {no_res}
+                        """,
+                        (*batch, cutoff_hist),
+                    )
+                    counts["recall_history_events"] += int(cur.rowcount or 0)
+
+            # 2. Expired or orphaned recall_map_observations.
+            if map_obs_positions and "recall_map_observations" in present:
+                obs_where, obs_params = self._expired_map_observation_where(
+                    present, cutoff_iso, cutoff_hist,
+                )
+                for offset in range(0, len(map_obs_positions), chunk_size):
+                    batch = map_obs_positions[offset : offset + chunk_size]
+                    ph = ",".join("?" for _ in batch)
+                    cur = self._conn.execute(
+                        f"""
+                        DELETE FROM recall_map_observations
+                        WHERE position IN ({ph})
+                          AND position IN (
+                              SELECT o.position FROM recall_map_observations o
+                              WHERE o.position IN ({ph}) AND ({obs_where})
+                          )
+                        """,
+                        (*batch, *batch, *obs_params),
+                    )
+                    counts["recall_map_observations"] += int(cur.rowcount or 0)
+
+            # 3. Rejected/dropped feedback marks (accepted=1 rows are never deleted).
+            if dropped_mark_ids and RECALL_FEEDBACK_MARKS_TABLE in present:
+                for offset in range(0, len(dropped_mark_ids), chunk_size):
+                    batch = dropped_mark_ids[offset : offset + chunk_size]
+                    ph = ",".join("?" for _ in batch)
+                    cur = self._conn.execute(
+                        f"""
+                        DELETE FROM {RECALL_FEEDBACK_MARKS_TABLE}
+                        WHERE id IN ({ph})
+                          AND accepted = 0 AND marked_at < ?
+                          AND id < COALESCE((SELECT MAX(id) FROM {RECALL_FEEDBACK_MARKS_TABLE}), 0)
+                        """,
+                        (*batch, cutoff_iso),
+                    )
+                    counts["recall_feedback_marks"] += int(cur.rowcount or 0)
+
+            # 4. Compact hub-referenced recall_events in place (preserve id, query, scope).
+            if compact_event_ids and "recall_events" in present:
+                protected = self._protected_recall_event_clauses(present, "recall_events")
+                prot_sql = (" AND " + " AND ".join(protected)) if protected else ""
+                for offset in range(0, len(compact_event_ids), chunk_size):
+                    batch = compact_event_ids[offset : offset + chunk_size]
+                    ph = ",".join("?" for _ in batch)
+                    cur = self._conn.execute(
+                        f"""
+                        UPDATE recall_events
+                        SET results = '[]',
+                            recall_map = NULL,
+                            ambient_context = '{{}}',
+                            resolved_scopes = '[]',
+                            agent = NULL,
+                            task = NULL,
+                            session_id = NULL,
+                            transport_session_id = NULL,
+                            task_pattern = NULL
+                        WHERE id IN ({ph})
+                          AND created_at < ?
+                          AND (feedback_applied_at IS NULL OR feedback_applied_at < ?)
+                          AND ({_UNCOMPACTED_RECALL_EVENT_SQL})
+                          {prot_sql}
+                        """,
+                        (*batch, cutoff_iso, cutoff_iso),
+                    )
+                    counts["recall_events_compacted"] += int(cur.rowcount or 0)
+
+            # 5. Delete unreferenced expired recall_events (including newly unlinked history events).
+            combined_delete_ids = list(dict.fromkeys([*delete_event_ids, *history_event_ids]))[:batch_limit]
+            if combined_delete_ids and "recall_events" in present:
+                protected = self._protected_recall_event_clauses(present, "recall_events")
+                hub_ref = self._hub_referenced_event_sql(present, "recall_events")
+                no_hist = (
+                    f"AND NOT EXISTS (SELECT 1 FROM {RECALL_HISTORY_EVENT_TABLE} h "
+                    f"WHERE h.recall_event_id = recall_events.id)"
+                    if RECALL_HISTORY_EVENT_TABLE in present
+                    else ""
+                )
+                prot_sql = (" AND " + " AND ".join(protected)) if protected else ""
+                for offset in range(0, len(combined_delete_ids), chunk_size):
+                    batch = combined_delete_ids[offset : offset + chunk_size]
+                    ph = ",".join("?" for _ in batch)
+                    cur = self._conn.execute(
+                        f"""
+                        DELETE FROM recall_events
+                        WHERE id IN ({ph})
+                          AND created_at < ?
+                          AND (feedback_applied_at IS NULL OR feedback_applied_at < ?)
+                          AND NOT ({hub_ref})
+                          {no_hist}
+                          {prot_sql}
+                        """,
+                        (*batch, cutoff_iso, cutoff_iso),
+                    )
+                    counts["recall_events_deleted"] += int(cur.rowcount or 0)
+        return counts
 
     def update_retrieval_weights(
         self,
@@ -8210,41 +8964,6 @@ class MemoryStore:
                 CREATE INDEX IF NOT EXISTS idx_recall_events_scope_pending_created
                     ON recall_events(scope, feedback_applied, created_at DESC);
 
-                CREATE INDEX IF NOT EXISTS idx_recall_events_session_pending_created
-                    ON recall_events(session_id, feedback_applied, created_at DESC);
-
-                -- Pending feedback requires a shared work or transport identity.
-                -- COALESCE also serves compatibility checks on the other fields.
-                CREATE INDEX IF NOT EXISTS idx_recall_pending_session
-                    ON recall_events(COALESCE(session_id, ''), created_at DESC)
-                    WHERE feedback_applied = 0;
-
-                CREATE INDEX IF NOT EXISTS idx_recall_pending_task_session
-                    ON recall_events(COALESCE(task, ''), COALESCE(session_id, ''), created_at DESC)
-                    WHERE feedback_applied = 0;
-
-                CREATE INDEX IF NOT EXISTS idx_recall_pending_transport
-                    ON recall_events(COALESCE(transport_session_id, ''), created_at DESC)
-                    WHERE feedback_applied = 0;
-
-                CREATE INDEX IF NOT EXISTS idx_recall_pending_transport_task_session
-                    ON recall_events(COALESCE(transport_session_id, ''),
-                        COALESCE(task, ''), COALESCE(session_id, ''), created_at DESC)
-                    WHERE feedback_applied = 0;
-
-                CREATE INDEX IF NOT EXISTS idx_recall_pending_transport_session
-                    ON recall_events(COALESCE(transport_session_id, ''),
-                        COALESCE(session_id, ''), created_at DESC)
-                    WHERE feedback_applied = 0;
-
-                DROP INDEX IF EXISTS idx_recall_pending_agent;
-
-                CREATE INDEX IF NOT EXISTS idx_recall_events_requested_scope_pending_created
-                    ON recall_events(requested_scope, feedback_applied, created_at DESC);
-
-                CREATE INDEX IF NOT EXISTS idx_recall_events_session_created
-                    ON recall_events(session_id, created_at DESC);
-
                 -- The curtail rule's delivery window, keyed the way the map
                 -- itself is keyed: equality on (scope, task_pattern), so
                 -- recent_recall_map_history sorts two bounded ranges of this
@@ -8268,16 +8987,7 @@ class MemoryStore:
                     ON connections(target_id, type)
                     WHERE type IN ('related', 'supersedes') AND {_DUPLICATE_CANDIDATE_SQL}"""
             )
-            # A reverse scan returns both created_at and the implicit rowid
-            # newest first. Replace the descending timestamp key atomically.
-            with self.transaction(immediate=True):
-                keys = self._conn.execute("PRAGMA index_xinfo(idx_recall_events_transport_created)")
-                if any(row["name"] == "created_at" and row["desc"] for row in keys.fetchall()):
-                    self._conn.execute("DROP INDEX idx_recall_events_transport_created")
-                self._conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_recall_events_transport_created "
-                    "ON recall_events(transport_session_id, created_at)"
-                )
+            self._ensure_recall_event_indexes()
             self._initialize_chunk_revisions()
             # Query anchors (v7). Same script the pre-v7 migration runs, so a
             # fresh database and a migrated one end up with identical objects.
@@ -8657,6 +9367,31 @@ class MemoryStore:
             WHERE {_TASK_PATTERN_BACKFILL_PREDICATE}
             """
         )
+
+    def _ensure_recall_event_indexes(self) -> None:
+        """Drop retired recall_events indexes and ensure consolidated definitions."""
+
+        existing = {
+            str(row["name"]): " ".join(str(row["sql"] or "").split())
+            for row in self._conn.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'recall_events'"
+            ).fetchall()
+        }
+        to_drop = [name for name in _RETIRED_RECALL_EVENT_INDEXES if name in existing]
+        to_recreate = [
+            (name, ddl)
+            for name, ddl in _RECALL_EVENT_CANONICAL_INDEXES
+            if existing.get(name) != " ".join(ddl.split())
+        ]
+        if not to_drop and not to_recreate:
+            return
+        with self.transaction(immediate=True):
+            for name in to_drop:
+                self._conn.execute(f"DROP INDEX IF EXISTS {name}")
+            for name, ddl in to_recreate:
+                if name in existing:
+                    self._conn.execute(f"DROP INDEX IF EXISTS {name}")
+                self._conn.execute(ddl)
 
     def _ensure_recall_delivery_window_index(self) -> None:
         """Index open outcome windows for the node named by a lookup."""
@@ -9531,21 +10266,48 @@ def _pending_recall_match_sql(context: Mapping[str, Any]) -> list[tuple[str, str
         # Disjoint work matches: an equal task, then an equal session when
         # the supplied task was absent on the event. Both-present conflicts
         # remain vetoes; neither agent nor transport overrides them.
-        index = "idx_recall_pending_task_session" if "task" in explicit else "idx_recall_pending_session"
-        matches.append((index, " AND ".join([
-            *missing, _same_recall_identity_sql(field),
-            *(_compatible_recall_identity_sql(other) for other in explicit[position + 1:]),
-            scope_match,
-        ])))
+        if "task" in explicit:
+            matches.append((
+                "idx_recall_pending_task_session",
+                " AND ".join([
+                    "(COALESCE(task, '') != '' OR COALESCE(session_id, '') != '')",
+                    *missing,
+                    _same_recall_identity_sql(field),
+                    *(_compatible_recall_identity_sql(other) for other in explicit[position + 1:]),
+                    scope_match,
+                ]),
+            ))
+        else:
+            matches.append((
+                "idx_recall_events_session_created",
+                f"session_id = :session_id AND {scope_match}",
+            ))
         missing.append(f"COALESCE({field}, '') = ''")
     if context["transport_session_id"]:
-        clauses = [_same_recall_identity_sql("transport_session_id"), *missing]
+        if not explicit:
+            clauses = ["transport_session_id = :transport_session_id"]
+            index = "idx_recall_events_transport_created"
+        elif "task" not in explicit:
+            clauses = [
+                "transport_session_id IS NOT NULL",
+                "transport_session_id != ''",
+                "(session_id IS NULL OR session_id = '')",
+                "transport_session_id = :transport_session_id",
+            ]
+            index = "idx_recall_pending_transport_session"
+        else:
+            clauses = [
+                "transport_session_id IS NOT NULL",
+                "transport_session_id != ''",
+                "(task IS NULL OR task = '')",
+                "transport_session_id = :transport_session_id",
+            ]
+            if "session_id" in explicit:
+                clauses.append("COALESCE(session_id, '') = ''")
+            index = "idx_recall_pending_transport_task_session"
         if context["agent"]:
             clauses.append(_compatible_recall_identity_sql("agent"))
-        # On multiplexed connections, missing explicit fields are exact index
-        # keys too: another task/session on this transport must not widen work.
-        suffix = "_task_session" if "task" in explicit else "_session" if explicit else ""
-        matches.append((f"idx_recall_pending_transport{suffix}", " AND ".join(clauses)))
+        matches.append((index, " AND ".join(clauses)))
     return matches
 
 

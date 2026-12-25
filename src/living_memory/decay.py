@@ -111,21 +111,28 @@ def apply_decay(
     ttl_anchor: str | None = None,
     decay_concept_covered: bool | None = None,
     max_expired: int | None = None,
+    purge_connections: bool = True,
 ) -> DecayResult:
     """Soft-delete expired nodes and, optionally, superseded originals.
 
     The three keyword valves mirror the environment variables and exist for
     callers (and tests) that want to be explicit; ``None`` means "read the
-    environment", which is what the server's sweep does.
+    environment", which is what the server's sweep does. When nodes are
+    retired and ``purge_connections`` is enabled, one bounded pass removes
+    dead non-correction edges touching decayed nodes while preserving
+    ``supersedes`` and provenance history.
     """
 
-    return DecayResult(
+    result = DecayResult(
         expired=soft_delete_expired(
             store, scope=scope, now=now, ttl_days=ttl_days, ttl_anchor=ttl_anchor,
             decay_concept_covered=decay_concept_covered, max_expired=max_expired,
         ),
         superseded=soft_delete_superseded(store, scope=scope) if include_superseded else [],
     )
+    if purge_connections and (result.expired or result.superseded):
+        store.purge_decayed_connections()
+    return result
 
 
 def apply_decay_counts(store: MemoryStore, *, now: datetime) -> tuple[int, int]:
