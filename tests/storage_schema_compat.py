@@ -38,9 +38,20 @@ _ADDITIVE_TABLES = {
 ADDITIVE_OBJECTS = _ADDITIVE_TABLES | PENDING_RECALL_INDEXES | {
     "idx_transcript_grounding_node_graded",
     "idx_recall_map_offers",
+    "idx_recall_map_offers_time",
+    "idx_recall_map_reads_event",
+    "idx_recall_history_events_occurred",
+    "idx_recall_delivery_history_outcome_end",
     "idx_recall_feedback_marks_event",
+    "idx_recall_feedback_marks_rejected_time",
+    "idx_recall_feedback_marks_used_node_time",
+    "idx_recall_explicit_credit_node_time",
+    "idx_recall_credit_ledger_node_time",
+    "idx_nodes_id_decayed",
+    "idx_query_anchors_id_decayed",
     "idx_recall_events_session_created",
     "idx_recall_events_created",
+    "idx_recall_events_id_created",
 }
 
 

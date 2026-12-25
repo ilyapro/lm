@@ -2515,6 +2515,7 @@ _BACKGROUND_ANCHOR_BATCH_LIMIT = 16
 _BACKGROUND_ANCHOR_STEP_HANDOFF_SECONDS = 0.01
 _BACKGROUND_SESSION_WEIGHT_PRUNE_BATCH_LIMIT = DEFAULT_SESSION_RETRIEVAL_WEIGHT_PRUNE_BATCH
 _BACKGROUND_SESSION_WEIGHT_PRUNE_HANDOFF_SECONDS = 0.01
+_BACKGROUND_SESSION_WEIGHT_PRUNE_MIN_IDLE_SECONDS = 900.0
 _BACKGROUND_DECAYED_EMBEDDING_PURGE_BATCH_LIMIT = DEFAULT_DECAYED_EMBEDDING_PURGE_BATCH
 _BACKGROUND_DECAYED_EMBEDDING_PURGE_HANDOFF_SECONDS = 0.01
 _BACKGROUND_DECAYED_CONNECTION_PURGE_BATCH_LIMIT = DEFAULT_DECAYED_CONNECTION_PURGE_BATCH
@@ -2525,6 +2526,7 @@ _BACKGROUND_CONSOLIDATION_EMBEDDING_COMPACT_BATCH_LIMIT = (
 _BACKGROUND_CONSOLIDATION_EMBEDDING_COMPACT_HANDOFF_SECONDS = 0.05
 _BACKGROUND_RECALL_TELEMETRY_PRUNE_BATCH_LIMIT = DEFAULT_RECALL_TELEMETRY_PRUNE_BATCH
 _BACKGROUND_RECALL_TELEMETRY_PRUNE_HANDOFF_SECONDS = 0.01
+_BACKGROUND_RECALL_TELEMETRY_PRUNE_MIN_IDLE_SECONDS = 900.0
 _BACKGROUND_INCREMENTAL_VACUUM_PAGES = DEFAULT_INCREMENTAL_VACUUM_PAGES
 _BACKGROUND_INCREMENTAL_VACUUM_MIN_FREELIST_PAGES = DEFAULT_INCREMENTAL_VACUUM_PAGES
 _BACKGROUND_INCREMENTAL_VACUUM_HANDOFF_SECONDS = 0.05
@@ -2662,7 +2664,9 @@ def _schedule_initial_recall_telemetry_prune(
     if delay <= 0.0:
         scheduler.request_recall_telemetry_prune()
     else:
-        scheduler.schedule_recall_telemetry_prune(delay_seconds=max(1.0, delay))
+        scheduler.schedule_recall_telemetry_prune(
+            delay_seconds=max(_BACKGROUND_RECALL_TELEMETRY_PRUNE_MIN_IDLE_SECONDS, delay),
+        )
 
 
 def _schedule_initial_consolidation_embedding_compaction(
@@ -2758,7 +2762,9 @@ def _schedule_initial_session_weight_prune(
     if delay <= 0.0:
         scheduler.request_session_weight_prune()
     else:
-        scheduler.schedule_session_weight_prune(delay_seconds=max(1.0, delay))
+        scheduler.schedule_session_weight_prune(
+            delay_seconds=max(_BACKGROUND_SESSION_WEIGHT_PRUNE_MIN_IDLE_SECONDS, delay),
+        )
 
 
 def _schedule_session_weight_prune_if_needed(
@@ -2776,7 +2782,9 @@ def _schedule_session_weight_prune_if_needed(
     ttl_days = _session_retrieval_weight_ttl_days(store)
     if ttl_days <= 0.0:
         return
-    scheduler.schedule_session_weight_prune(delay_seconds=max(1.0, ttl_days * 86400.0))
+    scheduler.schedule_session_weight_prune(
+        delay_seconds=max(_BACKGROUND_SESSION_WEIGHT_PRUNE_MIN_IDLE_SECONDS, ttl_days * 86400.0),
+    )
 
 
 def _build_auto_consolidation(
@@ -2853,7 +2861,10 @@ def _build_auto_consolidation(
         if more:
             return ("more", None)
         if next_delay is not None:
-            return ("done", max(1.0, next_delay))
+            return (
+                "done",
+                max(_BACKGROUND_SESSION_WEIGHT_PRUNE_MIN_IDLE_SECONDS, next_delay),
+            )
         return ("done", None)
 
     def purge_decayed_embeddings() -> str:
@@ -2906,6 +2917,7 @@ def _build_auto_consolidation(
         batch_limit = _BACKGROUND_RECALL_TELEMETRY_PRUNE_BATCH_LIMIT
         should_vacuum = False
         more = False
+        next_delay: float | None = None
         with runtime_lock:
             pruned = store.prune_recall_telemetry(
                 max_age_days=ttl_days,
@@ -2916,18 +2928,33 @@ def _build_auto_consolidation(
                 should_vacuum = store.has_reclaimable_freelist_pages(
                     min_pages=_BACKGROUND_INCREMENTAL_VACUUM_MIN_FREELIST_PAGES,
                 )
-            next_delay = store.next_recall_telemetry_prune_delay(max_age_days=ttl_days)
-            if (
-                (any(value >= batch_limit for value in pruned.values()) or total_pruned > 0)
-                and next_delay is not None
-                and next_delay <= 0.0
-            ):
+            hit_batch_limit = (
+                any(value >= batch_limit for value in pruned.values())
+                or (pruned["recall_events_compacted"] + pruned["recall_events_deleted"]) >= batch_limit
+            )
+            if hit_batch_limit:
                 more = True
+            else:
+                cascading = (
+                    pruned["recall_delivery_history"] > 0
+                    or pruned["recall_history_events"] > 0
+                    or pruned["recall_map_observations"] > 0
+                    or pruned["recall_events_deleted"] > 0
+                )
+                next_delay = store.next_recall_telemetry_prune_delay(
+                    max_age_days=ttl_days,
+                    check_due=cascading,
+                )
+                if cascading and next_delay is not None and next_delay <= 0.0:
+                    more = True
         _trigger_vacuum_if_due(should_vacuum)
         if more:
             return ("more", None)
         if next_delay is not None:
-            return ("done", max(1.0, next_delay))
+            return (
+                "done",
+                max(_BACKGROUND_RECALL_TELEMETRY_PRUNE_MIN_IDLE_SECONDS, next_delay),
+            )
         return ("done", None)
 
     def incremental_vacuum() -> str:

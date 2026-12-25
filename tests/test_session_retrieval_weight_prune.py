@@ -674,3 +674,40 @@ def test_server_arms_prune_after_session_write_and_on_decay_sweep_off_foreground
     finally:
         mcp.auto_consolidation.close()
         mcp.memory_store.close()
+
+
+def test_server_session_weight_prune_uses_coarse_idle_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for key, value in {
+        "LIVING_MEMORY_EMBEDDING_BACKEND": "hash",
+        "LIVING_MEMORY_CHUNK_TOKENIZER": "heuristic",
+        "LM_AUTO_CONSOLIDATE_POLICY": "off",
+        "LM_DECAY_SWEEP_INTERVAL_SEC": "0",
+        "LM_BACKGROUND_ANCHOR_REFRESH": "0",
+        "LM_RECALL_MAP": "0",
+        "LM_RECALL_MIN_SCORE": "off",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    db_path = tmp_path / "session_floor.sqlite3"
+    now = datetime.now(UTC)
+    almost_due = now - timedelta(days=7) + timedelta(seconds=15)
+    with MemoryStore(db_path) as seed:
+        _insert_weight(seed, "session:almost-due", almost_due)
+
+    mcp = server.create_mcp_server(db_path, mcp_factory=_FakeMCP)
+    try:
+        task = mcp.auto_consolidation._drain_tasks["session_weights"]
+        assert task.scheduled_at is not None
+        remaining = task.scheduled_at - mcp.auto_consolidation._clock()
+        assert remaining >= server._BACKGROUND_SESSION_WEIGHT_PRUNE_MIN_IDLE_SECONDS - 5.0
+
+        assert task.step is not None
+        outcome, next_delay = task.step()
+        assert outcome == "done"
+        assert next_delay is not None
+        assert next_delay >= server._BACKGROUND_SESSION_WEIGHT_PRUNE_MIN_IDLE_SECONDS
+    finally:
+        mcp.auto_consolidation.close()
+        mcp.memory_store.close()

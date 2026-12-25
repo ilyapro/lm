@@ -990,3 +990,210 @@ def test_server_background_incremental_vacuum_reclaims_freelist(
     finally:
         scheduler.close()
         mcp.memory_store.close()
+
+
+def test_recall_telemetry_prune_queries_avoid_temp_btree_and_match_fallback_parity(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 12, 25, 12, 0, 0, tzinfo=UTC)
+    old_1 = now - timedelta(days=30)
+    old_2 = now - timedelta(days=20)
+    recent = now - timedelta(days=1)
+
+    from living_memory import irrelevance
+
+    with MemoryStore(tmp_path / "eqp_parity.sqlite3") as store:
+        live = store.append_trace("live trace", {"scope": "project:lm"})
+        decayed = store.append_trace("decayed trace", {"scope": "project:lm"})
+        store.soft_delete_node(decayed.id, "expired")
+
+        ev_old = store.record_recall_event(query="old q", scope="project:lm", results=[{"node_id": live.id}])
+        ev_recent = store.record_recall_event(query="recent q", scope="project:lm", results=[{"node_id": live.id}])
+        _backdate_recall_event(store, ev_old.id, old_1)
+        _backdate_recall_event(store, ev_recent.id, recent)
+
+        store.record_feedback_marks([
+            {
+                "recall_event_id": "gone-ev-1", "node_id": live.id, "mark": "used",
+                "accepted": True, "via_tool": "memory_recall", "source_id": "u1",
+                "marked_at": _iso(old_1),
+            },
+            {
+                "recall_event_id": "gone-ev-2", "node_id": live.id, "mark": "used",
+                "accepted": True, "via_tool": "memory_recall", "source_id": "u2",
+                "marked_at": _iso(old_2),
+            },
+            {
+                "recall_event_id": ev_recent.id, "node_id": live.id, "mark": "used",
+                "accepted": True, "via_tool": "memory_recall", "source_id": "u3",
+                "marked_at": _iso(recent),
+            },
+            {
+                "recall_event_id": "", "node_id": live.id, "mark": "used",
+                "accepted": False, "reject_reason": "not_delivered", "via_tool": "memory_recall",
+                "source_id": "d1", "marked_at": _iso(old_2),
+            },
+        ])
+        store.claim_recall_credit("gone-ev-1", live.id, basis="explicit", source_id="e1", credited_at=old_2)
+        store.claim_recall_credit(ev_recent.id, live.id, basis="explicit", source_id="e2", credited_at=recent)
+        store.claim_recall_credit("gone-ev-l1", live.id, basis="lookup", source_id="l1", credited_at=old_2)
+        store.claim_recall_credit(ev_recent.id, live.id, basis="lookup", source_id="l2", credited_at=recent)
+
+        anchor = store.insert_query_anchor(
+            scope="project:lm", fingerprint="fp-1", query="anchor q", embedding=[1.0, 0.0, 0.0],
+        )
+        irrelevance.record_query_irrelevance(store, anchor.id, "gone-ev-1", [decayed.id], now=_iso(old_1))
+
+        present = store._telemetry_present_tables()
+        present_idx = store._telemetry_present_indexes()
+        assert {
+            "idx_recall_feedback_marks_used_node_time",
+            "idx_recall_explicit_credit_node_time",
+            "idx_recall_credit_ledger_node_time",
+            "idx_recall_events_id_created",
+        } <= present_idx
+
+        _, _, cutoff_iso, cutoff_hist, cutoff_hist_event = store._resolve_recall_telemetry_cutoff(14.0, now)
+        queries: list[tuple[str, str, tuple]] = [
+            (
+                "history_events",
+                "SELECT recall_event_id FROM recall_history_events WHERE occurred_at < ? LIMIT 10",
+                (cutoff_hist_event,),
+            ),
+            (
+                "delivery_history",
+                "SELECT delivery_event_id FROM recall_delivery_history WHERE outcome_end < ? LIMIT 10",
+                (cutoff_hist,),
+            ),
+            (
+                "dropped_marks",
+                "SELECT id FROM recall_feedback_marks WHERE accepted = 0 AND marked_at < ? "
+                "AND id < COALESCE((SELECT MAX(id) FROM recall_feedback_marks), 0) LIMIT 10",
+                (cutoff_iso,),
+            ),
+            (
+                "orphan_used_marks",
+                store._redundant_orphan_used_marks_query("id", present_indexes=present_idx, limit_clause=" LIMIT 10"),
+                (cutoff_iso,),
+            ),
+            (
+                "orphan_explicit_credit",
+                store._safe_orphan_explicit_credit_query(present, "r.rid", present_indexes=present_idx, limit_clause=" LIMIT 10"),
+                (cutoff_iso,),
+            ),
+            (
+                "orphan_credit_ledger",
+                store._safe_orphan_credit_ledger_query(present, "r.rid", present_indexes=present_idx, limit_clause=" LIMIT 10"),
+                (cutoff_iso,),
+            ),
+            (
+                "dead_qi_zero",
+                "SELECT anchor_id, node_id FROM query_irrelevance WHERE weight <= 0.0 AND updated_at < ? LIMIT 10",
+                (cutoff_iso,),
+            ),
+            (
+                "dead_qi_endpoints",
+                f"SELECT qi.anchor_id, qi.node_id FROM query_irrelevance qi "
+                f"WHERE {store._dead_query_irrelevance_endpoint_where(present, 'qi')} LIMIT 10",
+                (),
+            ),
+        ]
+        for idx, (pred, params) in enumerate(
+            store._expired_map_observation_probes(present, present_idx, cutoff_iso, cutoff_hist)
+        ):
+            queries.append((
+                f"map_obs_{idx}",
+                f"SELECT o.position FROM recall_map_observations o WHERE {pred} LIMIT 10",
+                params,
+            ))
+
+        for label, sql, params in queries:
+            plan = [row[3] for row in store.connection.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()]
+            assert not any("TEMP B-TREE" in line or "MATERIALIZE" in line for line in plan), (
+                f"{label} unexpectedly used temp B-tree or materialization: {plan}"
+            )
+
+        # Verify 100% parity between indexed path and unmigrated read-only fallback path.
+        summary_indexed = store.recall_telemetry_prune_summary(max_age_days=14.0, now=now)
+        original_present_indexes = store._telemetry_present_indexes
+        store._telemetry_present_indexes = lambda: set()  # type: ignore[method-assign]
+        try:
+            summary_fallback = store.recall_telemetry_prune_summary(max_age_days=14.0, now=now)
+        finally:
+            store._telemetry_present_indexes = original_present_indexes  # type: ignore[method-assign]
+        assert summary_indexed["counts"] == summary_fallback["counts"]
+        assert summary_indexed["total_affected"] > 0
+
+
+def test_server_telemetry_prune_uses_coarse_idle_floor_immediate_backlog_and_no_double_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert server._BACKGROUND_RECALL_TELEMETRY_PRUNE_MIN_IDLE_SECONDS >= 300.0
+    assert server._BACKGROUND_SESSION_WEIGHT_PRUNE_MIN_IDLE_SECONDS >= 300.0
+
+    monkeypatch.setenv("LIVING_MEMORY_EMBEDDING_BACKEND", "hash")
+    monkeypatch.setenv("LM_AUTO_CONSOLIDATE_POLICY", "off")
+    monkeypatch.setenv("LM_DECAY_SWEEP_INTERVAL_SEC", "0")
+    monkeypatch.setenv("LM_RECALL_TELEMETRY_RETENTION_DAYS", "14")
+    monkeypatch.setattr(server, "_BACKGROUND_RECALL_TELEMETRY_PRUNE_BATCH_LIMIT", 3)
+    monkeypatch.setattr(server, "_BACKGROUND_RECALL_TELEMETRY_PRUNE_HANDOFF_SECONDS", 0.002)
+
+    db_path = tmp_path / "coarse_floor.sqlite3"
+    now = datetime.now(UTC)
+    expired = now - timedelta(days=20)
+    almost_due = now - timedelta(days=14) + timedelta(seconds=15)
+
+    with MemoryStore(db_path) as store:
+        node = store.append_trace("live trace", {"scope": "project:lm"})
+        expired_ids: list[str] = []
+        for i in range(5):
+            ev = store.record_recall_event(
+                query=f"expired backlog {i}", scope="project:lm", results=[{"node_id": node.id}],
+            )
+            _backdate_recall_event(store, ev.id, expired)
+            expired_ids.append(ev.id)
+        keep_ev = store.record_recall_event(
+            query="almost due event", scope="project:lm", results=[{"node_id": node.id}],
+        )
+        _backdate_recall_event(store, keep_ev.id, almost_due)
+
+    delay_calls: list[bool] = []
+    original_delay = MemoryStore.next_recall_telemetry_prune_delay
+
+    def traced_delay(self, *args, check_due: bool = True, **kwargs):
+        delay_calls.append(check_due)
+        return original_delay(self, *args, check_due=check_due, **kwargs)
+
+    monkeypatch.setattr(MemoryStore, "next_recall_telemetry_prune_delay", traced_delay)
+
+    mcp = server.create_mcp_server(db_path, mcp_factory=FakeMCP)
+    scheduler = mcp.auto_consolidation
+    try:
+        assert scheduler.wait_recall_telemetry_prune_idle(timeout=5.0)
+        # All 5 expired backlog events drained immediately in multiple batches (>=2).
+        for eid in expired_ids:
+            assert mcp.memory_store.get_recall_event(eid) is None
+        assert mcp.memory_store.get_recall_event(keep_ev.id) is not None
+
+        status = scheduler.recall_telemetry_prune_status()
+        assert status["batches_completed"] >= 2
+        assert status["last_outcome"] == "done"
+        assert status["scheduled"] is True
+
+        # Next idle wakeup must respect the coarse idle floor (not 15s / 1s!).
+        task = scheduler._drain_tasks["recall_telemetry"]
+        assert task.scheduled_at is not None
+        remaining_delay = task.scheduled_at - scheduler._clock()
+        assert remaining_delay >= server._BACKGROUND_RECALL_TELEMETRY_PRUNE_MIN_IDLE_SECONDS - 5.0
+
+        # When caught up with 0 rows pruned, the background step skips the redundant full due-probe.
+        delay_calls.clear()
+        assert task.step is not None
+        outcome, next_delay = task.step()
+        assert outcome == "done"
+        assert delay_calls == [False]
+        assert next_delay is not None
+        assert next_delay >= server._BACKGROUND_RECALL_TELEMETRY_PRUNE_MIN_IDLE_SECONDS
+    finally:
+        scheduler.close()
+        mcp.memory_store.close()

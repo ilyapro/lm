@@ -149,6 +149,10 @@ _RECALL_EVENT_CANONICAL_INDEXES: tuple[tuple[str, str], ...] = (
         "CREATE INDEX idx_recall_events_created ON recall_events(created_at)",
     ),
     (
+        "idx_recall_events_id_created",
+        "CREATE UNIQUE INDEX idx_recall_events_id_created ON recall_events(id, created_at)",
+    ),
+    (
         "idx_recall_events_transport_created",
         "CREATE INDEX idx_recall_events_transport_created ON recall_events(transport_session_id, created_at)",
     ),
@@ -569,6 +573,11 @@ _QUERY_ANCHOR_SCHEMA_SQL = """
         ON query_anchors(scope)
         WHERE decayed = 0;
 
+    -- Covering (id, decayed) lookup so query_irrelevance maintenance checks
+    -- anchor liveness without touching query_anchors embedding blobs.
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_query_anchors_id_decayed
+        ON query_anchors(id, decayed);
+
     -- Edge migration drives off the target: "every anchor edge pointing at the
     -- node being superseded". PRIMARY KEY(anchor_id, target_id) leads with
     -- anchor_id and cannot serve that, so without this index every supersedes
@@ -706,6 +715,9 @@ _RECALL_DELIVERY_HISTORY_SCHEMA_SQL = f"""
     );
     CREATE INDEX IF NOT EXISTS idx_recall_map_offers
         ON recall_map_observations(work_key, position) WHERE action = 'offer';
+    CREATE INDEX IF NOT EXISTS idx_recall_map_offers_time
+        ON recall_map_observations(offered_at)
+        WHERE action = 'offer' AND offered_at IS NOT NULL;
 
     CREATE TABLE IF NOT EXISTS {RECALL_HISTORY_EVENT_TABLE} (
         recall_event_id TEXT PRIMARY KEY REFERENCES recall_events(id),
@@ -783,6 +795,10 @@ _RECALL_DELIVERY_HISTORY_SCHEMA_SQL = f"""
         ON {RECALL_DELIVERY_HISTORY_TABLE}(scope, task, delivered_at, outcome_end)
         WHERE task IS NOT NULL;
 
+    -- Covering time-ordered retention seek (WITHOUT ROWID leaves include PK).
+    CREATE INDEX IF NOT EXISTS idx_recall_delivery_history_outcome_end
+        ON {RECALL_DELIVERY_HISTORY_TABLE}(outcome_end);
+
     -- Late attach_recall_map calls resolve already-recorded consumers from
     -- these normalized rows without touching legacy JSON.
     CREATE INDEX IF NOT EXISTS idx_recall_history_events_transport_time
@@ -792,6 +808,9 @@ _RECALL_DELIVERY_HISTORY_SCHEMA_SQL = f"""
     CREATE INDEX IF NOT EXISTS idx_recall_history_events_scope_task_time
         ON {RECALL_HISTORY_EVENT_TABLE}(scope, task, occurred_at)
         WHERE task IS NOT NULL;
+
+    CREATE INDEX IF NOT EXISTS idx_recall_history_events_occurred
+        ON {RECALL_HISTORY_EVENT_TABLE}(occurred_at);
 
     -- Both directions of the lookup correlation are range probes on this
     -- index: a new delivery asks "was this node fetched in (delivered_at,
@@ -909,6 +928,9 @@ _RECALL_CREDIT_LEDGER_SCHEMA_SQL = f"""
         credited_at TEXT NOT NULL,
         UNIQUE(recall_event_id, node_id)
     );
+    CREATE INDEX IF NOT EXISTS idx_recall_credit_ledger_node_time
+        ON {RECALL_CREDIT_LEDGER_TABLE}(node_id, credited_at DESC)
+        WHERE basis = 'grounded';
 """
 
 #: Explicit credit: a ``used`` mark an agent passed on memory_recall,
@@ -938,6 +960,8 @@ _RECALL_EXPLICIT_CREDIT_SCHEMA_SQL = f"""
         credited_at TEXT NOT NULL,
         UNIQUE(recall_event_id, node_id)
     );
+    CREATE INDEX IF NOT EXISTS idx_recall_explicit_credit_node_time
+        ON {RECALL_EXPLICIT_CREDIT_TABLE}(node_id, credited_at DESC);
 """
 
 #: Audit of every explicit ``used``/``irrelevant`` mark an agent passed,
@@ -1058,6 +1082,12 @@ _RECALL_FEEDBACK_MARKS_SCHEMA_SQL = f"""
     );
     CREATE INDEX IF NOT EXISTS idx_recall_feedback_marks_event
         ON {RECALL_FEEDBACK_MARKS_TABLE}(recall_event_id, mark, accepted);
+    CREATE INDEX IF NOT EXISTS idx_recall_feedback_marks_rejected_time
+        ON {RECALL_FEEDBACK_MARKS_TABLE}(marked_at, id)
+        WHERE accepted = 0;
+    CREATE INDEX IF NOT EXISTS idx_recall_feedback_marks_used_node_time
+        ON {RECALL_FEEDBACK_MARKS_TABLE}(node_id, marked_at, id, recall_event_id)
+        WHERE accepted = 1 AND mark = 'used';
 """
 
 #: Scratch tokenizer behind :meth:`MemoryStore.term_document_frequencies`. It
@@ -8554,17 +8584,27 @@ class MemoryStore:
         )
 
     def _expired_map_observation_where(
-        self, present: set[str], cutoff_iso: str, cutoff_hist: str,
+        self,
+        present: set[str],
+        cutoff_iso: str,
+        cutoff_hist: str,
+        *,
+        present_indexes: set[str] | None = None,
     ) -> tuple[str, list[Any]]:
+        idx_hint = (
+            " INDEXED BY idx_recall_events_id_created"
+            if present_indexes and "idx_recall_events_id_created" in present_indexes
+            else ""
+        )
         parts = [
             "(o.action = 'offer' AND ("
             "(o.offered_at IS NOT NULL AND o.offered_at < ?) "
             "OR NOT EXISTS (SELECT 1 FROM recall_events e WHERE e.id = o.event_id)"
             "))",
-            "(o.action = 'recall' AND ("
-            "EXISTS (SELECT 1 FROM recall_events e WHERE e.id = o.event_id AND e.created_at < ?) "
-            "OR NOT EXISTS (SELECT 1 FROM recall_events e WHERE e.id = o.event_id)"
-            "))",
+            "(o.action = 'recall' AND "
+            f"NOT EXISTS (SELECT 1 FROM recall_events e{idx_hint} "
+            "WHERE e.id = o.event_id AND e.created_at >= ?)"
+            ")",
         ]
         params: list[Any] = [cutoff_iso, cutoff_iso]
         if RECALL_LOOKUP_EVENT_TABLE in present:
@@ -8578,6 +8618,47 @@ class MemoryStore:
             )
             params.append(cutoff_hist)
         return " OR ".join(parts), params
+
+    def _expired_map_observation_probes(
+        self,
+        present: set[str],
+        present_indexes: set[str],
+        cutoff_iso: str,
+        cutoff_hist: str,
+    ) -> list[tuple[str, tuple[Any, ...]]]:
+        """Decomposed covering-index predicates for expired/orphaned map observations."""
+        idx_hint = (
+            " INDEXED BY idx_recall_events_id_created"
+            if "idx_recall_events_id_created" in present_indexes
+            else ""
+        )
+        probes: list[tuple[str, tuple[Any, ...]]] = [
+            (
+                "o.action = 'offer' AND o.offered_at IS NOT NULL AND o.offered_at < ?",
+                (cutoff_iso,),
+            ),
+            (
+                "o.action = 'offer' "
+                "AND NOT EXISTS (SELECT 1 FROM recall_events e WHERE e.id = o.event_id)",
+                (),
+            ),
+            (
+                f"o.action = 'recall' AND NOT EXISTS ("
+                f"SELECT 1 FROM recall_events e{idx_hint} "
+                f"WHERE e.id = o.event_id AND e.created_at >= ?)",
+                (cutoff_iso,),
+            ),
+        ]
+        if RECALL_LOOKUP_EVENT_TABLE in present:
+            probes.append((
+                f"o.action = 'lookup' AND ("
+                f"EXISTS (SELECT 1 FROM {RECALL_LOOKUP_EVENT_TABLE} l "
+                f"WHERE l.lookup_event_id = o.event_id AND l.occurred_at < ?) "
+                f"OR NOT EXISTS (SELECT 1 FROM {RECALL_LOOKUP_EVENT_TABLE} l "
+                f"WHERE l.lookup_event_id = o.event_id))",
+                (cutoff_hist,),
+            ))
+        return probes
 
     def _telemetry_present_tables(self) -> set[str]:
         return self._present_tables(
@@ -8597,10 +8678,43 @@ class MemoryStore:
             "recall_map_reads",
         )
 
+    def _telemetry_present_indexes(self) -> set[str]:
+        names = (
+            "idx_recall_feedback_marks_used_node_time",
+            "idx_recall_explicit_credit_node_time",
+            "idx_recall_credit_ledger_node_time",
+            "idx_recall_events_id_created",
+        )
+        placeholders = ",".join("?" for _ in names)
+        rows = self._conn.execute(
+            f"SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ({placeholders})",
+            names,
+        ).fetchall()
+        return {str(row[0]) for row in rows}
+
     def _redundant_orphan_used_marks_query(
-        self, select_expr: str, *, extra_where: str = "", limit_clause: str = "",
+        self,
+        select_expr: str,
+        *,
+        present_indexes: set[str] | None = None,
+        extra_where: str = "",
+        limit_clause: str = "",
     ) -> str:
         """Orphaned redundant accepted ``used`` marks; keeps earliest per node and MAX(id)."""
+        if present_indexes and "idx_recall_feedback_marks_used_node_time" in present_indexes:
+            id_lt = "m.id" if extra_where else "+m.id"
+            return (
+                f"SELECT {select_expr} FROM {RECALL_FEEDBACK_MARKS_TABLE} m "
+                f"WHERE m.accepted = 1 AND m.mark = 'used' AND m.marked_at < ? "
+                f"AND {id_lt} < COALESCE((SELECT MAX(id) FROM {RECALL_FEEDBACK_MARKS_TABLE}), 0) "
+                f"AND NOT EXISTS (SELECT 1 FROM recall_events e WHERE e.id = m.recall_event_id) "
+                f"AND EXISTS ("
+                f" SELECT 1 FROM {RECALL_FEEDBACK_MARKS_TABLE} m2"
+                f" WHERE m2.accepted = 1 AND m2.mark = 'used' AND m2.node_id = m.node_id"
+                f"   AND (m2.marked_at < m.marked_at OR (m2.marked_at = m.marked_at AND m2.id < m.id))"
+                f")"
+                f"{extra_where}{limit_clause}"
+            )
         return (
             f"WITH ranked AS ("
             f" SELECT id, recall_event_id, marked_at,"
@@ -8616,10 +8730,47 @@ class MemoryStore:
         )
 
     def _safe_orphan_explicit_credit_query(
-        self, present: set[str], select_expr: str, *, extra_where: str = "", limit_clause: str = "",
+        self,
+        present: set[str],
+        select_expr: str,
+        *,
+        present_indexes: set[str] | None = None,
+        extra_where: str = "",
+        limit_clause: str = "",
     ) -> str:
         """Orphaned ``recall_explicit_credit`` rows redundant for hubs and below MAX(rowid)."""
         has_marks = RECALL_FEEDBACK_MARKS_TABLE in present
+        can_use_exists = bool(
+            present_indexes
+            and "idx_recall_explicit_credit_node_time" in present_indexes
+            and (not has_marks or "idx_recall_feedback_marks_used_node_time" in present_indexes)
+        )
+        if can_use_exists:
+            used_or = (
+                f" OR EXISTS ("
+                f" SELECT 1 FROM {RECALL_FEEDBACK_MARKS_TABLE} m"
+                f" WHERE m.accepted = 1 AND m.mark = 'used' AND m.node_id = r.node_id"
+                f"   AND m.marked_at <= r.credited_at)"
+                if has_marks
+                else ""
+            )
+            return (
+                f"SELECT {select_expr} FROM ("
+                f" SELECT rowid AS rid, recall_event_id, node_id, credited_at"
+                f" FROM {RECALL_EXPLICIT_CREDIT_TABLE}"
+                f") r "
+                f"WHERE r.credited_at < ? "
+                f"AND r.rid < COALESCE((SELECT MAX(rowid) FROM {RECALL_EXPLICIT_CREDIT_TABLE}), 0) "
+                f"AND NOT EXISTS (SELECT 1 FROM recall_events e WHERE e.id = r.recall_event_id) "
+                f"AND ("
+                f" EXISTS ("
+                f"  SELECT 1 FROM {RECALL_EXPLICIT_CREDIT_TABLE} r2"
+                f"  WHERE r2.node_id = r.node_id"
+                f"    AND (r2.credited_at > r.credited_at OR (r2.credited_at = r.credited_at AND r2.rowid > r.rid))"
+                f" ){used_or}"
+                f")"
+                f"{extra_where}{limit_clause}"
+            )
         used_cte = (
             f"used_nodes AS ("
             f" SELECT node_id, MIN(marked_at) AS first_used_at"
@@ -8651,10 +8802,48 @@ class MemoryStore:
         )
 
     def _safe_orphan_credit_ledger_query(
-        self, present: set[str], select_expr: str, *, extra_where: str = "", limit_clause: str = "",
+        self,
+        present: set[str],
+        select_expr: str,
+        *,
+        present_indexes: set[str] | None = None,
+        extra_where: str = "",
+        limit_clause: str = "",
     ) -> str:
         """Orphaned ``recall_credit_ledger`` rows (lookup or redundant grounded) below MAX(rowid)."""
         has_marks = RECALL_FEEDBACK_MARKS_TABLE in present
+        can_use_exists = bool(
+            present_indexes
+            and "idx_recall_credit_ledger_node_time" in present_indexes
+            and (not has_marks or "idx_recall_feedback_marks_used_node_time" in present_indexes)
+        )
+        if can_use_exists:
+            used_or = (
+                f" OR EXISTS ("
+                f" SELECT 1 FROM {RECALL_FEEDBACK_MARKS_TABLE} m"
+                f" WHERE m.accepted = 1 AND m.mark = 'used' AND m.node_id = r.node_id"
+                f"   AND m.marked_at <= r.credited_at)"
+                if has_marks
+                else ""
+            )
+            return (
+                f"SELECT {select_expr} FROM ("
+                f" SELECT rowid AS rid, recall_event_id, node_id, basis, credited_at"
+                f" FROM {RECALL_CREDIT_LEDGER_TABLE}"
+                f") r "
+                f"WHERE r.credited_at < ? "
+                f"AND r.rid < COALESCE((SELECT MAX(rowid) FROM {RECALL_CREDIT_LEDGER_TABLE}), 0) "
+                f"AND NOT EXISTS (SELECT 1 FROM recall_events e WHERE e.id = r.recall_event_id) "
+                f"AND ("
+                f" r.basis = 'lookup'"
+                f" OR EXISTS ("
+                f"  SELECT 1 FROM {RECALL_CREDIT_LEDGER_TABLE} r2"
+                f"  WHERE r2.node_id = r.node_id AND r2.basis = 'grounded'"
+                f"    AND (r2.credited_at > r.credited_at OR (r2.credited_at = r.credited_at AND r2.rowid > r.rid))"
+                f" ){used_or}"
+                f")"
+                f"{extra_where}{limit_clause}"
+            )
         used_cte = (
             f"used_nodes AS ("
             f" SELECT node_id, MIN(marked_at) AS first_used_at"
@@ -8706,10 +8895,10 @@ class MemoryStore:
             )
         return " AND ".join(clauses)
 
-    def _dead_query_irrelevance_where(self, present: set[str], alias: str = "qi") -> str:
-        """Dead ``query_irrelevance`` rows: expired cancellations or decayed/missing endpoints."""
+    def _dead_query_irrelevance_endpoint_where(self, present: set[str], alias: str = "qi") -> str | None:
+        """Covering-index predicate for ``query_irrelevance`` rows with decayed/missing endpoints."""
         prefix = f"{alias}." if alias else ""
-        parts = [f"({prefix}weight <= 0.0 AND {prefix}updated_at < ?)"]
+        parts: list[str] = []
         if "nodes" in present:
             parts.append(
                 f"NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = {prefix}node_id AND n.decayed = 0)"
@@ -8719,6 +8908,15 @@ class MemoryStore:
                 f"NOT EXISTS (SELECT 1 FROM {QUERY_ANCHOR_TABLE} a "
                 f"WHERE a.id = {prefix}anchor_id AND a.decayed = 0)"
             )
+        return " OR ".join(parts) if parts else None
+
+    def _dead_query_irrelevance_where(self, present: set[str], alias: str = "qi") -> str:
+        """Dead ``query_irrelevance`` rows: expired cancellations or decayed/missing endpoints."""
+        prefix = f"{alias}." if alias else ""
+        parts = [f"({prefix}weight <= 0.0 AND {prefix}updated_at < ?)"]
+        endpoint_where = self._dead_query_irrelevance_endpoint_where(present, alias)
+        if endpoint_where is not None:
+            parts.append(endpoint_where)
         return "(" + " OR ".join(parts) + ")"
 
     def recall_telemetry_prune_summary(
@@ -8744,6 +8942,7 @@ class MemoryStore:
             }
         ttl, _, cutoff_iso, cutoff_hist, cutoff_hist_event = resolved
         present = self._telemetry_present_tables()
+        present_indexes = self._telemetry_present_indexes()
         if RECALL_DELIVERY_HISTORY_TABLE in present:
             counts["recall_delivery_history"] = int(self._conn.execute(
                 f"SELECT COUNT(*) FROM {RECALL_DELIVERY_HISTORY_TABLE} WHERE outcome_end < ?",
@@ -8764,10 +8963,17 @@ class MemoryStore:
                     (cutoff_hist_event,),
                 ).fetchone()[0])
         if "recall_map_observations" in present and "recall_events" in present:
-            where, params = self._expired_map_observation_where(present, cutoff_iso, cutoff_hist)
+            probes = self._expired_map_observation_probes(
+                present, present_indexes, cutoff_iso, cutoff_hist,
+            )
+            union_sql = " UNION ".join(
+                f"SELECT o.position FROM recall_map_observations o WHERE {pred}"
+                for pred, _ in probes
+            )
+            union_params = [param for _, probe_params in probes for param in probe_params]
             counts["recall_map_observations"] = int(self._conn.execute(
-                f"SELECT COUNT(*) FROM recall_map_observations o WHERE {where}",
-                params,
+                f"SELECT COUNT(*) FROM ({union_sql})",
+                union_params,
             ).fetchone()[0])
         if RECALL_FEEDBACK_MARKS_TABLE in present:
             dropped = int(self._conn.execute(
@@ -8780,7 +8986,9 @@ class MemoryStore:
             ).fetchone()[0])
             orphan_used = (
                 int(self._conn.execute(
-                    self._redundant_orphan_used_marks_query("COUNT(*)"),
+                    self._redundant_orphan_used_marks_query(
+                        "COUNT(*)", present_indexes=present_indexes,
+                    ),
                     (cutoff_iso,),
                 ).fetchone()[0])
                 if "recall_events" in present
@@ -8789,12 +8997,16 @@ class MemoryStore:
             counts["recall_feedback_marks"] = dropped + orphan_used
         if RECALL_EXPLICIT_CREDIT_TABLE in present and "recall_events" in present:
             counts["recall_explicit_credit"] = int(self._conn.execute(
-                self._safe_orphan_explicit_credit_query(present, "COUNT(*)"),
+                self._safe_orphan_explicit_credit_query(
+                    present, "COUNT(*)", present_indexes=present_indexes,
+                ),
                 (cutoff_iso,),
             ).fetchone()[0])
         if RECALL_CREDIT_LEDGER_TABLE in present and "recall_events" in present:
             counts["recall_credit_ledger"] = int(self._conn.execute(
-                self._safe_orphan_credit_ledger_query(present, "COUNT(*)"),
+                self._safe_orphan_credit_ledger_query(
+                    present, "COUNT(*)", present_indexes=present_indexes,
+                ),
                 (cutoff_iso,),
             ).fetchone()[0])
         if RECALL_LOOKUP_EVENT_TABLE in present:
@@ -8804,11 +9016,26 @@ class MemoryStore:
                 (cutoff_hist_event,),
             ).fetchone()[0])
         if QUERY_IRRELEVANCE_TABLE in present:
-            qi_where = self._dead_query_irrelevance_where(present, "qi")
-            counts["query_irrelevance"] = int(self._conn.execute(
-                f"SELECT COUNT(*) FROM {QUERY_IRRELEVANCE_TABLE} qi WHERE {qi_where}",
-                (cutoff_iso,),
-            ).fetchone()[0])
+            endpoint_where = self._dead_query_irrelevance_endpoint_where(present, "qi")
+            if endpoint_where is not None:
+                counts["query_irrelevance"] = int(self._conn.execute(
+                    f"""
+                    SELECT COUNT(*) FROM (
+                        SELECT anchor_id, node_id FROM {QUERY_IRRELEVANCE_TABLE}
+                        WHERE weight <= 0.0 AND updated_at < ?
+                        UNION
+                        SELECT qi.anchor_id, qi.node_id FROM {QUERY_IRRELEVANCE_TABLE} qi
+                        WHERE {endpoint_where}
+                    )
+                    """,
+                    (cutoff_iso,),
+                ).fetchone()[0])
+            else:
+                counts["query_irrelevance"] = int(self._conn.execute(
+                    f"SELECT COUNT(*) FROM {QUERY_IRRELEVANCE_TABLE} "
+                    f"WHERE weight <= 0.0 AND updated_at < ?",
+                    (cutoff_iso,),
+                ).fetchone()[0])
         if "recall_events" in present:
             protected = self._protected_recall_event_clauses(present, "e")
             hub_ref = self._hub_referenced_event_sql(present, "e")
@@ -8853,73 +9080,121 @@ class MemoryStore:
         *,
         max_age_days: float | None = None,
         now: datetime | None = None,
+        check_due: bool = True,
     ) -> float | None:
-        """Seconds until recall telemetry next needs pruning/compaction, or None."""
+        """Seconds until recall telemetry next needs pruning/compaction, or None.
+
+        Pass ``check_due=False`` immediately after :meth:`prune_recall_telemetry`
+        already verified no rows are due, computing only the earliest future
+        expiry timestamp via index-only ``MIN(...)`` seeks.
+        """
 
         resolved = self._resolve_recall_telemetry_cutoff(max_age_days, now)
         if resolved is None:
             return None
         ttl, current, cutoff_iso, cutoff_hist, cutoff_hist_event = resolved
         present = self._telemetry_present_tables()
-        if RECALL_HISTORY_EVENT_TABLE in present and self._conn.execute(
-            f"SELECT 1 FROM {RECALL_HISTORY_EVENT_TABLE} WHERE occurred_at < ? LIMIT 1",
-            (cutoff_hist_event,),
-        ).fetchone() is not None:
-            return 0.0
-        if RECALL_DELIVERY_HISTORY_TABLE in present and self._conn.execute(
-            f"SELECT 1 FROM {RECALL_DELIVERY_HISTORY_TABLE} WHERE outcome_end < ? LIMIT 1",
-            (cutoff_hist,),
-        ).fetchone() is not None:
-            return 0.0
-        if "recall_map_observations" in present and "recall_events" in present:
-            where, params = self._expired_map_observation_where(present, cutoff_iso, cutoff_hist)
-            if self._conn.execute(
-                f"SELECT 1 FROM recall_map_observations o WHERE {where} LIMIT 1",
-                params,
-            ).fetchone() is not None:
-                return 0.0
-        if RECALL_FEEDBACK_MARKS_TABLE in present:
-            if self._conn.execute(
-                f"""
-                SELECT 1 FROM {RECALL_FEEDBACK_MARKS_TABLE}
-                WHERE accepted = 0 AND marked_at < ?
-                  AND id < COALESCE((SELECT MAX(id) FROM {RECALL_FEEDBACK_MARKS_TABLE}), 0)
-                LIMIT 1
-                """,
-                (cutoff_iso,),
-            ).fetchone() is not None:
-                return 0.0
-            if "recall_events" in present and self._conn.execute(
-                self._redundant_orphan_used_marks_query("1", limit_clause=" LIMIT 1"),
-                (cutoff_iso,),
-            ).fetchone() is not None:
-                return 0.0
-        if RECALL_EXPLICIT_CREDIT_TABLE in present and "recall_events" in present:
-            if self._conn.execute(
-                self._safe_orphan_explicit_credit_query(present, "1", limit_clause=" LIMIT 1"),
-                (cutoff_iso,),
-            ).fetchone() is not None:
-                return 0.0
-        if RECALL_CREDIT_LEDGER_TABLE in present and "recall_events" in present:
-            if self._conn.execute(
-                self._safe_orphan_credit_ledger_query(present, "1", limit_clause=" LIMIT 1"),
-                (cutoff_iso,),
-            ).fetchone() is not None:
-                return 0.0
-        if RECALL_LOOKUP_EVENT_TABLE in present:
-            lookup_where = self._safe_expired_lookup_events_where(present, "l")
-            if self._conn.execute(
-                f"SELECT 1 FROM {RECALL_LOOKUP_EVENT_TABLE} l WHERE {lookup_where} LIMIT 1",
+        if check_due:
+            present_indexes = self._telemetry_present_indexes()
+            if RECALL_HISTORY_EVENT_TABLE in present and self._conn.execute(
+                f"SELECT 1 FROM {RECALL_HISTORY_EVENT_TABLE} WHERE occurred_at < ? LIMIT 1",
                 (cutoff_hist_event,),
             ).fetchone() is not None:
                 return 0.0
-        if QUERY_IRRELEVANCE_TABLE in present:
-            qi_where = self._dead_query_irrelevance_where(present, "qi")
-            if self._conn.execute(
-                f"SELECT 1 FROM {QUERY_IRRELEVANCE_TABLE} qi WHERE {qi_where} LIMIT 1",
-                (cutoff_iso,),
+            if RECALL_DELIVERY_HISTORY_TABLE in present and self._conn.execute(
+                f"SELECT 1 FROM {RECALL_DELIVERY_HISTORY_TABLE} WHERE outcome_end < ? LIMIT 1",
+                (cutoff_hist,),
             ).fetchone() is not None:
                 return 0.0
+            if "recall_map_observations" in present and "recall_events" in present:
+                for pred, probe_params in self._expired_map_observation_probes(
+                    present, present_indexes, cutoff_iso, cutoff_hist,
+                ):
+                    if self._conn.execute(
+                        f"SELECT 1 FROM recall_map_observations o WHERE {pred} LIMIT 1",
+                        probe_params,
+                    ).fetchone() is not None:
+                        return 0.0
+            if RECALL_FEEDBACK_MARKS_TABLE in present:
+                if self._conn.execute(
+                    f"""
+                    SELECT 1 FROM {RECALL_FEEDBACK_MARKS_TABLE}
+                    WHERE accepted = 0 AND marked_at < ?
+                      AND id < COALESCE((SELECT MAX(id) FROM {RECALL_FEEDBACK_MARKS_TABLE}), 0)
+                    LIMIT 1
+                    """,
+                    (cutoff_iso,),
+                ).fetchone() is not None:
+                    return 0.0
+                if "recall_events" in present and self._conn.execute(
+                    self._redundant_orphan_used_marks_query(
+                        "1", present_indexes=present_indexes, limit_clause=" LIMIT 1",
+                    ),
+                    (cutoff_iso,),
+                ).fetchone() is not None:
+                    return 0.0
+            if RECALL_EXPLICIT_CREDIT_TABLE in present and "recall_events" in present:
+                if self._conn.execute(
+                    self._safe_orphan_explicit_credit_query(
+                        present, "1", present_indexes=present_indexes, limit_clause=" LIMIT 1",
+                    ),
+                    (cutoff_iso,),
+                ).fetchone() is not None:
+                    return 0.0
+            if RECALL_CREDIT_LEDGER_TABLE in present and "recall_events" in present:
+                if self._conn.execute(
+                    self._safe_orphan_credit_ledger_query(
+                        present, "1", present_indexes=present_indexes, limit_clause=" LIMIT 1",
+                    ),
+                    (cutoff_iso,),
+                ).fetchone() is not None:
+                    return 0.0
+            if RECALL_LOOKUP_EVENT_TABLE in present:
+                lookup_where = self._safe_expired_lookup_events_where(present, "l")
+                if self._conn.execute(
+                    f"SELECT 1 FROM {RECALL_LOOKUP_EVENT_TABLE} l WHERE {lookup_where} LIMIT 1",
+                    (cutoff_hist_event,),
+                ).fetchone() is not None:
+                    return 0.0
+            if QUERY_IRRELEVANCE_TABLE in present:
+                if self._conn.execute(
+                    f"SELECT 1 FROM {QUERY_IRRELEVANCE_TABLE} "
+                    f"WHERE weight <= 0.0 AND updated_at < ? LIMIT 1",
+                    (cutoff_iso,),
+                ).fetchone() is not None:
+                    return 0.0
+                endpoint_where = self._dead_query_irrelevance_endpoint_where(present, "qi")
+                if endpoint_where is not None and self._conn.execute(
+                    f"SELECT 1 FROM {QUERY_IRRELEVANCE_TABLE} qi WHERE {endpoint_where} LIMIT 1",
+                ).fetchone() is not None:
+                    return 0.0
+            if "recall_events" in present:
+                protected = self._protected_recall_event_clauses(present, "e")
+                hub_ref = self._hub_referenced_event_sql(present, "e")
+                base_where = " AND ".join([
+                    "e.created_at < ?",
+                    "(e.feedback_applied_at IS NULL OR e.feedback_applied_at < ?)",
+                    *protected,
+                ])
+                no_hist_expr = (
+                    f"NOT EXISTS (SELECT 1 FROM {RECALL_HISTORY_EVENT_TABLE} h "
+                    f"WHERE h.recall_event_id = e.id)"
+                    if RECALL_HISTORY_EVENT_TABLE in present
+                    else "1"
+                )
+                if self._conn.execute(
+                    f"""
+                    SELECT 1 FROM recall_events e
+                    WHERE {base_where}
+                      AND CASE WHEN ({hub_ref})
+                               THEN ({_UNCOMPACTED_RECALL_EVENT_SQL})
+                               ELSE {no_hist_expr}
+                          END
+                    LIMIT 1
+                    """,
+                    (cutoff_iso, cutoff_iso),
+                ).fetchone() is not None:
+                    return 0.0
         delays: list[float] = []
         if RECALL_HISTORY_EVENT_TABLE in present:
             hrow = self._conn.execute(
@@ -8964,32 +9239,6 @@ class MemoryStore:
             if earliest_q is not None:
                 delays.append(max(0.0, (earliest_q + timedelta(days=ttl) - current).total_seconds()))
         if "recall_events" in present:
-            protected = self._protected_recall_event_clauses(present, "e")
-            hub_ref = self._hub_referenced_event_sql(present, "e")
-            base_where = " AND ".join([
-                "e.created_at < ?",
-                "(e.feedback_applied_at IS NULL OR e.feedback_applied_at < ?)",
-                *protected,
-            ])
-            no_hist = (
-                f"AND NOT EXISTS (SELECT 1 FROM {RECALL_HISTORY_EVENT_TABLE} h "
-                f"WHERE h.recall_event_id = e.id)"
-                if RECALL_HISTORY_EVENT_TABLE in present
-                else ""
-            )
-            if self._conn.execute(
-                f"""
-                SELECT 1 FROM recall_events e
-                WHERE {base_where}
-                  AND (
-                      (NOT ({hub_ref}) {no_hist})
-                      OR (({hub_ref}) AND ({_UNCOMPACTED_RECALL_EVENT_SQL}))
-                  )
-                LIMIT 1
-                """,
-                (cutoff_iso, cutoff_iso),
-            ).fetchone() is not None:
-                return 0.0
             row = self._conn.execute(
                 "SELECT MIN(created_at) FROM recall_events WHERE created_at >= ?",
                 (cutoff_iso,),
@@ -9024,6 +9273,7 @@ class MemoryStore:
             return counts
         _, _, cutoff_iso, cutoff_hist, cutoff_hist_event = resolved
         present = self._telemetry_present_tables()
+        present_indexes = self._telemetry_present_indexes()
 
         # Read-only candidate probes before any BEGIN IMMEDIATE.
         history_event_ids: list[str] = []
@@ -9038,27 +9288,30 @@ class MemoryStore:
             ]
         delivery_only_event_ids: list[str] = []
         if not history_event_ids and RECALL_DELIVERY_HISTORY_TABLE in present:
-            delivery_only_event_ids = [
+            delivery_only_event_ids = list(dict.fromkeys(
                 str(row[0])
                 for row in self._conn.execute(
-                    f"SELECT DISTINCT delivery_event_id FROM {RECALL_DELIVERY_HISTORY_TABLE} "
+                    f"SELECT delivery_event_id FROM {RECALL_DELIVERY_HISTORY_TABLE} "
                     f"WHERE outcome_end < ? LIMIT ?",
                     (cutoff_hist, batch_limit),
                 ).fetchall()
-            ]
+            ))
 
         map_obs_positions: list[int] = []
         if "recall_map_observations" in present and "recall_events" in present:
-            obs_where, obs_params = self._expired_map_observation_where(
-                present, cutoff_iso, cutoff_hist,
-            )
-            map_obs_positions = [
-                int(row[0])
+            seen_obs: dict[int, None] = {}
+            for pred, probe_params in self._expired_map_observation_probes(
+                present, present_indexes, cutoff_iso, cutoff_hist,
+            ):
+                remaining_obs = batch_limit - len(seen_obs)
+                if remaining_obs <= 0:
+                    break
                 for row in self._conn.execute(
-                    f"SELECT o.position FROM recall_map_observations o WHERE {obs_where} LIMIT ?",
-                    (*obs_params, batch_limit),
-                ).fetchall()
-            ]
+                    f"SELECT o.position FROM recall_map_observations o WHERE {pred} LIMIT ?",
+                    (*probe_params, remaining_obs),
+                ).fetchall():
+                    seen_obs[int(row[0])] = None
+            map_obs_positions = list(seen_obs)
 
         dropped_mark_ids: list[int] = []
         orphan_used_mark_ids: list[int] = []
@@ -9079,7 +9332,9 @@ class MemoryStore:
                 orphan_used_mark_ids = [
                     int(row[0])
                     for row in self._conn.execute(
-                        self._redundant_orphan_used_marks_query("id", limit_clause=" LIMIT ?"),
+                        self._redundant_orphan_used_marks_query(
+                            "id", present_indexes=present_indexes, limit_clause=" LIMIT ?",
+                        ),
                         (cutoff_iso, batch_limit),
                     ).fetchall()
                 ]
@@ -9089,7 +9344,9 @@ class MemoryStore:
             orphan_explicit_rowids = [
                 int(row[0])
                 for row in self._conn.execute(
-                    self._safe_orphan_explicit_credit_query(present, "r.rid", limit_clause=" LIMIT ?"),
+                    self._safe_orphan_explicit_credit_query(
+                        present, "r.rid", present_indexes=present_indexes, limit_clause=" LIMIT ?",
+                    ),
                     (cutoff_iso, batch_limit),
                 ).fetchall()
             ]
@@ -9099,7 +9356,9 @@ class MemoryStore:
             orphan_ledger_rowids = [
                 int(row[0])
                 for row in self._conn.execute(
-                    self._safe_orphan_credit_ledger_query(present, "r.rid", limit_clause=" LIMIT ?"),
+                    self._safe_orphan_credit_ledger_query(
+                        present, "r.rid", present_indexes=present_indexes, limit_clause=" LIMIT ?",
+                    ),
                     (cutoff_iso, batch_limit),
                 ).fetchall()
             ]
@@ -9118,15 +9377,23 @@ class MemoryStore:
 
         dead_irrelevance_keys: list[tuple[str, str]] = []
         if QUERY_IRRELEVANCE_TABLE in present:
-            qi_where = self._dead_query_irrelevance_where(present, "qi")
-            dead_irrelevance_keys = [
-                (str(row[0]), str(row[1]))
+            seen_qi: dict[tuple[str, str], None] = {}
+            for row in self._conn.execute(
+                f"SELECT anchor_id, node_id FROM {QUERY_IRRELEVANCE_TABLE} "
+                f"WHERE weight <= 0.0 AND updated_at < ? LIMIT ?",
+                (cutoff_iso, batch_limit),
+            ).fetchall():
+                seen_qi[(str(row[0]), str(row[1]))] = None
+            remaining_qi = batch_limit - len(seen_qi)
+            endpoint_where = self._dead_query_irrelevance_endpoint_where(present, "qi")
+            if remaining_qi > 0 and endpoint_where is not None:
                 for row in self._conn.execute(
                     f"SELECT qi.anchor_id, qi.node_id FROM {QUERY_IRRELEVANCE_TABLE} qi "
-                    f"WHERE {qi_where} LIMIT ?",
-                    (cutoff_iso, batch_limit),
-                ).fetchall()
-            ]
+                    f"WHERE {endpoint_where} LIMIT ?",
+                    (remaining_qi,),
+                ).fetchall():
+                    seen_qi[(str(row[0]), str(row[1]))] = None
+            dead_irrelevance_keys = list(seen_qi)
 
         compact_event_ids: list[str] = []
         delete_event_ids: list[str] = []
@@ -9138,34 +9405,29 @@ class MemoryStore:
                 "(e.feedback_applied_at IS NULL OR e.feedback_applied_at < ?)",
                 *protected,
             ])
-            compact_event_ids = [
-                str(row[0])
-                for row in self._conn.execute(
-                    f"""
-                    SELECT e.id FROM recall_events e
-                    WHERE {base_where} AND ({hub_ref}) AND ({_UNCOMPACTED_RECALL_EVENT_SQL})
-                    LIMIT ?
-                    """,
-                    (cutoff_iso, cutoff_iso, batch_limit),
-                ).fetchall()
-            ]
-            no_hist = (
-                f"AND NOT EXISTS (SELECT 1 FROM {RECALL_HISTORY_EVENT_TABLE} h "
+            no_hist_expr = (
+                f"NOT EXISTS (SELECT 1 FROM {RECALL_HISTORY_EVENT_TABLE} h "
                 f"WHERE h.recall_event_id = e.id)"
                 if RECALL_HISTORY_EVENT_TABLE in present
-                else ""
+                else "1"
             )
-            delete_event_ids = [
-                str(row[0])
-                for row in self._conn.execute(
-                    f"""
-                    SELECT e.id FROM recall_events e
-                    WHERE {base_where} AND NOT ({hub_ref}) {no_hist}
-                    LIMIT ?
-                    """,
-                    (cutoff_iso, cutoff_iso, batch_limit),
-                ).fetchall()
-            ]
+            for row in self._conn.execute(
+                f"""
+                SELECT e.id, CASE WHEN ({hub_ref}) THEN 1 ELSE 0 END AS is_hub
+                FROM recall_events e
+                WHERE {base_where}
+                  AND CASE WHEN ({hub_ref})
+                           THEN ({_UNCOMPACTED_RECALL_EVENT_SQL})
+                           ELSE {no_hist_expr}
+                      END
+                LIMIT ?
+                """,
+                (cutoff_iso, cutoff_iso, batch_limit),
+            ).fetchall():
+                if int(row[1]):
+                    compact_event_ids.append(str(row[0]))
+                else:
+                    delete_event_ids.append(str(row[0]))
 
         if not (
             history_event_ids
@@ -9251,7 +9513,7 @@ class MemoryStore:
             # 2. Expired or orphaned recall_map_observations.
             if map_obs_positions and "recall_map_observations" in present:
                 obs_where, obs_params = self._expired_map_observation_where(
-                    present, cutoff_iso, cutoff_hist,
+                    present, cutoff_iso, cutoff_hist, present_indexes=present_indexes,
                 )
                 for offset in range(0, len(map_obs_positions), chunk_size):
                     batch = map_obs_positions[offset : offset + chunk_size]
@@ -9292,7 +9554,9 @@ class MemoryStore:
                         int(row[0])
                         for row in self._conn.execute(
                             self._redundant_orphan_used_marks_query(
-                                "id", extra_where=f" AND id IN ({ph})",
+                                "id",
+                                present_indexes=present_indexes,
+                                extra_where=f" AND id IN ({ph})",
                             ),
                             (cutoff_iso, *batch),
                         ).fetchall()
@@ -9314,7 +9578,10 @@ class MemoryStore:
                         int(row[0])
                         for row in self._conn.execute(
                             self._safe_orphan_explicit_credit_query(
-                                present, "r.rid", extra_where=f" AND r.rid IN ({ph})",
+                                present,
+                                "r.rid",
+                                present_indexes=present_indexes,
+                                extra_where=f" AND r.rid IN ({ph})",
                             ),
                             (cutoff_iso, *batch),
                         ).fetchall()
@@ -9334,7 +9601,10 @@ class MemoryStore:
                         int(row[0])
                         for row in self._conn.execute(
                             self._safe_orphan_credit_ledger_query(
-                                present, "r.rid", extra_where=f" AND r.rid IN ({ph})",
+                                present,
+                                "r.rid",
+                                present_indexes=present_indexes,
+                                extra_where=f" AND r.rid IN ({ph})",
                             ),
                             (cutoff_iso, *batch),
                         ).fetchall()
@@ -11087,6 +11357,9 @@ class MemoryStore:
                     PRIMARY KEY (lookup_id, node_id)
                 );
 
+                CREATE INDEX IF NOT EXISTS idx_recall_map_reads_event
+                    ON recall_map_reads(event_id);
+
                 CREATE TABLE IF NOT EXISTS retrieval_weights (
                     scope TEXT PRIMARY KEY,
                     bm25 REAL NOT NULL,
@@ -11170,6 +11443,9 @@ class MemoryStore:
                     ON nodes(id)
                     WHERE json_extract(context, '$.files') IS NOT NULL AND decayed = 0;
 
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_nodes_id_decayed
+                    ON nodes(id, decayed);
+
                 CREATE INDEX IF NOT EXISTS idx_recall_events_scope_pending_created
                     ON recall_events(scope, feedback_applied, created_at DESC);
 
@@ -11250,6 +11526,11 @@ class MemoryStore:
             # idempotent reconstruction below is what populates it for a live
             # database whose recall_events predate this release.
             self._conn.executescript(_RECALL_DELIVERY_HISTORY_SCHEMA_SQL)
+            if QUERY_IRRELEVANCE_TABLE in self._present_tables(QUERY_IRRELEVANCE_TABLE):
+                self._conn.execute(
+                    f"CREATE INDEX IF NOT EXISTS idx_query_irrelevance_zero_updated "
+                    f"ON {QUERY_IRRELEVANCE_TABLE}(updated_at) WHERE weight <= 0.0"
+                )
             self._ensure_recall_delivery_window_index()
             # Must precede the reconstruction: the script above only creates
             # tables that are absent, so a database that already carries the

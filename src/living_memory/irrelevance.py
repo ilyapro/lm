@@ -100,6 +100,10 @@ QUERY_IRRELEVANCE_SCHEMA_SQL = f"""
         PRIMARY KEY (anchor_id, node_id)
     )
 """
+QUERY_IRRELEVANCE_ZERO_INDEX_SQL = (
+    f"CREATE INDEX IF NOT EXISTS idx_query_irrelevance_zero_updated "
+    f"ON {QUERY_IRRELEVANCE_TABLE}(updated_at) WHERE weight <= 0.0"
+)
 
 #: Weight one accepted irrelevant mark adds to an (anchor, node) row.
 IRRELEVANCE_MARK_WEIGHT = 0.5
@@ -234,6 +238,7 @@ def record_query_irrelevance(
     conn = store.connection
     with store.transaction():
         conn.execute(QUERY_IRRELEVANCE_SCHEMA_SQL)
+        conn.execute(QUERY_IRRELEVANCE_ZERO_INDEX_SQL)
         for node_id in targets:
             conn.execute(
                 f"""
