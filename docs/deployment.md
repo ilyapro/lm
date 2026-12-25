@@ -23,8 +23,8 @@ Two user systemd units (`~/.config/systemd/user/`):
   `ExecStart=%h/.local/bin/living-memory-server --transport http --host 127.0.0.1
   --port 8765 --db %h/.local/share/living-memory/global.sqlite3 --default-scope
   global`, with `EnvironmentFile=%h/.config/living-memory/env` (holds
-  `LM_AUTH_TOKEN` and the policy variables) and logs appended to
-  `~/.local/share/living-memory/server.log`.
+  `LM_AUTH_TOKEN` and the policy variables) and logs captured by systemd
+  `journald` (`journalctl --user -u living-memory.service`).
 * `living-memory-tls.service` — a thin HTTPS `:8766` → HTTP `:8765` bridge. It is
   `PartOf=living-memory.service`, so restarting the server restarts the bridge
   with it; it is not a second server.

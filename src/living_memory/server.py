@@ -28,7 +28,11 @@ import time as _time
 
 from pydantic import Field
 
-from living_memory.embeddings import _HASH_BACKENDS, configure_default_cpu_thread_env
+from living_memory.embeddings import (
+    _HASH_BACKENDS,
+    configure_default_cpu_thread_env,
+    configure_non_tty_progress_bars,
+)
 
 # Ensure BLAS/OpenMP defaults are seeded strictly before any module imports numpy.
 configure_default_cpu_thread_env()
@@ -1189,6 +1193,7 @@ def run_server(
     tls_key: str | None = None,
     access_log: str | None = None,
 ) -> None:
+    configure_non_tty_progress_bars()
     mcp = create_mcp_server(
         db_path=db_path,
         config_path=config_path,

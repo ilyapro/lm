@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, nullcontext
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 import hashlib
 from http import HTTPStatus
@@ -28,7 +29,23 @@ logger = logging.getLogger(__name__)
 
 HTTP_MCP_SESSIONS_TABLE = "http_mcp_sessions"
 DEFAULT_HTTP_SESSION_TTL_SEC = 86400.0
+DEFAULT_HTTP_SESSION_IDLE_TIMEOUT_SEC = 900.0
 DEFAULT_HTTP_SESSION_TOUCH_INTERVAL_SEC = 300.0
+_MAX_DISCOVER_PROBE_BYTES = 64 * 1024
+_UNSET: Any = object()
+_OPENING_SESSION_IDS: ContextVar[list[str] | None] = ContextVar(
+    "_lm_opening_session_ids", default=None
+)
+
+
+class _TrackedInstancesDict(dict[str, Any]):
+    """Dict that records session IDs inserted during an opening handshake task."""
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        super().__setitem__(key, value)
+        tracker = _OPENING_SESSION_IDS.get()
+        if tracker is not None:
+            tracker.append(key)
 
 _SCHEMA_SQL = (
     f"""
@@ -60,6 +77,39 @@ def http_session_ttl_seconds(env: Mapping[str, str] | None = None) -> float:
     if not math.isfinite(value):
         return DEFAULT_HTTP_SESSION_TTL_SEC
     return max(0.0, value)
+
+
+def http_session_idle_timeout_seconds(
+    env: Mapping[str, str] | None = None,
+) -> float | None:
+    """Read ``LM_HTTP_SESSION_IDLE_TIMEOUT_SEC`` (default 900s; <= 0/off disables)."""
+
+    source = os.environ if env is None else env
+    raw = source.get("LM_HTTP_SESSION_IDLE_TIMEOUT_SEC")
+    if raw is None or not raw.strip():
+        return DEFAULT_HTTP_SESSION_IDLE_TIMEOUT_SEC
+    text = raw.strip().lower()
+    if text in ("none", "off", "disabled"):
+        return None
+    try:
+        value = float(text)
+    except ValueError:
+        logger.warning(
+            "ignoring invalid LM_HTTP_SESSION_IDLE_TIMEOUT_SEC=%r; using default %.1fs",
+            raw,
+            DEFAULT_HTTP_SESSION_IDLE_TIMEOUT_SEC,
+        )
+        return DEFAULT_HTTP_SESSION_IDLE_TIMEOUT_SEC
+    if not math.isfinite(value):
+        logger.warning(
+            "ignoring non-finite LM_HTTP_SESSION_IDLE_TIMEOUT_SEC=%r; using default %.1fs",
+            raw,
+            DEFAULT_HTTP_SESSION_IDLE_TIMEOUT_SEC,
+        )
+        return DEFAULT_HTTP_SESSION_IDLE_TIMEOUT_SEC
+    if value <= 0.0:
+        return None
+    return value
 
 
 def _format_utc(dt: datetime) -> str:
@@ -337,6 +387,33 @@ def _header_value(headers: Any, name: str) -> str | None:
     return None
 
 
+def _has_json_content_type(content_type: str) -> bool:
+    parts = [part.strip().lower() for part in content_type.split(";")[0].split(",")]
+    return any(part == "application/json" for part in parts)
+
+
+def _accepts_json(accept: str) -> bool:
+    parts = [part.strip().lower() for part in accept.split(",")]
+    return any(part.startswith("application/json") for part in parts)
+
+
+def _extract_server_discover_request_id(body: bytes) -> str | int | None:
+    """Return the JSON-RPC request id for a single ``server/discover`` probe, else None."""
+
+    try:
+        data = json.loads(body)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("jsonrpc") != "2.0" or data.get("method") != "server/discover":
+        return None
+    req_id = data.get("id")
+    if isinstance(req_id, bool) or not isinstance(req_id, (str, int)):
+        return None
+    return req_id
+
+
 def _find_streamable_http_app(app: Any) -> Any | None:
     from fastmcp.server.http import StreamableHTTPASGIApp
 
@@ -361,7 +438,7 @@ try:
     )
     from mcp.server import streamable_http_manager as _shm_module
     from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
-    from mcp.types import ErrorData, INTERNAL_ERROR, JSONRPCError
+    from mcp.types import ErrorData, INTERNAL_ERROR, JSONRPCError, METHOD_NOT_FOUND
     from starlette.requests import Request
     from starlette.responses import Response
 
@@ -378,6 +455,10 @@ try:
         _AuthenticatedUser = None  # type: ignore[assignment]
 
     _AUTHORIZATION_CONTEXT = getattr(_shm_module, "authorization_context", None)
+    _BASE_SUPPORTS_SESSION_IDLE_TIMEOUT = (
+        "session_idle_timeout"
+        in inspect.signature(_BaseSessionManager.__init__).parameters
+    )
     _TRANSPORT_SUPPORTS_IDLE_TIMEOUT = (
         "idle_timeout" in inspect.signature(StreamableHTTPServerTransport.__init__).parameters
     )
@@ -404,17 +485,62 @@ try:
             stateless: bool = False,
             security_settings: Any = None,
             retry_interval: int | None = None,
+            session_idle_timeout: float | None = None,
         ) -> None:
-            super().__init__(
-                app=app,
-                event_store=event_store,
-                json_response=json_response,
-                stateless=stateless,
-                security_settings=security_settings,
-                retry_interval=retry_interval,
-            )
+            if session_idle_timeout is not None and not (
+                math.isfinite(session_idle_timeout) and session_idle_timeout > 0.0
+            ):
+                raise ValueError(
+                    "session_idle_timeout must be a positive, finite number of seconds"
+                )
+            if stateless and session_idle_timeout is not None:
+                raise RuntimeError(
+                    "session_idle_timeout is not supported in stateless mode"
+                )
+            super_kwargs: dict[str, Any] = {
+                "app": app,
+                "event_store": event_store,
+                "json_response": json_response,
+                "stateless": stateless,
+                "security_settings": security_settings,
+                "retry_interval": retry_interval,
+            }
+            if _BASE_SUPPORTS_SESSION_IDLE_TIMEOUT:
+                super_kwargs["session_idle_timeout"] = session_idle_timeout
+            super().__init__(**super_kwargs)
+            self._server_instances = _TrackedInstancesDict(self._server_instances)
+            self.session_idle_timeout = session_idle_timeout
             self._registry = registry
             self._protocol_digest = protocol_digest
+
+        async def handle_request(
+            self,
+            scope: Any,
+            receive: Any,
+            send: Any,
+        ) -> None:
+            response_started = False
+            response_completed = False
+
+            async def guarded_send(message: Any) -> None:
+                nonlocal response_started, response_completed
+                msg_type = message.get("type")
+                if msg_type == "http.response.start":
+                    response_started = True
+                elif msg_type == "http.response.body" and not message.get(
+                    "more_body", False
+                ):
+                    response_completed = True
+                await send(message)
+
+            await super().handle_request(scope, receive, guarded_send)
+            # sse_starlette cancels _stream_response on server shutdown without
+            # sending the terminal empty body chunk; completing it here avoids
+            # uvicorn logging "ASGI callable returned without completing response."
+            if response_started and not response_completed:
+                await send(
+                    {"type": "http.response.body", "body": b"", "more_body": False}
+                )
 
         def _build_rehydrated_transport(
             self, session_id: str
@@ -438,7 +564,20 @@ try:
             if requestor is not None:
                 session_owners[session_id] = requestor
 
-        async def _cleanup_rehydrated_session(
+        def _bump_idle_deadline(
+            self, transport: StreamableHTTPServerTransport | None
+        ) -> None:
+            if (
+                transport is not None
+                and transport.idle_scope is not None
+                and getattr(self, "session_idle_timeout", None) is not None
+                and not _TRANSPORT_SUPPORTS_IDLE_TIMEOUT
+            ):
+                transport.idle_scope.deadline = (
+                    anyio.current_time() + self.session_idle_timeout
+                )
+
+        async def _cleanup_session(
             self,
             session_id: str,
             http_transport: StreamableHTTPServerTransport,
@@ -469,7 +608,7 @@ try:
                         with idle_scope:
                             await anyio.sleep_forever()
                         logger.info("Rehydrated session %s idle timeout", session_id)
-                        await self._cleanup_rehydrated_session(
+                        await self._cleanup_session(
                             session_id, http_transport, terminate=True
                         )
 
@@ -498,7 +637,7 @@ try:
 
             if idle_scope.cancelled_caught:
                 logger.info("Rehydrated session %s idle timeout", session_id)
-                await self._cleanup_rehydrated_session(
+                await self._cleanup_session(
                     session_id, http_transport, terminate=True
                 )
 
@@ -525,7 +664,7 @@ try:
                     except Exception:
                         logger.exception("Rehydrated session %s crashed", session_id)
                     finally:
-                        await self._cleanup_rehydrated_session(session_id, http_transport)
+                        await self._cleanup_session(session_id, http_transport)
 
             try:
                 await self._task_group.start(run_rehydrated_server)
@@ -588,7 +727,10 @@ try:
                         )
                 await send(message)
 
-            await super()._handle_stateful_request(scope, receive, track_activity_send)
+            try:
+                await super()._handle_stateful_request(scope, receive, track_activity_send)
+            finally:
+                self._bump_idle_deadline(self._server_instances.get(session_id))
 
         async def _handle_stateful_request(
             self,
@@ -601,16 +743,82 @@ try:
             method = str(scope.get("method") or "").upper()
 
             if request_mcp_session_id is None:
+                if (
+                    method == "POST"
+                    and _has_json_content_type(request.headers.get("content-type", ""))
+                    and _accepts_json(request.headers.get("accept", ""))
+                ):
+                    body_buffer = bytearray()
+                    disconnected = False
+                    buffered_complete = False
+                    while True:
+                        message = await receive()
+                        if message["type"] == "http.request":
+                            body_buffer.extend(message.get("body", b""))
+                            if not message.get("more_body", False):
+                                buffered_complete = True
+                                break
+                            if len(body_buffer) > _MAX_DISCOVER_PROBE_BYTES:
+                                break
+                        else:
+                            disconnected = True
+                            break
+                    raw_body = bytes(body_buffer)
+                    del body_buffer
+                    if buffered_complete and not disconnected:
+                        discover_id = _extract_server_discover_request_id(raw_body)
+                        if discover_id is not None:
+                            error_response = JSONRPCError(
+                                jsonrpc="2.0",
+                                id=discover_id,
+                                error=ErrorData(
+                                    code=METHOD_NOT_FOUND,
+                                    message="Method not found",
+                                ),
+                            )
+                            response = Response(
+                                content=error_response.model_dump_json(
+                                    by_alias=True, exclude_none=True
+                                ),
+                                status_code=HTTPStatus.OK,
+                                media_type="application/json",
+                            )
+                            await response(scope, receive, send)
+                            return
+
+                    orig_receive = receive
+                    replayed = False
+
+                    async def replay_receive() -> Any:
+                        nonlocal replayed
+                        if not replayed:
+                            replayed = True
+                            return {
+                                "type": "http.request",
+                                "body": raw_body,
+                                "more_body": not buffered_complete and not disconnected,
+                            }
+                        if disconnected:
+                            return {"type": "http.disconnect"}
+                        return await orig_receive()
+
+                    receive = replay_receive
+
+                response_status: int | None = None
+                issued_id: str | None = None
+                established = False
+                created_ids: list[str] = []
+                tracker_token = _OPENING_SESSION_IDS.set(created_ids)
 
                 async def record_on_start(message: Any) -> None:
-                    if (
-                        message.get("type") == "http.response.start"
-                        and message.get("status") == HTTPStatus.OK
-                    ):
+                    nonlocal response_status, issued_id, established
+                    if message.get("type") == "http.response.start":
+                        response_status = int(message.get("status", 500))
                         issued_id = _header_value(
                             message.get("headers"), MCP_SESSION_ID_HEADER
                         )
-                        if issued_id:
+                        if response_status == HTTPStatus.OK and issued_id:
+                            established = True
                             await anyio.to_thread.run_sync(
                                 self._registry.record_session,
                                 issued_id,
@@ -618,7 +826,22 @@ try:
                             )
                     await send(message)
 
-                await super()._handle_stateful_request(scope, receive, record_on_start)
+                try:
+                    await super()._handle_stateful_request(
+                        scope, receive, record_on_start
+                    )
+                finally:
+                    _OPENING_SESSION_IDS.reset(tracker_token)
+                    if not established:
+                        candidate_ids = list(dict.fromkeys(
+                            [*created_ids, *([issued_id] if issued_id else [])]
+                        ))
+                        for sid in candidate_ids:
+                            orphan = self._server_instances.get(sid)
+                            if orphan is not None:
+                                await self._cleanup_session(
+                                    sid, orphan, terminate=True
+                                )
                 return
 
             if request_mcp_session_id in self._server_instances:
@@ -699,15 +922,11 @@ try:
                 return
 
             if rehydrated_transport is not None:
-                if (
-                    rehydrated_transport.idle_scope is not None
-                    and getattr(self, "session_idle_timeout", None) is not None
-                    and not _TRANSPORT_SUPPORTS_IDLE_TIMEOUT
-                ):
-                    rehydrated_transport.idle_scope.deadline = (
-                        anyio.current_time() + self.session_idle_timeout
-                    )
-                await rehydrated_transport.handle_request(scope, receive, send)
+                try:
+                    self._bump_idle_deadline(rehydrated_transport)
+                    await rehydrated_transport.handle_request(scope, receive, send)
+                finally:
+                    self._bump_idle_deadline(rehydrated_transport)
                 return
 
             await super()._handle_stateful_request(scope, receive, send)
@@ -723,6 +942,7 @@ def create_persistent_http_app(
     store: Any | None = None,
     runtime_lock: Any | None = None,
     ttl_seconds: float | None = None,
+    idle_timeout_seconds: float | None = _UNSET,
     touch_interval_seconds: float = DEFAULT_HTTP_SESSION_TOUCH_INTERVAL_SEC,
     **kwargs: Any,
 ) -> Any:
@@ -764,6 +984,11 @@ def create_persistent_http_app(
     resolved_lock = (
         runtime_lock if runtime_lock is not None else getattr(mcp, "runtime_lock", None)
     )
+    resolved_idle_timeout = (
+        http_session_idle_timeout_seconds()
+        if idle_timeout_seconds is _UNSET
+        else idle_timeout_seconds
+    )
     registry = HttpSessionRegistry(
         resolved_store,
         runtime_lock=resolved_lock,
@@ -782,6 +1007,7 @@ def create_persistent_http_app(
             retry_interval=retry_interval,
             json_response=resolved_json_response,
             stateless=False,
+            session_idle_timeout=resolved_idle_timeout,
         )
         streamable_http_app.session_manager = session_manager
         starlette_app.state.http_session_registry = registry
@@ -814,6 +1040,7 @@ def install_persistent_http_sessions(
     store: Any,
     runtime_lock: Any,
     ttl_seconds: float | None = None,
+    idle_timeout_seconds: float | None = _UNSET,
     touch_interval_seconds: float = DEFAULT_HTTP_SESSION_TOUCH_INTERVAL_SEC,
 ) -> None:
     """Bind ``mcp.http_app`` to the persistent Streamable HTTP app factory."""
@@ -823,14 +1050,18 @@ def install_persistent_http_sessions(
         return
 
     def persistent_http_app(*args: Any, **kwargs: Any) -> Any:
+        override_ttl = kwargs.pop("ttl_seconds", ttl_seconds)
+        override_idle = kwargs.pop("idle_timeout_seconds", idle_timeout_seconds)
+        override_touch = kwargs.pop("touch_interval_seconds", touch_interval_seconds)
         return create_persistent_http_app(
             mcp,
             *args,
             base_http_app=base_http_app,
             store=store,
             runtime_lock=runtime_lock,
-            ttl_seconds=ttl_seconds,
-            touch_interval_seconds=touch_interval_seconds,
+            ttl_seconds=override_ttl,
+            idle_timeout_seconds=override_idle,
+            touch_interval_seconds=override_touch,
             **kwargs,
         )
 

@@ -200,3 +200,138 @@ def test_is_jsonrpc_notification_classification() -> None:
     assert _is_jsonrpc_notification(b'[{"method":"a"},{"method":"b"}]')
     assert not _is_jsonrpc_notification(b'[{"method":"a"},{"id":1,"method":"b"}]')
     assert not _is_jsonrpc_notification(b"[]")
+
+
+def test_agy_server_discover_probe_returns_method_not_found_and_falls_back_cleanly(
+    client: TestClient,
+) -> None:
+    """Exact reproduced agy 1.6.4 server/discover probe gets 200 JSON-RPC -32601 without leaking sessions."""
+
+    discover_headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "MCP-Method": "server/discover",
+        "MCP-Protocol-Version": "2026-07-28",
+    }
+    discover_body = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "server/discover",
+        "params": {
+            "_meta": {
+                "io.modelcontextprotocol/clientCapabilities": {
+                    "elicitation": {"form": {}, "url": {}},
+                    "roots": {"listChanged": True},
+                },
+                "io.modelcontextprotocol/clientInfo": {
+                    "name": "antigravity-client",
+                    "version": "v1.0.0",
+                },
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            }
+        },
+    }
+    resp = client.post("/mcp", headers=discover_headers, json=discover_body)
+    assert resp.status_code == 200
+    assert resp.headers.get("content-type", "").startswith("application/json")
+    assert "mcp-session-id" not in resp.headers
+    assert resp.json() == {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {"code": -32601, "message": "Method not found"},
+    }
+
+    # Zero transports allocated for the unsupported discovery probe.
+    sm = client.app.state.http_session_manager
+    assert len(sm._server_instances) == 0
+
+    # Immediate fallback to initialize (2025-11-25) succeeds on the same client.
+    init_resp = client.post(
+        "/mcp",
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        },
+        json={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": {
+                "clientInfo": {"name": "antigravity-client", "version": "v1.0.0"},
+                "protocolVersion": "2025-11-25",
+                "capabilities": {"roots": {"listChanged": True}},
+            },
+        },
+    )
+    assert init_resp.status_code == 200
+    session_id = init_resp.headers.get("mcp-session-id")
+    assert session_id
+    assert len(sm._server_instances) == 1
+
+
+def test_server_discover_and_invalid_sessionless_requests_remain_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Auth (401), invalid JSON (400), missing-session tool calls (400), and unknown sessions (404) stay fail-closed."""
+
+    token = "discover-auth-token-xyz"
+    mcp = create_mcp_server(
+        db_path=str(tmp_path / "auth-shim.sqlite3"),
+        default_scope="project:shim-auth",
+        auth_token=token,
+    )
+    app = mcp.http_app(
+        middleware=[Middleware(_SessionlessNotificationShim, mount_path="/mcp")]
+    )
+    discover_payload = {
+        "jsonrpc": "2.0",
+        "id": "probe-1",
+        "method": "server/discover",
+        "params": {},
+    }
+    auth_headers = {**MCP_HEADERS, "Authorization": f"Bearer {token}"}
+    with TestClient(app) as auth_client:
+        # 1. Missing or wrong bearer token MUST fail closed with 401 before server/discover handling.
+        unauth = auth_client.post("/mcp", headers=MCP_HEADERS, json=discover_payload)
+        assert unauth.status_code == 401
+        wrong_auth = auth_client.post(
+            "/mcp",
+            headers={**MCP_HEADERS, "Authorization": "Bearer wrong-token"},
+            json=discover_payload,
+        )
+        assert wrong_auth.status_code == 401
+
+        # 2. Authorized server/discover returns 200 JSON-RPC -32601.
+        ok_discover = auth_client.post("/mcp", headers=auth_headers, json=discover_payload)
+        assert ok_discover.status_code == 200
+        assert ok_discover.json() == {
+            "jsonrpc": "2.0",
+            "id": "probe-1",
+            "error": {"code": -32601, "message": "Method not found"},
+        }
+
+        # 3. Malformed JSON and missing-session tool calls still return 400 and leak zero transports.
+        bad_json = auth_client.post("/mcp", headers=auth_headers, content=b"{invalid-json")
+        assert bad_json.status_code == 400
+
+        missing_session_tool = auth_client.post(
+            "/mcp",
+            headers=auth_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "memory_recall", "arguments": {"query": "test"}},
+            },
+        )
+        assert missing_session_tool.status_code == 400
+
+        # 4. Unknown session ID still returns 404.
+        unknown_sid = auth_client.post(
+            "/mcp",
+            headers={**auth_headers, "mcp-session-id": "nonexistent-session-id"},
+            json={"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+        )
+        assert unknown_sid.status_code == 404
+
+        assert len(app.state.http_session_manager._server_instances) == 0

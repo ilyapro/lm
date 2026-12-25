@@ -745,12 +745,14 @@ class LocalEmbeddingModel:
                 return None
             model_source = local_source
 
+        configure_non_tty_progress_bars()
         try:
             from sentence_transformers import SentenceTransformer
         except ImportError as exc:
             self._warn_fallback("sentence-transformers is not installed", exc)
             return None
 
+        configure_non_tty_progress_bars()
         _configure_embedding_cpu_threads()
         try:
             if enforce_offline:
@@ -781,6 +783,48 @@ class LocalEmbeddingModel:
             reason,
             exc_info=(type(exc), exc, exc.__traceback__),
         )
+
+
+def _stderr_is_tty() -> bool:
+    stream = sys.stderr
+    isatty = getattr(stream, "isatty", None)
+    if not callable(isatty):
+        return False
+    try:
+        return bool(isatty())
+    except Exception:
+        return False
+
+
+def configure_non_tty_progress_bars() -> bool:
+    """Suppress HuggingFace/transformers/tqdm progress bars when stderr is not a TTY.
+
+    Prevents carriage-return progress output (such as ``Loading weights:``) from
+    being stored as binary blobs in systemd journald or non-interactive logs,
+    while preserving interactive terminal bars and explicit operator env overrides.
+    Returns True when non-TTY suppression is active.
+    """
+
+    if _stderr_is_tty():
+        return False
+    os.environ.setdefault("TQDM_DISABLE", "1")
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    if os.environ.get("HF_HUB_DISABLE_PROGRESS_BARS") == "1":
+        hf_utils = sys.modules.get("huggingface_hub.utils")
+        disable_hf = getattr(hf_utils, "disable_progress_bars", None)
+        if callable(disable_hf):
+            try:
+                disable_hf()
+            except Exception:
+                pass
+        t_logging = sys.modules.get("transformers.utils.logging")
+        disable_t = getattr(t_logging, "disable_progress_bar", None)
+        if callable(disable_t):
+            try:
+                disable_t()
+            except Exception:
+                pass
+    return True
 
 
 def _parse_positive_thread_count(raw: str) -> int | None:

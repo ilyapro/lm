@@ -728,3 +728,80 @@ def test_server_lifespan_bounds_anyio_thread_limiter_and_restores_on_exit(
     with caplog.at_level(logging.WARNING, logger="living_memory.server"):
         assert server_module._resolve_anyio_thread_limit() == server_module.DEFAULT_ANYIO_THREAD_LIMIT
     assert any("LM_ANYIO_THREAD_LIMIT" in rec.getMessage() for rec in caplog.records)
+
+
+def test_configure_non_tty_progress_bars_suppresses_non_tty_and_preserves_tty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-TTY stderr disables HF/transformers/tqdm progress bars; TTY and explicit overrides stay untouched."""
+
+    from types import SimpleNamespace
+    from living_memory import embeddings as embeddings_module
+
+    monkeypatch.delenv("TQDM_DISABLE", raising=False)
+    monkeypatch.delenv("HF_HUB_DISABLE_PROGRESS_BARS", raising=False)
+
+    hf_disabled: list[bool] = []
+    t_disabled: list[bool] = []
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub.utils",
+        SimpleNamespace(disable_progress_bars=lambda: hf_disabled.append(True)),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers.utils.logging",
+        SimpleNamespace(disable_progress_bar=lambda: t_disabled.append(True)),
+    )
+
+    # Interactive TTY stderr: leave progress bars enabled.
+    monkeypatch.setattr(sys, "stderr", SimpleNamespace(isatty=lambda: True))
+    assert embeddings_module.configure_non_tty_progress_bars() is False
+    assert "TQDM_DISABLE" not in os.environ
+    assert "HF_HUB_DISABLE_PROGRESS_BARS" not in os.environ
+    assert hf_disabled == []
+    assert t_disabled == []
+
+    # Non-TTY stderr: disable progress bars and call module helpers.
+    monkeypatch.setattr(sys, "stderr", SimpleNamespace(isatty=lambda: False))
+    assert embeddings_module.configure_non_tty_progress_bars() is True
+    assert os.environ["TQDM_DISABLE"] == "1"
+    assert os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] == "1"
+    assert hf_disabled == [True]
+    assert t_disabled == [True]
+
+    # Explicit operator override (0) is respected.
+    monkeypatch.setenv("TQDM_DISABLE", "0")
+    monkeypatch.setenv("HF_HUB_DISABLE_PROGRESS_BARS", "0")
+    hf_disabled.clear()
+    t_disabled.clear()
+    assert embeddings_module.configure_non_tty_progress_bars() is True
+    assert os.environ["TQDM_DISABLE"] == "0"
+    assert os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] == "0"
+    assert hf_disabled == []
+    assert t_disabled == []
+
+
+def test_non_tty_warmup_emits_no_tqdm_progress_bar_to_stderr() -> None:
+    """Subprocess warmup with non-TTY stderr emits no 'Loading weights:' or CR progress bar bytes."""
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "src")
+    env.pop("LIVING_MEMORY_EMBEDDING_BACKEND", None)
+    env.pop("TQDM_DISABLE", None)
+    env.pop("HF_HUB_DISABLE_PROGRESS_BARS", None)
+
+    code = (
+        "from living_memory.embeddings import LocalEmbeddingModel\n"
+        "LocalEmbeddingModel().warmup()\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    assert b"Loading weights:" not in proc.stderr
+    assert b"\r" not in proc.stderr
