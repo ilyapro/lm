@@ -59,7 +59,7 @@ def test_full_fields_order_and_batch_closure(tmp_path, method):
         if method == "list":
             expected_ids = sorted(by_id, reverse=True)
         else:
-            unique = list(set(requested))
+            unique = sorted(set(requested))
             expected_ids = [node_id for start in range(0, len(unique), 999)
                             for node_id in sorted(unique[start:start + 999]) if node_id in by_id]
         before = store.connection.serialize()
@@ -178,9 +178,9 @@ def test_get_nodes_late_batch_failure_releases_all_cursors(tmp_path):
     with MemoryStore(tmp_path / "memory.sqlite3") as store:
         with store.transaction():
             ids = [store.append_trace(f"Harbor record {i}.").id for i in range(1003)]
-        # Match only the documented set/batch order to corrupt the last row
-        # of the second query, after an entire batch has already hydrated.
-        last = sorted(list(set(ids))[999:])[-1]
+        # Corrupt the last row of the second query after an entire batch has
+        # already hydrated.
+        last = sorted(set(ids))[999:][-1]
         with store.transaction():
             store.connection.execute("UPDATE nodes SET provenance = '[]' WHERE id = ?", (last,))
         before = store.connection.serialize()

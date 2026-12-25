@@ -44,6 +44,13 @@ def _is_canonical_uint(text: str) -> bool:
     return bool(text) and text.isascii() and text.isdigit() and (len(text) == 1 or text[0] != "0")
 
 
+def _cache_meta_summary(raw_metadata: str, summary: ConnectionMetaSummary) -> ConnectionMetaSummary:
+    if len(_CONN_META_SUMMARY_CACHE) >= _CONN_META_SUMMARY_CACHE_MAX:
+        _CONN_META_SUMMARY_CACHE.clear()
+    _CONN_META_SUMMARY_CACHE[raw_metadata] = summary
+    return summary
+
+
 def summarize_connection_metadata(raw_metadata: Any) -> ConnectionMetaSummary:
     """Extract the compact traversal/projection flags needed by recall graph walks.
 
@@ -60,16 +67,16 @@ def summarize_connection_metadata(raw_metadata: Any) -> ConnectionMetaSummary:
             return cached
         if raw_metadata.startswith('{"basis":"cluster"'):
             if raw_metadata == '{"basis":"cluster"}':
-                return _CLUSTER_META_SUMMARY
+                return _cache_meta_summary(raw_metadata, _CLUSTER_META_SUMMARY)
             if (
                 raw_metadata.startswith('{"basis":"cluster","co_access":')
                 and raw_metadata.endswith("}")
                 and _is_canonical_uint(raw_metadata[31:-1])
             ):
-                return _CLUSTER_META_SUMMARY
+                return _cache_meta_summary(raw_metadata, _CLUSTER_META_SUMMARY)
         elif raw_metadata.startswith('{"basis":"co_access"'):
             if raw_metadata == '{"basis":"co_access"}':
-                return _CO_ACCESS_META_SUMMARY
+                return _cache_meta_summary(raw_metadata, _CO_ACCESS_META_SUMMARY)
             if (
                 raw_metadata.startswith('{"basis":"co_access","left":')
                 and raw_metadata.endswith("}")
@@ -77,7 +84,7 @@ def summarize_connection_metadata(raw_metadata: Any) -> ConnectionMetaSummary:
                 rest = raw_metadata[28:-1]
                 sep = rest.find(',"right":')
                 if sep > 0 and _is_canonical_uint(rest[:sep]) and _is_canonical_uint(rest[sep + 9:]):
-                    return _CO_ACCESS_META_SUMMARY
+                    return _cache_meta_summary(raw_metadata, _CO_ACCESS_META_SUMMARY)
         parsed = json.loads(raw_metadata)
     elif isinstance(raw_metadata, Mapping):
         parsed = raw_metadata
@@ -129,9 +136,7 @@ def summarize_connection_metadata(raw_metadata: Any) -> ConnectionMetaSummary:
 
     summary: ConnectionMetaSummary = (kind_code, file_ev, file_proj_forced, source_cap)
     if isinstance(raw_metadata, str):
-        if len(_CONN_META_SUMMARY_CACHE) >= _CONN_META_SUMMARY_CACHE_MAX:
-            _CONN_META_SUMMARY_CACHE.clear()
-        _CONN_META_SUMMARY_CACHE[raw_metadata] = summary
+        return _cache_meta_summary(raw_metadata, summary)
     return summary
 
 

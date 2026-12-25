@@ -50,7 +50,7 @@ def test_stream_preserves_full_values_admission_order_and_one_query_per_batch(tm
         nodes = seed(store, 1003, mixed_scopes=True)
         nodes[7] = store.soft_delete_node(nodes[7].id, "retired")
         requested = [node.id for node in reversed(nodes)] + [nodes[0].id, "missing"]
-        unique = list(set(requested))
+        unique = sorted(set(requested))
         admitted = {n.id: n for n in nodes if not n.decayed and plan.allows(n.scope)}
         order = [nid for start in range(0, len(unique), 999)
                  for nid in sorted(unique[start:start + 999]) if nid in admitted]
@@ -202,7 +202,7 @@ def test_empty_admission_still_closes_its_cursor(tmp_path, method):
 def test_next_batch_failure_closes_previous_and_current_cursors(tmp_path, method, failure):
     with MemoryStore(tmp_path / "recall.sqlite3") as store:
         ids = [node.id for node in seed(store, 1003)]
-        last = sorted(list(set(ids))[999:])[-1]
+        last = sorted(set(ids))[999:][-1]
         cursors = capture_cursors(store)
         factory = store.connection.row_factory
 
@@ -241,7 +241,7 @@ def test_batch_and_caller_snapshot_boundaries(tmp_path, method, transaction):
     path = tmp_path / "recall.sqlite3"
     with MemoryStore(path) as store, sqlite3.connect(path) as writer:
         ids = [node.id for node in seed(store, 1003)]
-        first_batch = set(list(set(ids))[:999])
+        first_batch = set(sorted(set(ids))[:999])
         cursors = capture_cursors(store)
         factory = store.connection.row_factory
         changed = False

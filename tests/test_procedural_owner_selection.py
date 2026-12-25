@@ -318,11 +318,11 @@ def test_cited_source_groups_keep_full_reader_order_across_batches(store, monkey
     with store.transaction():
         sources = [cited_trace(store, f"source-{i:04}") for i in range(1200)]
     all_ids = [node.id for node in sources]
-    # Each read sorts inside its own set-derived batches. Select two groups
-    # whose first appearances reverse if their subset is sorted as one batch.
+    # Select two groups straddling the 999-ID batch boundary so cross-batch
+    # discovery order is verified consistently.
     ordered = list(store.get_nodes(all_ids))
     early, late = ordered[996:999], ordered[999:1002]
-    assert max(late) < min(early)
+    assert max(early) < min(late)
     for group, ids in (("early", early), ("late", late)):
         for source in ids:
             store.update_node(source, context={"scope": "project:harbor", "task_pattern": group})

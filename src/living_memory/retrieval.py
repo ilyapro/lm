@@ -230,6 +230,30 @@ class RecallResult:
     def node_id(self) -> str:
         return self.node.id
 
+    def _with_node(self, node: Any) -> RecallResult:
+        """Fast equivalent of ``replace(self, node=node)`` avoiding dataclass reflection."""
+        return RecallResult(
+            node=node,
+            score=self.score,
+            bm25_score=self.bm25_score,
+            vector_score=self.vector_score,
+            graph_score=self.graph_score,
+            trigger_score=self.trigger_score,
+            trigger_coverage=self.trigger_coverage,
+            scope_rank=self.scope_rank,
+            methods=self.methods,
+            path=self.path,
+            recall_event_id=self.recall_event_id,
+            superseded=self.superseded,
+            withheld=self.withheld,
+            correction_ids=self.correction_ids,
+            semantic_passage=self.semantic_passage,
+            scored_chunk_id=self.scored_chunk_id,
+            source_graph_score=self.source_graph_score,
+            lexical_score=self.lexical_score,
+            has_recipe_twin=self.has_recipe_twin,
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "node": self.node.to_dict(),
@@ -2388,7 +2412,7 @@ class MemoryRecallService:
                         provenance=dict(node.provenance),
                         source_traces=list(node.source_traces),
                     )
-                result = replace(result, node=full_node)
+                result = result._with_node(full_node)
             resolved.append(result)
         return resolved
 
@@ -2426,7 +2450,7 @@ class MemoryRecallService:
                             provenance=prov,
                             source_traces=node.source_traces,
                         )
-                        result = replace(result, node=node)
+                        result = result._with_node(node)
             prepared.append(result)
         return prepared
 
@@ -2457,8 +2481,22 @@ class MemoryRecallService:
                 entry = metadata.get(node.id)
                 if entry is not None:
                     ctx, prov, sources = entry
-                    node = replace(node, context=ctx, provenance=prov, source_traces=sources)
-                    result = replace(result, node=node)
+                    node = RecallCandidateNode(
+                        id=node.id,
+                        level=node.level,
+                        content=node.content,
+                        scope=node.scope,
+                        task=node.task,
+                        decayed=node.decayed,
+                        access_count=node.access_count,
+                        usefulness_score=node.usefulness_score,
+                        confidence=node.confidence,
+                        is_rejected_alternative=node.is_rejected_alternative,
+                        context=ctx,
+                        provenance=prov,
+                        source_traces=sources,
+                    )
+                    result = result._with_node(node)
             prepared.append(result)
         return prepared
 
@@ -2483,7 +2521,7 @@ class MemoryRecallService:
         # also searches scopes that were not explicitly named.
         # Keep discovery and admitted bodies in one short read snapshot. IDs
         # carry membership only; the current scoped/live reader admits bodies.
-        with self.store.transaction():
+        with self.store.read_snapshot():
             if rows is None:
                 rows = self.store.iter_recall_content_ids(
                     _expanded_query(query), plan, limit=_bm25_scope_limit(max_results),
@@ -2880,12 +2918,29 @@ class MemoryRecallService:
         query_tokens = set(tokenize(query, evidence=True))
         if not query_tokens:
             return
+        use_cache = (
+            tokenize is _DEFAULT_TOKENIZE
+            and _embeddings._canonical_token is _embeddings._DEFAULT_CANONICAL_TOKEN
+        )
+        cyrillic = _embeddings.cyrillic_stem_enabled() if use_cache else False
         scores: dict[str, float] = {}
         coverages: dict[str, float] = {}
+        query_len = len(query_tokens)
         for scope in plan.search_scopes:
             for schema_id, trigger in self.store.schema_triggers(scope):
-                trigger_tokens = set(tokenize(trigger, evidence=True))
+                if use_cache:
+                    cache_key = (trigger, cyrillic)
+                    trigger_tokens = _TRIGGER_TOKENS_CACHE.get(cache_key)
+                    if trigger_tokens is None:
+                        trigger_tokens = frozenset(tokenize(trigger, evidence=True))
+                        if len(_TRIGGER_TOKENS_CACHE) >= _TRIGGER_TOKENS_CACHE_MAX:
+                            _TRIGGER_TOKENS_CACHE.clear()
+                        _TRIGGER_TOKENS_CACHE[cache_key] = trigger_tokens
+                else:
+                    trigger_tokens = frozenset(tokenize(trigger, evidence=True))
                 if not trigger_tokens:
+                    continue
+                if trigger_tokens.isdisjoint(query_tokens):
                     continue
                 matching = query_tokens & trigger_tokens
                 overlap = len(matching) / len(trigger_tokens)
@@ -2898,8 +2953,10 @@ class MemoryRecallService:
                 # The trigger is evidence about this question only to the
                 # extent that it covers the question's meaningful terms.
                 # tokenize() removes procedural filler such as "how to".
-                coverage = len(matching) / len(query_tokens)
+                coverage = len(matching) / query_len
                 coverages[schema_id] = max(coverages.get(schema_id, 0.0), coverage)
+        if not scores:
+            return
         # Keep surviving identities in the reader's order without reloading
         # bodies already selected by another channel in this recall.
         identities = self.store.get_node_scopes(scores)
@@ -3381,11 +3438,13 @@ class MemoryRecallService:
              if max(candidate.lexical_score, candidate.vector_score) > 0.0),
             key=lambda item: (-item[1], item[0]),
         )[:GRAPH_SEED_LIMIT]
+        shared_missing: set[str] = set()
         self._walk_graph(
             plan, candidates, roots,
             max_depth=max_depth,
             neighbors_for_nodes=neighbors_for_nodes,
             anchor_pass=False,
+            missing_nodes=shared_missing,
         )
 
         if historical_edges or source_roots != roots or any(score < 0.05 for _, score in roots):
@@ -3426,6 +3485,7 @@ class MemoryRecallService:
             max_depth=max_depth,
             neighbors_for_nodes=neighbors_for_nodes,
             anchor_pass=True,
+            missing_nodes=shared_missing,
         )
 
     def _walk_graph(
@@ -3438,6 +3498,7 @@ class MemoryRecallService:
         neighbors_for_nodes: Callable[[list[str]], dict[str, list[tuple[str, float]]]],
         anchor_pass: bool,
         source_pass: bool = False,
+        missing_nodes: set[str] | None = None,
     ) -> None:
         """One breadth-first activation spread from ``roots``.
 
@@ -3458,6 +3519,9 @@ class MemoryRecallService:
         # so multiple paths fetch an identity at most once. Only discovery
         # needs the bodies of newly admitted neighbors.
         node_cache: dict[str, Node | None] = {}
+        if missing_nodes:
+            for missing_id in missing_nodes:
+                node_cache[missing_id] = None
         source_admission: dict[str, bool] = {}
 
         while queue:
@@ -3469,7 +3533,7 @@ class MemoryRecallService:
             while queue and queue[0][2] == current_depth:
                 level_items.append(queue.popleft())
 
-            node_ids_at_depth = list({item[0] for item in level_items})
+            node_ids_at_depth = sorted({item[0] for item in level_items})
             neighbors_by_node = neighbors_for_nodes(node_ids_at_depth)
 
             # Prepare each path-dependent transition once, in traversal order.
@@ -3509,7 +3573,10 @@ class MemoryRecallService:
                 else:
                     fetched_nodes = self._load_candidate_nodes(needed_neighbor_ids, plan)
                     for nid in needed_neighbor_ids:
-                        node_cache[nid] = fetched_nodes.get(nid)
+                        fetched_node = fetched_nodes.get(nid)
+                        node_cache[nid] = fetched_node
+                        if fetched_node is None and missing_nodes is not None:
+                            missing_nodes.add(nid)
 
             for neighbor_id, next_score, depth, path in transitions:
                 if next_score <= best_seen.get(neighbor_id, 0.0):
@@ -4012,17 +4079,34 @@ class _LexicalMatcher:
                     continue
             elif targets <= matched:
                 continue
-            pos = find(prefix)
-            if pos == -1:
+            if prefix not in low_norm:
                 continue
+            pos = find(prefix)
             while pos != -1:
                 if pos > 0 and low_norm[pos - 1].isalnum():
                     if not ("a" <= content[pos - 1] <= "z" and "A" <= content[pos] <= "Z"):
                         pos = find(prefix, pos + 1)
                         continue
-                head = content[pos:pos + plen]
-                if head.islower() or head.isupper() or head[1:].islower():
-                    end = pos + plen
+                end0 = pos + plen
+                head = content[pos:end0]
+                if head == prefix or head.islower() or head.isupper() or head[1:].islower():
+                    if end0 == length or not low_norm[end0].isalnum() or (
+                        "a" <= content[end0 - 1] <= "z" and "A" <= content[end0] <= "Z"
+                    ):
+                        if exact is not None:
+                            matched.add(exact)
+                            if len(matched) == term_count:
+                                return matched
+                            if single is not None or targets <= matched:
+                                break
+                            pos = find(prefix, end0)
+                            continue
+                        if use_default_canonical:
+                            pos = find(prefix, end0)
+                            continue
+                        end = end0
+                    else:
+                        end = end0 + 1
                 else:
                     end = pos + 1
                 while end < length and low_norm[end].isalnum():
@@ -4155,6 +4239,9 @@ def _traversal(
 
 _DEFAULT_TRAVERSAL = _traversal
 _DEFAULT_IS_SEMANTIC_RELATION = is_semantic_relation
+_DEFAULT_TOKENIZE = tokenize
+_TRIGGER_TOKENS_CACHE: dict[tuple[str, bool], frozenset[str]] = {}
+_TRIGGER_TOKENS_CACHE_MAX = 1024
 
 
 def _traversal_from_graph_edge(

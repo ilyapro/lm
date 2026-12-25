@@ -38,7 +38,7 @@ def test_union_preserves_each_callers_sql_order_across_batches(store):
     for group in groups:
         # Direct SQL reproduces the store's bounded IN reads independently of
         # the shared reader's projection and the explicit batch-order helper.
-        unique = list(set(group))
+        unique = sorted(set(group))
         expected = []
         for start in range(0, len(unique), 999):
             batch = unique[start:start + 999]
