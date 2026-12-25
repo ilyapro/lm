@@ -16,7 +16,7 @@ from __future__ import annotations
 from array import array
 from bisect import bisect_right
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from heapq import nsmallest
 from typing import Any, NamedTuple, Protocol
@@ -812,10 +812,16 @@ class _PreparedAnchorVectors:
             self = self._compact()
             prepared = prepared._compact()
         available = set(self.ids) | set(prepared.ids)
-        rows = [(anchor_id, scope) for anchor_id, scope in layout if anchor_id in available]
-        ids = tuple(anchor_id for anchor_id, _scope in rows)
-        if not self.ids and ids == prepared.ids:
-            return prepared
+        if hasattr(layout, "ids") and len(available) == len(layout):
+            ids = layout.ids
+            if not self.ids and ids == prepared.ids:
+                return replace(prepared, ids=ids)
+            rows = list(layout)
+        else:
+            rows = [(anchor_id, scope) for anchor_id, scope in layout if anchor_id in available]
+            ids = tuple(anchor_id for anchor_id, _scope in rows)
+            if not self.ids and ids == prepared.ids:
+                return replace(prepared, ids=ids)
         positions = {anchor_id: index for index, anchor_id in enumerate(ids)}
         by_scope: dict[str, Any] = {}
         for index, (_anchor_id, scope) in enumerate(rows):
@@ -964,19 +970,43 @@ def _prepare_anchor_vectors(
     ids: list[str] = []
     by_scope: dict[str, Any] = {}
     if _np is not None:
-        payload = bytearray()
+        slabs: list[bytearray] = []
+        slab = bytearray()
+        slab_cap = 4 * 1024 * 1024
+        scope_intern: dict[str, str] = {}
         for anchor_id, scope, dimensions, blob in rows:
             if dimensions == width:
                 if index_scopes:
-                    by_scope.setdefault(scope, []).append(len(ids))
+                    interned = scope_intern.setdefault(scope, scope)
+                    by_scope.setdefault(interned, []).append(len(ids))
                 ids.append(anchor_id)
-                payload += blob
+                if slab and len(slab) + len(blob) > slab_cap:
+                    slabs.append(slab)
+                    slab = bytearray()
+                slab += blob
         if not ids:
             return _PreparedAnchorVectors((), (), (), ())
-        matrix = _np.frombuffer(payload, dtype="<f4").reshape(len(ids), width)
+        if slab:
+            slabs.append(slab)
+        row_count = len(ids)
+        total_bytes = sum(len(part) for part in slabs)
+        expected_bytes = row_count * width * 4
+        if total_bytes != expected_bytes:
+            raise ValueError(
+                f"anchor vector payload size {total_bytes} does not match ({row_count}, {width}) float32"
+            )
+        matrix = _np.empty((row_count, width), dtype="<f4")
+        dst = matrix.view(_np.uint8).ravel()
+        offset = 0
+        for idx in range(len(slabs)):
+            part = slabs[idx]
+            end = offset + len(part)
+            dst[offset:end] = _np.frombuffer(part, dtype=_np.uint8)
+            offset = end
+            slabs[idx] = None  # type: ignore[call-overload]
+        del slabs, slab, dst
         # Compute L2 norms in bounded slices to match np.linalg.norm bit-for-bit
         # without allocating a second full-corpus (N, width) float32 temporary.
-        row_count = len(ids)
         norms = _np.empty(row_count, dtype="<f4")
         for offset in range(0, row_count, 4096):
             stop = min(offset + 4096, row_count)

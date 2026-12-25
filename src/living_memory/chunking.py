@@ -45,6 +45,7 @@ from typing import Protocol
 from living_memory.embeddings import (
     DEFAULT_EMBEDDING_MODEL,
     _HASH_BACKENDS as _EMBEDDING_HASH_BACKENDS,
+    _load_shared_tokenizer,
     _resolve_local_model_source,
 )
 from living_memory.source_text import passage_spans
@@ -496,26 +497,10 @@ def _load_model_tokenizer(model_name: str) -> Tokenizer | None:
     if tokenizer_file is None:
         return None
 
-    try:
-        from tokenizers import Tokenizer as HuggingFaceTokenizer
-    except ImportError:
-        _warn_once("tokenizers-missing", "the 'tokenizers' package is not installed")
+    backing = _load_shared_tokenizer(tokenizer_file)
+    if backing is None:
+        _warn_once(f"load:{tokenizer_file}", f"could not load {tokenizer_file}")
         return None
-
-    try:
-        backing = HuggingFaceTokenizer.from_file(str(tokenizer_file))
-    except Exception as exc:  # pragma: no cover - depends on the local snapshot
-        _warn_once(f"load:{tokenizer_file}", f"could not load {tokenizer_file}: {exc}")
-        return None
-
-    # This model's tokenizer.json ships truncation (max_length 128) and padding
-    # baked in. Left on, every text longer than the window would report exactly
-    # 128 tokens, the chunker would see it as fitting in one window, and the tail
-    # would stay invisible — the very bug chunking removes. Disable both.
-    for disable in ("no_truncation", "no_padding"):
-        method = getattr(backing, disable, None)
-        if callable(method):
-            method()
     return ModelTokenizer(backing, model_name)
 
 

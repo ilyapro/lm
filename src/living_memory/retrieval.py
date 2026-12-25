@@ -13,6 +13,7 @@ candidates reached independently. Anchor vectors are cached by store revision.
 
 from __future__ import annotations
 
+from array import array
 import json
 import logging
 import os
@@ -676,78 +677,189 @@ def _unlabelled_revision_steps(row: AnchorMutationRow) -> int:
 _AnchorBlockKey = tuple[int, tuple[str | None, bool] | None]
 
 
+class _AnchorLayout(Sequence[tuple[str, str]]):
+    """Compact scan-order layout storing ids once and interned scope codes."""
+
+    __slots__ = ("ids", "scope_codes", "scope_names", "_scope_lookup")
+
+    def __init__(
+        self,
+        ids: tuple[str, ...],
+        scope_codes: array,
+        scope_names: tuple[str, ...],
+        scope_lookup: dict[str, int],
+    ) -> None:
+        self.ids = ids
+        self.scope_codes = scope_codes
+        self.scope_names = scope_names
+        self._scope_lookup = scope_lookup
+
+    @classmethod
+    def from_pairs(cls, pairs: Iterable[tuple[str, str]]) -> _AnchorLayout:
+        ids: list[str] = []
+        codes = array("I")
+        names: list[str] = []
+        lookup: dict[str, int] = {}
+        for anchor_id, scope in pairs:
+            code = lookup.get(scope)
+            if code is None:
+                code = len(names)
+                lookup[scope] = code
+                names.append(scope)
+            ids.append(anchor_id)
+            codes.append(code)
+        return cls(tuple(ids), codes, tuple(names), lookup)
+
+    def scope_at(self, idx: int) -> str:
+        return self.scope_names[self.scope_codes[idx]]
+
+    def unique_scopes(self) -> set[str]:
+        return set(self.scope_names)
+
+    def __len__(self) -> int:
+        return len(self.ids)
+
+    def __getitem__(self, index: Any) -> Any:
+        if isinstance(index, slice):
+            names = self.scope_names
+            return [
+                (aid, names[code])
+                for aid, code in zip(self.ids[index], self.scope_codes[index])
+            ]
+        return (self.ids[index], self.scope_names[self.scope_codes[index]])
+
+    def __iter__(self) -> Iterator[tuple[str, str]]:
+        names = self.scope_names
+        for aid, code in zip(self.ids, self.scope_codes):
+            yield (aid, names[code])
+
+    def index(self, pair: Any, start: int = 0, stop: int = 1 << 62) -> int:
+        anchor_id, scope = pair
+        code = self._scope_lookup.get(scope)
+        if code is None:
+            raise ValueError(f"{pair!r} is not in layout")
+        pos = start
+        end = min(len(self.ids), stop)
+        while pos < end:
+            pos = self.ids.index(anchor_id, pos, end)
+            if self.scope_codes[pos] == code:
+                return pos
+            pos += 1
+        raise ValueError(f"{pair!r} is not in layout")
+
+
 def _detect_layout_order_mode(
-    layout: Sequence[tuple[str, str]], rowids: Sequence[int],
+    layout: _AnchorLayout | Sequence[tuple[str, str]], rowids: Sequence[int],
 ) -> str | None:
-    if len(layout) != len(rowids):
+    n = len(layout)
+    if n != len(rowids):
         return None
-    if len(layout) <= 1:
+    if n <= 1:
         return "scope_rowid"
     scope_rowid_ok = True
     rowid_ok = True
-    prev_scope = layout[0][1]
-    prev_rowid = rowids[0]
-    for (_anchor_id, scope), rowid in zip(layout[1:], rowids[1:]):
-        if scope_rowid_ok and (scope, rowid) < (prev_scope, prev_rowid):
-            scope_rowid_ok = False
-        if rowid_ok and rowid < prev_rowid:
-            rowid_ok = False
-        if not scope_rowid_ok and not rowid_ok:
-            return None
-        prev_scope = scope
-        prev_rowid = rowid
+    if isinstance(layout, _AnchorLayout):
+        names = layout.scope_names
+        codes = layout.scope_codes
+        prev_scope = names[codes[0]]
+        prev_rowid = rowids[0]
+        for idx in range(1, n):
+            scope = names[codes[idx]]
+            rowid = rowids[idx]
+            if scope_rowid_ok and (scope, rowid) < (prev_scope, prev_rowid):
+                scope_rowid_ok = False
+            if rowid_ok and rowid < prev_rowid:
+                rowid_ok = False
+            if not scope_rowid_ok and not rowid_ok:
+                return None
+            prev_scope = scope
+            prev_rowid = rowid
+    else:
+        prev_scope = layout[0][1]
+        prev_rowid = rowids[0]
+        for (_anchor_id, scope), rowid in zip(layout[1:], rowids[1:]):
+            if scope_rowid_ok and (scope, rowid) < (prev_scope, prev_rowid):
+                scope_rowid_ok = False
+            if rowid_ok and rowid < prev_rowid:
+                rowid_ok = False
+            if not scope_rowid_ok and not rowid_ok:
+                return None
+            prev_scope = scope
+            prev_rowid = rowid
     if scope_rowid_ok:
         return "scope_rowid"
     return "rowid" if rowid_ok else None
 
 
 def _merge_layout_rows(
-    layout: list[tuple[str, str]],
-    rowids: list[int],
+    layout: _AnchorLayout,
+    rowids: array,
     entering: Sequence[AnchorMutationRow],
     order_mode: str,
-) -> tuple[list[tuple[str, str]], list[int]]:
+) -> tuple[_AnchorLayout, array]:
     if order_mode == "scope_rowid":
         additions = sorted(entering, key=lambda row: (row.scope, row.rowid))
     else:
         additions = sorted(entering, key=lambda row: row.rowid)
-    merged_layout: list[tuple[str, str]] = []
-    merged_rowids: list[int] = []
+
+    names = list(layout.scope_names)
+    lookup = dict(layout._scope_lookup)
+    add_codes: list[int] = []
+    for row in additions:
+        code = lookup.get(row.scope)
+        if code is None:
+            code = len(names)
+            lookup[row.scope] = code
+            names.append(row.scope)
+        add_codes.append(code)
+
+    merged_ids: list[str] = []
+    merged_codes = array("I")
+    merged_rowids = array("q")
+    old_ids = layout.ids
+    old_codes = layout.scope_codes
+    old_names = layout.scope_names
     i = 0
     j = 0
-    n = len(layout)
+    n = len(old_ids)
     m = len(additions)
     if order_mode == "scope_rowid":
         while i < n and j < m:
             row = additions[j]
-            if (layout[i][1], rowids[i]) <= (row.scope, row.rowid):
-                merged_layout.append(layout[i])
+            if (old_names[old_codes[i]], rowids[i]) <= (row.scope, row.rowid):
+                merged_ids.append(old_ids[i])
+                merged_codes.append(old_codes[i])
                 merged_rowids.append(rowids[i])
                 i += 1
             else:
-                merged_layout.append((row.anchor_id, row.scope))
+                merged_ids.append(row.anchor_id)
+                merged_codes.append(add_codes[j])
                 merged_rowids.append(row.rowid)
                 j += 1
     else:
         while i < n and j < m:
             row = additions[j]
             if rowids[i] <= row.rowid:
-                merged_layout.append(layout[i])
+                merged_ids.append(old_ids[i])
+                merged_codes.append(old_codes[i])
                 merged_rowids.append(rowids[i])
                 i += 1
             else:
-                merged_layout.append((row.anchor_id, row.scope))
+                merged_ids.append(row.anchor_id)
+                merged_codes.append(add_codes[j])
                 merged_rowids.append(row.rowid)
                 j += 1
     if i < n:
-        merged_layout.extend(layout[i:])
+        merged_ids.extend(old_ids[i:])
+        merged_codes.extend(old_codes[i:])
         merged_rowids.extend(rowids[i:])
     while j < m:
         row = additions[j]
-        merged_layout.append((row.anchor_id, row.scope))
+        merged_ids.append(row.anchor_id)
+        merged_codes.append(add_codes[j])
         merged_rowids.append(row.rowid)
         j += 1
-    return merged_layout, merged_rowids
+    return _AnchorLayout(tuple(merged_ids), merged_codes, tuple(names), lookup), merged_rowids
 
 
 @dataclass(frozen=True, slots=True)
@@ -768,9 +880,9 @@ class _AnchorVectorCache:
     has_anchors: bool
     encoder_id: str | None = None
     corpus_revision: int | None = None
-    layouts: dict[_AnchorBlockKey, list[tuple[str, str]]] = field(default_factory=dict)
+    layouts: dict[_AnchorBlockKey, _AnchorLayout] = field(default_factory=dict)
     pending: dict[_AnchorBlockKey, set[str]] = field(default_factory=dict)
-    rowids: dict[_AnchorBlockKey, list[int]] = field(default_factory=dict)
+    rowids: dict[_AnchorBlockKey, array] = field(default_factory=dict)
     order_modes: dict[_AnchorBlockKey, str | None] = field(default_factory=dict)
 
     def query_anchor_corpus(
@@ -799,16 +911,21 @@ class _AnchorVectorCache:
                     width, space=space, include_rowid=True,
                 )
                 if raw_layout and len(raw_layout[0]) == 3:
-                    self.layouts[key] = [(anchor_id, scope) for anchor_id, scope, _rowid in raw_layout]
-                    self.rowids[key] = [int(rowid) for _anchor_id, _scope, rowid in raw_layout]
-                    self.order_modes[key] = _detect_layout_order_mode(
-                        self.layouts[key], self.rowids[key],
+                    layout = _AnchorLayout.from_pairs(
+                        (anchor_id, scope) for anchor_id, scope, _rowid in raw_layout
                     )
+                    rids = array("q", (int(rowid) for _anchor_id, _scope, rowid in raw_layout))
+                    self.layouts[key] = layout
+                    self.rowids[key] = rids
+                    self.order_modes[key] = _detect_layout_order_mode(layout, rids)
                 else:
-                    self.layouts[key] = [(anchor_id, scope) for anchor_id, scope in raw_layout]
-                    self.rowids[key] = []
+                    layout = _AnchorLayout.from_pairs(
+                        (anchor_id, scope) for anchor_id, scope in raw_layout
+                    )
+                    self.layouts[key] = layout
+                    self.rowids[key] = array("q")
                     self.order_modes[key] = "scope_rowid" if not raw_layout else None
-                self.pending[key] = {scope for _anchor_id, scope in self.layouts[key]}
+                self.pending[key] = layout.unique_scopes()
             if corpus is None:
                 corpus = _PreparedAnchorVectors((), (), (), ())
             missing = self.pending[key] if requested is None else requested & self.pending[key]
@@ -845,16 +962,16 @@ class _AnchorVectorCache:
             row.new_dimensions is not None for row in final_new.values()
         )
         new_by_width: dict[_AnchorBlockKey, _PreparedAnchorVectors] = {}
-        new_layouts: dict[_AnchorBlockKey, list[tuple[str, str]]] = {}
+        new_layouts: dict[_AnchorBlockKey, _AnchorLayout] = {}
         new_pending: dict[_AnchorBlockKey, set[str]] = {}
-        new_rowids: dict[_AnchorBlockKey, list[int]] = {}
+        new_rowids: dict[_AnchorBlockKey, array] = {}
         new_order_modes: dict[_AnchorBlockKey, str | None] = {}
 
         for key, layout in self.layouts.items():
             width, space = key
             corpus = self.by_width.get(key)
             old_pending = self.pending.get(key, set())
-            old_rowids = self.rowids.get(key, [])
+            old_rowids = self.rowids.get(key, array("q"))
             order_mode = self.order_modes.get(key)
 
             leaving_ids: set[str] = set()
@@ -892,18 +1009,25 @@ class _AnchorVectorCache:
                 return None
 
             if leaving_ids:
-                if old_rowids and len(old_rowids) == len(layout):
-                    kept_layout: list[tuple[str, str]] = []
-                    kept_rowids: list[int] = []
-                    for item, rowid in zip(layout, old_rowids):
-                        if item[0] not in leaving_ids:
-                            kept_layout.append(item)
+                kept_ids: list[str] = []
+                kept_codes = array("I")
+                has_rids = bool(old_rowids) and len(old_rowids) == len(layout)
+                kept_rowids = array("q")
+                if has_rids:
+                    for aid, code, rowid in zip(layout.ids, layout.scope_codes, old_rowids):
+                        if aid not in leaving_ids:
+                            kept_ids.append(aid)
+                            kept_codes.append(code)
                             kept_rowids.append(rowid)
-                    updated_layout = kept_layout
-                    updated_rowids = kept_rowids
                 else:
-                    updated_layout = [item for item in layout if item[0] not in leaving_ids]
-                    updated_rowids = []
+                    for aid, code in zip(layout.ids, layout.scope_codes):
+                        if aid not in leaving_ids:
+                            kept_ids.append(aid)
+                            kept_codes.append(code)
+                updated_layout = _AnchorLayout(
+                    tuple(kept_ids), kept_codes, layout.scope_names, layout._scope_lookup,
+                )
+                updated_rowids = kept_rowids
                 if corpus is not None:
                     corpus = corpus.remove_ids(leaving_ids)
             else:
@@ -915,7 +1039,11 @@ class _AnchorVectorCache:
                 updated_layout, updated_rowids = _merge_layout_rows(
                     updated_layout, updated_rowids, entering, order_mode,
                 )
-                updated_pending = {scope for _aid, scope in updated_layout} & old_pending
+                present_scopes = (
+                    {updated_layout.scope_names[c] for c in set(updated_layout.scope_codes)}
+                    if old_pending else set()
+                )
+                updated_pending = present_scopes & old_pending
                 to_materialize = [row for row in entering if row.scope not in updated_pending]
                 if to_materialize:
                     prepared = _prepare_anchor_vectors(
@@ -931,7 +1059,11 @@ class _AnchorVectorCache:
                         corpus = _PreparedAnchorVectors((), (), (), ())
                     corpus = corpus.extend(prepared, updated_layout)
             else:
-                updated_pending = {scope for _aid, scope in updated_layout} & old_pending
+                present_scopes = (
+                    {updated_layout.scope_names[c] for c in set(updated_layout.scope_codes)}
+                    if old_pending else set()
+                )
+                updated_pending = present_scopes & old_pending
 
             new_layouts[key] = updated_layout
             new_pending[key] = updated_pending
@@ -4338,12 +4470,15 @@ LENGTH_BIAS_LOG2_COEFFICIENT = 0.031
 
 
 class _BlockAccumulator:
-    """Collect ordered BLOBs once, retaining one raw array per vector width."""
+    """Collect ordered BLOBs into bounded slabs, retaining one exact-sized array per width."""
 
-    __slots__ = ("payload", "node_ids", "starts", "rows", "chunk_ids", "source_versions")
+    __slots__ = ("slabs", "slab", "node_ids", "starts", "rows", "chunk_ids", "source_versions")
+
+    _SLAB_BYTES = 4 * 1024 * 1024
 
     def __init__(self) -> None:
-        self.payload = bytearray()
+        self.slabs: list[bytearray] = []
+        self.slab = bytearray()
         self.node_ids: list[str] = []
         self.starts: list[int] = []
         self.rows = 0
@@ -4357,18 +4492,36 @@ class _BlockAccumulator:
             self.node_ids.append(node_id)
             self.source_versions.append(version)
             self.starts.append(self.rows)
-        self.payload += view
+        if self.slab and len(self.slab) + len(view) > self._SLAB_BYTES:
+            self.slabs.append(self.slab)
+            self.slab = bytearray()
+        self.slab += view
         self.chunk_ids.append(chunk_id)
         self.rows += 1
 
     def freeze(self, dimension: int) -> _ChunkBlock:
         node_ids = tuple(self.node_ids)
+        if self.slab:
+            self.slabs.append(self.slab)
+            self.slab = bytearray()
         if _np is not None:
-            # The bytearray remains alive as the array's base; no BLOB list or
-            # second persistent matrix is retained.
-            matrix = _np.frombuffer(self.payload, dtype=CHUNK_EMBEDDING_DTYPE).reshape(
-                self.rows, dimension
-            )
+            total_bytes = sum(len(part) for part in self.slabs)
+            expected_bytes = self.rows * dimension * CHUNK_EMBEDDING_ITEMSIZE
+            if total_bytes != expected_bytes:
+                raise ValueError(
+                    f"chunk vector payload size {total_bytes} does not match ({self.rows}, {dimension}) float32"
+                )
+            matrix = _np.empty((self.rows, dimension), dtype=CHUNK_EMBEDDING_DTYPE)
+            dst = matrix.view(_np.uint8).ravel()
+            offset = 0
+            for idx in range(len(self.slabs)):
+                part = self.slabs[idx]
+                end = offset + len(part)
+                dst[offset:end] = _np.frombuffer(part, dtype=_np.uint8)
+                offset = end
+                self.slabs[idx] = None  # type: ignore[call-overload]
+            self.slabs.clear()
+            del dst
             # einsum here is a fused row-wise self-dot: the row norms without a
             # temporary copy of the matrix.
             norms = _np.sqrt(_np.einsum("ij,ij->i", matrix, matrix))
@@ -4387,7 +4540,8 @@ class _BlockAccumulator:
                 norm_deviation=norm_deviation,
                 source_versions=tuple(self.source_versions), chunk_ids=tuple(self.chunk_ids),
             )
-        payload = bytes(self.payload)
+        payload = b"".join(self.slabs)
+        self.slabs.clear()
         stride = dimension * CHUNK_EMBEDDING_ITEMSIZE
         rows = tuple(
             tuple(unpack_chunk_embedding(payload[offset : offset + stride], dimension))

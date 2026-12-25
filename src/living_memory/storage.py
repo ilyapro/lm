@@ -1468,6 +1468,29 @@ RecallGraphEdge = tuple[str, str, str, float, str, int, bool, bool, float | None
 _ACTIVE_NODE_META_MIN_NODES = 1000
 
 
+class _ScopeIdFilter:
+    """Zero-copy membership view over ``scope_by_id`` for restricted scope plans."""
+
+    __slots__ = ("_scope_get", "_target", "_allowed")
+
+    def __init__(self, scope_by_id: dict[str, str], scopes: tuple[str, ...]) -> None:
+        self._scope_get = scope_by_id.get
+        if len(scopes) == 1:
+            self._target: str | None = scopes[0]
+            self._allowed: frozenset[str] | None = None
+        else:
+            self._target = None
+            self._allowed = frozenset(scopes)
+
+    def __contains__(self, node_id: object) -> bool:
+        scope = self._scope_get(node_id)  # type: ignore[arg-type]
+        if scope is None:
+            return False
+        if self._target is not None:
+            return scope == self._target
+        return scope in self._allowed  # type: ignore[operator]
+
+
 class _ActiveNodeMeta:
     """Compact active-node projection for FTS filtering and graph endpoint admission.
 
@@ -1481,10 +1504,7 @@ class _ActiveNodeMeta:
         "by_rowid",
         "rowid_by_id",
         "scope_by_id",
-        "rowids_by_scope",
-        "ids_by_scope",
-        "_rowid_sets",
-        "_id_sets",
+        "scope_counts",
     )
 
     def __init__(
@@ -1492,49 +1512,40 @@ class _ActiveNodeMeta:
         by_rowid: dict[int, tuple[str, str, float, float]],
         rowid_by_id: dict[str, int],
         scope_by_id: dict[str, str],
-        rowids_by_scope: dict[str, set[int]],
-        ids_by_scope: dict[str, set[str]],
+        scope_counts: dict[str, int],
     ) -> None:
         self.by_rowid = by_rowid
         self.rowid_by_id = rowid_by_id
         self.scope_by_id = scope_by_id
-        self.rowids_by_scope = rowids_by_scope
-        self.ids_by_scope = ids_by_scope
-        self._rowid_sets: dict[tuple[str, ...], set[int]] = {}
-        self._id_sets: dict[tuple[str, ...], set[str]] = {}
+        self.scope_counts = scope_counts
 
-    def allowed_rowids(self, scopes: tuple[str, ...]) -> set[int]:
+    def has_scope(self, scope: str) -> bool:
+        return bool(self.scope_counts.get(scope))
+
+    def rowid_predicate(self, scopes: tuple[str, ...] | None) -> Callable[[int], bool]:
+        by_rowid = self.by_rowid
+        if scopes is None:
+            return by_rowid.__contains__
+        if not scopes:
+            return lambda _rowid: False
+        by_rowid_get = by_rowid.get
         if len(scopes) == 1:
-            return self.rowids_by_scope.get(scopes[0], set())
-        cached = self._rowid_sets.get(scopes)
-        if cached is not None:
-            return cached
-        merged: set[int] = set()
-        for scope in scopes:
-            bucket = self.rowids_by_scope.get(scope)
-            if bucket:
-                merged.update(bucket)
-        self._rowid_sets[scopes] = merged
-        return merged
+            target = scopes[0]
+            return lambda rowid, _g=by_rowid_get, _t=target: (
+                (entry := _g(rowid)) is not None and entry[1] == _t
+            )
+        allowed_scopes = frozenset(scopes)
+        return lambda rowid, _g=by_rowid_get, _s=allowed_scopes: (
+            (entry := _g(rowid)) is not None and entry[1] in _s
+        )
 
-    def allowed_ids(self, plan: ScopePlan) -> Mapping[str, str] | set[str]:
+    def allowed_ids(self, plan: ScopePlan) -> Mapping[str, str] | set[str] | _ScopeIdFilter:
         if not plan.restricted:
             return self.scope_by_id
         scopes = plan.scopes
         if not scopes:
             return set()
-        if len(scopes) == 1:
-            return self.ids_by_scope.get(scopes[0], set())
-        cached = self._id_sets.get(scopes)
-        if cached is not None:
-            return cached
-        merged: set[str] = set()
-        for scope in scopes:
-            bucket = self.ids_by_scope.get(scope)
-            if bucket:
-                merged.update(bucket)
-        self._id_sets[scopes] = merged
-        return merged
+        return _ScopeIdFilter(self.scope_by_id, scopes)
 
 
 class MemoryStore:
@@ -2318,27 +2329,19 @@ class MemoryStore:
             by_rowid: dict[int, tuple[str, str, float, float]] = {}
             rowid_by_id: dict[str, int] = {}
             scope_by_id: dict[str, str] = {}
-            rowids_by_scope: dict[str, set[int]] = {}
-            ids_by_scope: dict[str, set[str]] = {}
+            scope_counts: dict[str, int] = {}
+            scope_intern: dict[str, str] = {}
             try:
                 cursor.execute(
                     "SELECT rowid, id, scope, confidence, usefulness_score"
                     " FROM nodes WHERE decayed = 0"
                 )
                 for rowid, node_id, scope, confidence, usefulness in cursor:
-                    by_rowid[rowid] = (node_id, scope, confidence, usefulness)
+                    interned_scope = scope_intern.setdefault(scope, scope)
+                    by_rowid[rowid] = (node_id, interned_scope, confidence, usefulness)
                     rowid_by_id[node_id] = rowid
-                    scope_by_id[node_id] = scope
-                    r_bucket = rowids_by_scope.get(scope)
-                    if r_bucket is None:
-                        rowids_by_scope[scope] = {rowid}
-                    else:
-                        r_bucket.add(rowid)
-                    i_bucket = ids_by_scope.get(scope)
-                    if i_bucket is None:
-                        ids_by_scope[scope] = {node_id}
-                    else:
-                        i_bucket.add(node_id)
+                    scope_by_id[node_id] = interned_scope
+                    scope_counts[interned_scope] = scope_counts.get(interned_scope, 0) + 1
             except sqlite3.OperationalError as exc:
                 if not str(exc).startswith("Could not decode to UTF-8 column "):
                     raise
@@ -2353,7 +2356,7 @@ class MemoryStore:
         finally:
             cursor.close()
         meta = _ActiveNodeMeta(
-            by_rowid, rowid_by_id, scope_by_id, rowids_by_scope, ids_by_scope,
+            by_rowid, rowid_by_id, scope_by_id, scope_counts,
         )
         self._active_node_meta = meta
         self._active_node_meta_state = state
@@ -3990,7 +3993,7 @@ class MemoryStore:
         predicate = ""
         scopes: tuple[str, ...] = ()
         adm_left = adm_right = ""
-        allowed_active_ids: Mapping[str, str] | set[str] | None = None
+        allowed_active_ids: Mapping[str, str] | set[str] | _ScopeIdFilter | None = None
         if plan is not None:
             meta = self._get_active_node_meta()
             if meta is not None:
@@ -5394,41 +5397,53 @@ class MemoryStore:
         ``None`` means the observation exceeded its bound, not non-use.
         """
 
-        recalls = self._recent_recall_rows(
-            """id, created_at, query, results, (SELECT position FROM recall_map_observations
-               WHERE action = 'recall' AND event_id = recall_events.id) AS position""",
-            "created_at >= ?", (since,), work, limit + 1,
-        )
-        if len(recalls) > limit:
-            return None
-        evidence = [
-            {"at": _normalize_recall_history_instant(row["created_at"]),
-             "query": row["query"],
-             "node_ids": _recall_result_node_ids(_json_loads(row["results"], [])),
-             "event_id": row["id"], "position": row["position"]}
-            for row in recalls
-        ]
-        if not medoid_ids:
+        with self.read_snapshot():
+            recalls = self._recent_recall_rows(
+                """id, created_at, query, (SELECT position FROM recall_map_observations
+                   WHERE action = 'recall' AND event_id = recall_events.id) AS position""",
+                "created_at >= ?", (since,), work, limit + 1,
+            )
+            if len(recalls) > limit:
+                return None
+            evidence: list[dict[str, Any]] = []
+            if recalls:
+                with closing(self._conn.cursor()) as cur:
+                    cur.row_factory = None
+                    for row in recalls:
+                        res_row = cur.execute(
+                            "SELECT results FROM recall_events WHERE rowid = ?",
+                            (row["event_rowid"],),
+                        ).fetchone()
+                        raw_results = res_row[0] if res_row is not None else None
+                        node_ids = _recall_result_node_ids(_json_loads(raw_results, []))
+                        del raw_results, res_row
+                        evidence.append(
+                            {"at": _normalize_recall_history_instant(row["created_at"]),
+                             "query": row["query"],
+                             "node_ids": node_ids,
+                             "event_id": row["id"], "position": row["position"]}
+                        )
+            if not medoid_ids:
+                return evidence
+            marks = ",".join("?" for _ in medoid_ids)
+            lookups = self._conn.execute(
+                f"""SELECT lookup.node_id, lookup.occurred_at, o.position
+                    FROM {RECALL_LOOKUP_EVENT_TABLE} AS lookup
+                    JOIN recall_map_observations AS o
+                      ON o.action = 'lookup' AND o.event_id = lookup.lookup_event_id
+                    WHERE lookup.node_id IN ({marks}) AND lookup.occurred_at >= ?
+                      AND o.work_key = ?
+                    ORDER BY lookup.occurred_at DESC LIMIT ?""",
+                (*medoid_ids, _normalize_recall_history_instant(since), work.key, limit + 1),
+            ).fetchall()
+            if len(lookups) > limit:
+                return None
+            evidence.extend(
+                {"at": row["occurred_at"], "query": "", "node_ids": [row["node_id"]],
+                 "event_id": None, "position": row["position"]}
+                for row in lookups
+            )
             return evidence
-        marks = ",".join("?" for _ in medoid_ids)
-        lookups = self._conn.execute(
-            f"""SELECT lookup.node_id, lookup.occurred_at, o.position
-                FROM {RECALL_LOOKUP_EVENT_TABLE} AS lookup
-                JOIN recall_map_observations AS o
-                  ON o.action = 'lookup' AND o.event_id = lookup.lookup_event_id
-                WHERE lookup.node_id IN ({marks}) AND lookup.occurred_at >= ?
-                  AND o.work_key = ?
-                ORDER BY lookup.occurred_at DESC LIMIT ?""",
-            (*medoid_ids, _normalize_recall_history_instant(since), work.key, limit + 1),
-        ).fetchall()
-        if len(lookups) > limit:
-            return None
-        evidence.extend(
-            {"at": row["occurred_at"], "query": "", "node_ids": [row["node_id"]],
-             "event_id": None, "position": row["position"]}
-            for row in lookups
-        )
-        return evidence
 
     def get_recall_event_header(self, event_id: str) -> RecallEventHeader | None:
         """Read current identity/query/scope without materializing provenance."""
@@ -5913,7 +5928,7 @@ class MemoryStore:
                     return
                 meta = self._get_active_node_meta()
                 has_named = (
-                    any(meta.rowids_by_scope.get(scope) for scope in dict.fromkeys(named))
+                    any(meta.has_scope(scope) for scope in dict.fromkeys(named))
                     if meta is not None
                     else any(self._conn.execute(
                         "SELECT 1 FROM nodes WHERE scope = ? AND decayed = 0 LIMIT 1", (scope,),
@@ -5942,7 +5957,7 @@ class MemoryStore:
                     active_scopes = tuple(
                         scope for scope in unique_scopes
                         if (
-                            bool(meta.rowids_by_scope.get(scope))
+                            meta.has_scope(scope)
                             if meta is not None
                             else self._conn.execute(
                                 "SELECT 1 FROM nodes WHERE scope = ? AND decayed = 0 LIMIT 1",
@@ -6003,12 +6018,9 @@ class MemoryStore:
             unnamed = None
 
         if active_meta is not None:
-            allowed_rowids = (
-                active_meta.by_rowid
-                if include_unnamed
-                else active_meta.allowed_rowids(scopes)
+            self._conn.create_function(
+                "_lm_fts_ok", 1, active_meta.rowid_predicate(None if include_unnamed else scopes),
             )
-            self._conn.create_function("_lm_fts_ok", 1, allowed_rowids.__contains__)
             with closing(self._conn.cursor()) as cursor:
                 cursor.row_factory = None
                 rows = cursor.execute(

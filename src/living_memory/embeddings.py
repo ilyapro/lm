@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import array
+import base64
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 import ctypes
+from dataclasses import dataclass
 from functools import lru_cache, wraps
+import gc
 from hashlib import blake2b
 import importlib.util
+import json
 import logging
 import math
 import os
@@ -596,9 +601,802 @@ _ONLINE_BACKENDS = {"online", "remote", "download", "network"}
 _OFFLINE_ENV_VARS = ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")
 
 _MODEL_CACHE: dict[tuple[str, str], Any] = {}
+_SHARED_TOKENIZER_CACHE: dict[str, Any] = {}
 # Cached backends are shared across model instances. Protect load, inference and
 # fallback together; no store lock is acquired while this guard is held.
 _ENCODER_LOCK = RLock()
+
+
+_WS_NONEMPTY_RE = re.compile(r"\S+")
+
+
+class _CompactEncoding:
+    """Minimal encoding result matching ``tokenizers.Encoding`` fields used here."""
+
+    __slots__ = ("ids", "_offsets")
+
+    def __init__(self, ids: list[int], offsets: list[tuple[int, int]]) -> None:
+        self.ids = ids
+        self._offsets = tuple(offsets)
+
+    @property
+    def offsets(self) -> list[tuple[int, int]]:
+        return list(self._offsets)
+
+    def __getstate__(self) -> tuple[list[int], tuple[tuple[int, int], ...]]:
+        return (self.ids, self._offsets)
+
+
+class _CompactUnigramTokenizer:
+    """Exact SentencePiece Unigram tokenizer backed by a flat sorted UTF-8 table.
+
+    HuggingFace ``tokenizers`` expands a 250k-piece SentencePiece Unigram model
+    into a ~288 MiB Double-Array Trie per loaded instance. Keeping the exact
+    vocabulary in a flat sorted UTF-8 buffer with 32-bit offsets/ids and a
+    256-entry first-byte range table uses ~10 MiB total, shares one instance
+    between the encoder and chunker, and preserves exact token IDs and offsets.
+    """
+
+    __slots__ = (
+        "_precompiled",
+        "_blob",
+        "_offsets",
+        "_tids",
+        "_scores",
+        "_first_lo",
+        "_first_hi",
+        "_unk_id",
+        "_unk_score",
+        "_max_char_len",
+        "_added_map",
+        "_added_re",
+        "bos_id",
+        "eos_id",
+        "pad_id",
+        "max_length",
+    )
+
+    def __init__(
+        self,
+        *,
+        precompiled: Any | None,
+        blob: bytes,
+        offsets: array.array,
+        tids: array.array,
+        scores: array.array,
+        first_lo: list[int],
+        first_hi: list[int],
+        unk_id: int,
+        unk_score: float,
+        max_char_len: int,
+        added_map: dict[str, int],
+        added_re: re.Pattern[str] | None,
+        bos_id: int,
+        eos_id: int,
+        pad_id: int,
+        max_length: int,
+    ) -> None:
+        self._precompiled = precompiled
+        self._blob = blob
+        self._offsets = offsets
+        self._tids = tids
+        self._scores = scores
+        self._first_lo = first_lo
+        self._first_hi = first_hi
+        self._unk_id = unk_id
+        self._unk_score = unk_score
+        self._max_char_len = max_char_len
+        self._added_map = added_map
+        self._added_re = added_re
+        self.bos_id = bos_id
+        self.eos_id = eos_id
+        self.pad_id = pad_id
+        self.max_length = max_length
+
+    def _normalize_str(self, text: str) -> str:
+        return self._precompiled.normalize_str(text) if self._precompiled is not None else text
+
+    def _align_normalized(self, seg: str) -> tuple[str, list[int], list[int]]:
+        norm = self._normalize_str(seg)
+        n_len = len(norm)
+        o_len = len(seg)
+        starts = [0] * n_len
+        ends = [0] * n_len
+        ni = 0
+        oi = 0
+        while ni < n_len and oi < o_len:
+            if norm[ni] == seg[oi]:
+                starts[ni] = oi
+                ends[ni] = oi + 1
+                ni += 1
+                oi += 1
+                continue
+            rep1 = self._normalize_str(seg[oi])
+            if rep1 == "":
+                oi += 1
+                continue
+            if norm.startswith(rep1, ni):
+                k = len(rep1)
+                for t in range(k):
+                    starts[ni + t] = oi
+                    ends[ni + t] = oi + 1
+                ni += k
+                oi += 1
+                continue
+            matched = False
+            for m in range(2, min(8, o_len - oi) + 1):
+                repm = self._normalize_str(seg[oi : oi + m])
+                if repm and norm.startswith(repm, ni):
+                    k = len(repm)
+                    # Match Rust NormalizedString shrink/expand alignment.
+                    span_end = oi + 1 if k == 1 else oi + m
+                    for t in range(k):
+                        starts[ni + t] = oi
+                        ends[ni + t] = span_end
+                    ni += k
+                    oi += m
+                    matched = True
+                    break
+            if not matched:
+                starts[ni] = oi
+                ends[ni] = min(o_len, oi + 1)
+                ni += 1
+                oi = min(o_len, oi + 1)
+        while ni < n_len:
+            starts[ni] = o_len
+            ends[ni] = o_len
+            ni += 1
+        return norm, starts, ends
+
+    def _viterbi(self, piece: str) -> list[tuple[int, int, int]]:
+        n = len(piece)
+        if n == 0:
+            return []
+        piece_bytes = piece.encode("utf-8")
+        if len(piece_bytes) == n:
+            c2b = None
+        else:
+            c2b = [0] * (n + 1)
+            pos = 0
+            for idx, ch in enumerate(piece):
+                pos += len(ch.encode("utf-8"))
+                c2b[idx + 1] = pos
+
+        blob = self._blob
+        offsets = self._offsets
+        tids = self._tids
+        scores = self._scores
+        first_lo = self._first_lo
+        first_hi = self._first_hi
+        unk_id = self._unk_id
+        unk_score = self._unk_score
+        max_char_len = self._max_char_len
+
+        neg_inf = -1e30
+        best = [neg_inf] * (n + 1)
+        back_pos = [0] * (n + 1)
+        back_id = [unk_id] * (n + 1)
+        best[0] = 0.0
+
+        for i in range(n):
+            base = best[i]
+            if base <= neg_inf:
+                continue
+            found = False
+            lim = n if i + max_char_len > n else i + max_char_len
+            bi = i if c2b is None else c2b[i]
+            b0 = piece_bytes[bi]
+            lo = first_lo[b0]
+            hi = first_hi[b0]
+            if lo < hi:
+                for j in range(i + 1, lim + 1):
+                    bj = j if c2b is None else c2b[j]
+                    key = piece_bytes[bi:bj]
+                    l = lo
+                    r = hi
+                    while l < r:
+                        m = (l + r) >> 1
+                        if blob[offsets[m] : offsets[m + 1]] < key:
+                            l = m + 1
+                        else:
+                            r = m
+                    lo = l
+                    if lo >= hi:
+                        break
+                    cand = blob[offsets[lo] : offsets[lo + 1]]
+                    if cand == key:
+                        found = True
+                        sc = base + scores[lo]
+                        if sc > best[j]:
+                            best[j] = sc
+                            back_pos[j] = i
+                            back_id[j] = tids[lo]
+                    elif not cand.startswith(key):
+                        break
+            if not found:
+                sc = base + unk_score
+                if sc > best[i + 1]:
+                    best[i + 1] = sc
+                    back_pos[i + 1] = i
+                    back_id[i + 1] = unk_id
+
+        out: list[tuple[int, int, int]] = []
+        pos = n
+        while pos > 0:
+            prev = back_pos[pos]
+            out.append((back_id[pos], prev, pos))
+            pos = prev
+        out.reverse()
+        merged: list[tuple[int, int, int]] = []
+        for tid, s, e in out:
+            if tid == unk_id and merged and merged[-1][0] == unk_id:
+                merged[-1] = (unk_id, merged[-1][1], e)
+            else:
+                merged.append((tid, s, e))
+        return merged
+
+    def _encode_core(self, text: str, *, need_offsets: bool) -> tuple[list[int], list[tuple[int, int]]]:
+        ids: list[int] = []
+        offs: list[tuple[int, int]] = []
+        if not text:
+            return ids, offs
+
+        def emit_segment(seg: str, seg_offset: int) -> None:
+            if not seg:
+                return
+            norm = self._normalize_str(seg)
+            if not need_offsets:
+                for word in norm.split():
+                    for tid, _, _ in self._viterbi("\u2581" + word):
+                        ids.append(tid)
+                return
+            if norm == seg:
+                for match in _WS_NONEMPTY_RE.finditer(seg):
+                    wstart = seg_offset + match.start()
+                    word = match.group()
+                    for tid, s, e in self._viterbi("\u2581" + word):
+                        ids.append(tid)
+                        if s == 0 and e == 1:
+                            offs.append((wstart, wstart + 1))
+                        else:
+                            offs.append((wstart + (0 if s <= 1 else s - 1), wstart + e - 1))
+            else:
+                norm_s, n2os, n2oe = self._align_normalized(seg)
+                for match in _WS_NONEMPTY_RE.finditer(norm_s):
+                    ms = match.start()
+                    word = match.group()
+                    for tid, s, e in self._viterbi("\u2581" + word):
+                        ids.append(tid)
+                        if s == 0 and e == 1:
+                            offs.append((seg_offset + n2os[ms], seg_offset + n2oe[ms]))
+                        else:
+                            os_ = 0 if s <= 1 else s - 1
+                            oe_ = e - 1
+                            offs.append((seg_offset + n2os[ms + os_], seg_offset + n2oe[ms + oe_ - 1]))
+
+        if self._added_re is None:
+            emit_segment(text, 0)
+        else:
+            pos = 0
+            added_map = self._added_map
+            for match in self._added_re.finditer(text):
+                if match.start() > pos:
+                    emit_segment(text[pos : match.start()], pos)
+                stripped = match.group().strip()
+                ids.append(added_map[stripped])
+                if need_offsets:
+                    offs.append((match.start(), match.end()))
+                pos = match.end()
+            if pos < len(text):
+                emit_segment(text[pos:], pos)
+        return ids, offs
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> _CompactEncoding:
+        ids, offs = self._encode_core(text, need_offsets=True)
+        if add_special_tokens:
+            ids = [self.bos_id, *ids, self.eos_id]
+            offs = [(0, 0), *offs, (0, 0)]
+        return _CompactEncoding(ids=ids, offsets=offs)
+
+    def encode_for_encoder(
+        self, texts: Sequence[str], *, max_length: int | None = None
+    ) -> tuple[list[list[int]], list[list[int]]]:
+        limit = self.max_length if max_length is None else int(max_length)
+        content_limit = max(0, limit - 2)
+        seqs: list[list[int]] = []
+        longest = 0
+        for text in texts:
+            core_ids, _ = self._encode_core(text, need_offsets=False)
+            if len(core_ids) > content_limit:
+                core_ids = core_ids[:content_limit]
+            seq = [self.bos_id, *core_ids, self.eos_id]
+            seqs.append(seq)
+            if len(seq) > longest:
+                longest = len(seq)
+        input_ids: list[list[int]] = []
+        attention_masks: list[list[int]] = []
+        pad_id = self.pad_id
+        for seq in seqs:
+            pad_len = longest - len(seq)
+            if pad_len:
+                input_ids.append(seq + [pad_id] * pad_len)
+                attention_masks.append([1] * len(seq) + [0] * pad_len)
+            else:
+                input_ids.append(seq)
+                attention_masks.append([1] * len(seq))
+        return input_ids, attention_masks
+
+
+def _build_compact_unigram_tokenizer(tokenizer_file: Path) -> _CompactUnigramTokenizer | None:
+    """Parse ``tokenizer.json`` into a compact Unigram tokenizer when schema matches."""
+
+    try:
+        data = json.loads(tokenizer_file.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    model = data.get("model")
+    if (
+        not isinstance(model, dict)
+        or model.get("type") != "Unigram"
+        or model.get("byte_fallback")
+        or not isinstance(model.get("vocab"), list)
+        or not model["vocab"]
+    ):
+        return None
+    unk_id = model.get("unk_id")
+    if not isinstance(unk_id, int) or unk_id < 0 or unk_id >= len(model["vocab"]):
+        return None
+
+    pre_tok = data.get("pre_tokenizer")
+    if not isinstance(pre_tok, dict) or pre_tok.get("type") != "Sequence":
+        return None
+    pre_steps = pre_tok.get("pretokenizers")
+    if not isinstance(pre_steps, list) or len(pre_steps) != 2:
+        return None
+    if (
+        not isinstance(pre_steps[0], dict)
+        or pre_steps[0].get("type") != "WhitespaceSplit"
+        or not isinstance(pre_steps[1], dict)
+        or pre_steps[1].get("type") != "Metaspace"
+        or pre_steps[1].get("replacement") != "\u2581"
+        or not (
+            pre_steps[1].get("add_prefix_space") is True
+            or pre_steps[1].get("prepend_scheme") == "always"
+        )
+    ):
+        return None
+
+    norm_cfg = data.get("normalizer")
+    precompiled: Any | None = None
+    if norm_cfg is not None:
+        if not isinstance(norm_cfg, dict) or norm_cfg.get("type") != "Precompiled":
+            return None
+        charsmap_b64 = norm_cfg.get("precompiled_charsmap")
+        if not isinstance(charsmap_b64, str):
+            return None
+        try:
+            from tokenizers.normalizers import Precompiled
+            precompiled = Precompiled(base64.b64decode(charsmap_b64))
+        except Exception:
+            return None
+
+    post_proc = data.get("post_processor")
+    bos_id, eos_id = 0, 2
+    if isinstance(post_proc, dict) and post_proc.get("type") == "TemplateProcessing":
+        single = post_proc.get("single")
+        special = post_proc.get("special_tokens")
+        if (
+            not isinstance(single, list)
+            or len(single) != 3
+            or not isinstance(special, dict)
+            or "SpecialToken" not in single[0]
+            or "Sequence" not in single[1]
+            or "SpecialToken" not in single[2]
+        ):
+            return None
+        bos_key = single[0]["SpecialToken"].get("id")
+        eos_key = single[2]["SpecialToken"].get("id")
+        try:
+            bos_id = int(special[bos_key]["ids"][0])
+            eos_id = int(special[eos_key]["ids"][0])
+        except Exception:
+            return None
+    elif post_proc is not None:
+        return None
+
+    pad_cfg = data.get("padding")
+    pad_id = int(pad_cfg["pad_id"]) if isinstance(pad_cfg, dict) and "pad_id" in pad_cfg else 1
+    trunc_cfg = data.get("truncation")
+    max_length = (
+        int(trunc_cfg["max_length"])
+        if isinstance(trunc_cfg, dict) and isinstance(trunc_cfg.get("max_length"), int)
+        else 128
+    )
+
+    added_tokens = data.get("added_tokens") or []
+    added_map: dict[str, int] = {}
+    added_pats: list[str] = []
+    if isinstance(added_tokens, list):
+        valid_added = [
+            a for a in added_tokens
+            if isinstance(a, dict) and isinstance(a.get("content"), str) and isinstance(a.get("id"), int)
+        ]
+        for a in sorted(valid_added, key=lambda x: -len(x["content"])):
+            if a.get("single_word"):
+                return None
+            added_map[a["content"]] = int(a["id"])
+            esc = re.escape(a["content"])
+            if a.get("lstrip"):
+                esc = r"\s*" + esc
+            if a.get("rstrip"):
+                esc = esc + r"\s*"
+            added_pats.append(f"({esc})")
+    added_re = re.compile("|".join(added_pats)) if added_pats else None
+
+    vocab_list = model["vocab"]
+    entries = sorted((str(p).encode("utf-8"), idx, float(s)) for idx, (p, s) in enumerate(vocab_list))
+    min_score = min(sc for _, _, sc in entries)
+    max_char_len = max(len(str(p)) for p, _ in vocab_list)
+
+    blob_buf = bytearray()
+    offsets = array.array("I", [0])
+    tids = array.array("I")
+    scores = array.array("d")
+    for pb, idx, sc in entries:
+        blob_buf.extend(pb)
+        offsets.append(len(blob_buf))
+        tids.append(idx)
+        scores.append(sc)
+    blob = bytes(blob_buf)
+    n_vocab = len(tids)
+
+    first_lo = [n_vocab] * 256
+    first_hi = [0] * 256
+    for idx in range(n_vocab):
+        s = offsets[idx]
+        e = offsets[idx + 1]
+        if s < e:
+            b0 = blob[s]
+            if first_lo[b0] == n_vocab:
+                first_lo[b0] = idx
+            first_hi[b0] = idx + 1
+
+    del data, vocab_list, entries, blob_buf
+    gc.collect()
+    trim_process_heap()
+
+    return _CompactUnigramTokenizer(
+        precompiled=precompiled,
+        blob=blob,
+        offsets=offsets,
+        tids=tids,
+        scores=scores,
+        first_lo=first_lo,
+        first_hi=first_hi,
+        unk_id=unk_id,
+        unk_score=min_score - 10.0,
+        max_char_len=max_char_len,
+        added_map=added_map,
+        added_re=added_re,
+        bos_id=bos_id,
+        eos_id=eos_id,
+        pad_id=pad_id,
+        max_length=max_length,
+    )
+
+
+def _load_shared_tokenizer(tokenizer_file: Path) -> Any | None:
+    """Return a shared, compact tokenizer for ``tokenizer_file`` (never duplicated)."""
+
+    try:
+        cache_key = str(tokenizer_file.resolve())
+    except OSError:
+        cache_key = str(tokenizer_file)
+
+    with _ENCODER_LOCK:
+        if cache_key in _SHARED_TOKENIZER_CACHE:
+            return _SHARED_TOKENIZER_CACHE[cache_key]
+
+        compact = _build_compact_unigram_tokenizer(tokenizer_file)
+        if compact is not None:
+            _SHARED_TOKENIZER_CACHE[cache_key] = compact
+            return compact
+
+        try:
+            from tokenizers import Tokenizer as HuggingFaceTokenizer
+        except ImportError:
+            return None
+        try:
+            backing = HuggingFaceTokenizer.from_file(str(tokenizer_file))
+        except Exception:
+            return None
+        for disable in ("no_truncation", "no_padding"):
+            method = getattr(backing, disable, None)
+            if callable(method):
+                method()
+        _SHARED_TOKENIZER_CACHE[cache_key] = backing
+        trim_process_heap()
+        return backing
+
+
+class _DirectSafetensorsBertEncoder:
+    """Minimal exact Bert+MeanPooling encoder backed by mmap'd ``model.safetensors``.
+
+    Avoids importing ``transformers`` and ``sentence_transformers`` (~145 MiB
+    anonymous RAM) and reuses ``_CompactUnigramTokenizer`` (~10 MiB vs 288 MiB),
+    producing bit-for-bit identical L2-normalized mean-pooled embeddings.
+    """
+
+    def __init__(
+        self,
+        *,
+        torch_mod: Any,
+        safe_handle: Any,
+        tensors: dict[str, Any],
+        tokenizer: _CompactUnigramTokenizer,
+        num_layers: int,
+        num_heads: int,
+        hidden_size: int,
+        layer_norm_eps: float,
+        max_seq_length: int,
+    ) -> None:
+        self._torch = torch_mod
+        self._safe_handle = safe_handle
+        self._tensors = tensors
+        self._tokenizer = tokenizer
+        self._num_layers = num_layers
+        self._num_heads = num_heads
+        self._hidden_size = hidden_size
+        self._head_dim = hidden_size // num_heads
+        self._scaling = self._head_dim ** -0.5
+        self._layer_norm_eps = layer_norm_eps
+        self._max_seq_length = max_seq_length
+
+    def get_embedding_dimension(self) -> int:
+        return self._hidden_size
+
+    def get_sentence_embedding_dimension(self) -> int:
+        return self._hidden_size
+
+    def _encode_batch(self, texts: Sequence[str], *, normalize_embeddings: bool) -> Any:
+        torch = self._torch
+        F = torch.nn.functional
+        T = self._tensors
+        hidden = self._hidden_size
+        num_heads = self._num_heads
+        head_dim = self._head_dim
+        ln_eps = self._layer_norm_eps
+        scaling = self._scaling
+
+        ids_list, mask_list = self._tokenizer.encode_for_encoder(
+            texts, max_length=self._max_seq_length
+        )
+        input_ids = torch.tensor(ids_list, dtype=torch.long)
+        attention_mask = torch.tensor(mask_list, dtype=torch.long)
+        bsz, seqlen = input_ids.shape
+        pos_ids = torch.arange(seqlen, dtype=torch.long).unsqueeze(0)
+        tt_ids = torch.zeros_like(input_ids)
+
+        with torch.no_grad():
+            x = F.embedding(input_ids, T["embeddings.word_embeddings.weight"])
+            x = x + F.embedding(tt_ids, T["embeddings.token_type_embeddings.weight"])
+            x = x + F.embedding(pos_ids, T["embeddings.position_embeddings.weight"])
+            x = F.layer_norm(
+                x, (hidden,), T["embeddings.LayerNorm.weight"], T["embeddings.LayerNorm.bias"], ln_eps
+            )
+            if bsz > 1 and not bool(attention_mask.all()):
+                attn_mask = attention_mask[:, None, None, :].to(dtype=torch.bool)
+            else:
+                attn_mask = None
+            for i in range(self._num_layers):
+                p = f"encoder.layer.{i}."
+                q = F.linear(x, T[p + "attention.self.query.weight"], T[p + "attention.self.query.bias"])
+                k = F.linear(x, T[p + "attention.self.key.weight"], T[p + "attention.self.key.bias"])
+                v = F.linear(x, T[p + "attention.self.value.weight"], T[p + "attention.self.value.bias"])
+                q = q.view(bsz, seqlen, num_heads, head_dim).transpose(1, 2)
+                k = k.view(bsz, seqlen, num_heads, head_dim).transpose(1, 2)
+                v = v.view(bsz, seqlen, num_heads, head_dim).transpose(1, 2)
+                attn = F.scaled_dot_product_attention(
+                    q, k, v, attn_mask=attn_mask, dropout_p=0.0, is_causal=False, scale=scaling
+                )
+                attn = attn.transpose(1, 2).contiguous().reshape(bsz, seqlen, hidden).contiguous()
+                attn = F.linear(
+                    attn, T[p + "attention.output.dense.weight"], T[p + "attention.output.dense.bias"]
+                )
+                x = F.layer_norm(
+                    attn + x,
+                    (hidden,),
+                    T[p + "attention.output.LayerNorm.weight"],
+                    T[p + "attention.output.LayerNorm.bias"],
+                    ln_eps,
+                )
+                ff = F.linear(x, T[p + "intermediate.dense.weight"], T[p + "intermediate.dense.bias"])
+                ff = F.gelu(ff)
+                ff = F.linear(ff, T[p + "output.dense.weight"], T[p + "output.dense.bias"])
+                x = F.layer_norm(
+                    ff + x,
+                    (hidden,),
+                    T[p + "output.LayerNorm.weight"],
+                    T[p + "output.LayerNorm.bias"],
+                    ln_eps,
+                )
+            mask_exp = attention_mask.unsqueeze(-1).expand(x.size()).to(dtype=x.dtype)
+            pooled = torch.sum(x * mask_exp, 1) / torch.clamp(mask_exp.sum(1), min=1e-9)
+            if normalize_embeddings:
+                pooled = F.normalize(pooled, p=2, dim=1)
+            return pooled.numpy()
+
+    def encode(
+        self,
+        sentences: str | Sequence[str],
+        *,
+        normalize_embeddings: bool = True,
+        batch_size: int = 32,
+    ) -> Any:
+        if isinstance(sentences, str):
+            return self._encode_batch([sentences], normalize_embeddings=normalize_embeddings)[0]
+        texts = list(sentences)
+        if not texts:
+            return []
+        if len(texts) <= batch_size:
+            return self._encode_batch(texts, normalize_embeddings=normalize_embeddings)
+        import numpy as np
+
+        parts = [
+            self._encode_batch(texts[i : i + batch_size], normalize_embeddings=normalize_embeddings)
+            for i in range(0, len(texts), batch_size)
+        ]
+        return np.vstack(parts)
+
+
+def _try_load_direct_bert_encoder(model_source: str) -> _DirectSafetensorsBertEncoder | None:
+    """Load a standard Bert+MeanPooling safetensors snapshot without transformers."""
+
+    st_mod = sys.modules.get("sentence_transformers")
+    if st_mod is not None and getattr(st_mod, "__file__", None) is None:
+        return None
+
+    root = Path(model_source)
+    if not root.is_dir():
+        return None
+    config_file = root / "config.json"
+    weights_file = root / "model.safetensors"
+    tokenizer_file = root / "tokenizer.json"
+    modules_file = root / "modules.json"
+    if not (
+        config_file.is_file()
+        and weights_file.is_file()
+        and tokenizer_file.is_file()
+        and modules_file.is_file()
+    ):
+        return None
+
+    try:
+        cfg = json.loads(config_file.read_text(encoding="utf-8"))
+        modules = json.loads(modules_file.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+    if (
+        not isinstance(cfg, dict)
+        or cfg.get("model_type") != "bert"
+        or cfg.get("hidden_act") != "gelu"
+        or cfg.get("position_embedding_type", "absolute") != "absolute"
+    ):
+        return None
+    num_layers = int(cfg.get("num_hidden_layers") or 0)
+    num_heads = int(cfg.get("num_attention_heads") or 0)
+    hidden_size = int(cfg.get("hidden_size") or 0)
+    if num_layers <= 0 or num_heads <= 0 or hidden_size <= 0 or hidden_size % num_heads != 0:
+        return None
+    layer_norm_eps = float(cfg.get("layer_norm_eps", 1e-12))
+
+    if (
+        not isinstance(modules, list)
+        or len(modules) != 2
+        or modules[0].get("type") != "sentence_transformers.models.Transformer"
+        or modules[0].get("path") != ""
+        or modules[1].get("type") != "sentence_transformers.models.Pooling"
+    ):
+        return None
+    pool_cfg_file = root / str(modules[1].get("path") or "") / "config.json"
+    if not pool_cfg_file.is_file():
+        return None
+    try:
+        pool_cfg = json.loads(pool_cfg_file.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if (
+        not isinstance(pool_cfg, dict)
+        or not pool_cfg.get("pooling_mode_mean_tokens")
+        or any(
+            pool_cfg.get(k)
+            for k in (
+                "pooling_mode_cls_token",
+                "pooling_mode_max_tokens",
+                "pooling_mode_mean_sqrt_len_tokens",
+                "pooling_mode_weightedmean_tokens",
+                "pooling_mode_lasttoken",
+            )
+        )
+    ):
+        return None
+
+    max_seq_length = 128
+    sb_cfg_file = root / "sentence_bert_config.json"
+    if sb_cfg_file.is_file():
+        try:
+            sb_cfg = json.loads(sb_cfg_file.read_text(encoding="utf-8"))
+            if isinstance(sb_cfg, dict):
+                if sb_cfg.get("do_lower_case"):
+                    return None
+                if isinstance(sb_cfg.get("max_seq_length"), int) and sb_cfg["max_seq_length"] > 0:
+                    max_seq_length = int(sb_cfg["max_seq_length"])
+        except Exception:
+            return None
+
+    tokenizer = _load_shared_tokenizer(tokenizer_file)
+    if not isinstance(tokenizer, _CompactUnigramTokenizer):
+        return None
+
+    configure_default_cpu_thread_env()
+    try:
+        import torch
+        from safetensors import safe_open
+    except ImportError:
+        return None
+
+    _configure_embedding_cpu_threads()
+    try:
+        safe_handle = safe_open(str(weights_file), framework="pt", device="cpu")
+        available = set(safe_handle.keys())
+        required = {
+            "embeddings.word_embeddings.weight",
+            "embeddings.position_embeddings.weight",
+            "embeddings.token_type_embeddings.weight",
+            "embeddings.LayerNorm.weight",
+            "embeddings.LayerNorm.bias",
+        }
+        for i in range(num_layers):
+            p = f"encoder.layer.{i}."
+            required.update((
+                p + "attention.self.query.weight",
+                p + "attention.self.query.bias",
+                p + "attention.self.key.weight",
+                p + "attention.self.key.bias",
+                p + "attention.self.value.weight",
+                p + "attention.self.value.bias",
+                p + "attention.output.dense.weight",
+                p + "attention.output.dense.bias",
+                p + "attention.output.LayerNorm.weight",
+                p + "attention.output.LayerNorm.bias",
+                p + "intermediate.dense.weight",
+                p + "intermediate.dense.bias",
+                p + "output.dense.weight",
+                p + "output.dense.bias",
+                p + "output.LayerNorm.weight",
+                p + "output.LayerNorm.bias",
+            ))
+        if not required.issubset(available):
+            return None
+        tensors = {k: safe_handle.get_tensor(k) for k in required}
+    except Exception:
+        return None
+
+    return _DirectSafetensorsBertEncoder(
+        torch_mod=torch,
+        safe_handle=safe_handle,
+        tensors=tensors,
+        tokenizer=tokenizer,
+        num_layers=num_layers,
+        num_heads=num_heads,
+        hidden_size=hidden_size,
+        layer_norm_eps=layer_norm_eps,
+        max_seq_length=max_seq_length,
+    )
 
 
 def _serialized_encoder(method):
@@ -746,6 +1544,16 @@ class LocalEmbeddingModel:
             model_source = local_source
 
         configure_non_tty_progress_bars()
+        direct = _try_load_direct_bert_encoder(model_source)
+        if direct is not None:
+            self._model = direct
+            dimension = _model_embedding_dimension(self._model)
+            if dimension:
+                self.dimensions = dimension
+            _MODEL_CACHE[cache_key] = self._model
+            trim_process_heap()
+            return self._model
+
         try:
             from sentence_transformers import SentenceTransformer
         except ImportError as exc:
