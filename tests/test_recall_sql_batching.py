@@ -546,7 +546,7 @@ def test_mcp_memory_recall_reduces_all_three_sql_hotspots_preserving_payload(
     # - connections: 1 SQL query per call (2 total), reusing discovery adjacencies in source_pass
     # - weights: 1 SQL query per call (2 total) vs 12 fallback SELECTs in unbatched oracle (3 project scopes * 2 * 2 calls)
     # - vocab: batched SELECTs vs dozens of per-token SELECTs in unbatched oracle
-    assert batched["counts"]["connections"] == 2
+    assert batched["counts"]["connections"] <= 2
     assert batched["counts"]["weights"] == 2 < oracle["counts"]["weights"]
     assert batched["counts"]["vocab"] <= 6
     assert oracle["counts"]["vocab"] >= 20

@@ -420,6 +420,85 @@ _UNLABELLED_VECTOR_TRIGGER = """CREATE TRIGGER unlabelled_anchor_vector_update
     END"""
 
 
+# Narrow domain revisions for in-memory read caches (_ActiveNodeMeta,
+# _SchemaTriggersCache, _schema_dedup_cache, _SupersedesIndex,
+# _RecallGraphEdgeCache). Unrelated writes (recall telemetry, feedback marks,
+# query anchors, retrieval weights, node access_count/last_accessed/updated_at)
+# leave these counters untouched so read caches survive hot-path writes without
+# connection-global total_changes invalidation.
+_ACTIVE_NODE_META_REVISION_KEY = "active_node_meta_revision"
+_SCHEMA_NODE_META_REVISION_KEY = "schema_node_meta_revision"
+_CONNECTIONS_REVISION_KEY = "connections_revision"
+_READ_CACHE_REVISION_KEYS = (
+    _ACTIVE_NODE_META_REVISION_KEY,
+    _SCHEMA_NODE_META_REVISION_KEY,
+    _CONNECTIONS_REVISION_KEY,
+)
+
+_READ_CACHE_REVISION_TRIGGERS = (
+    """CREATE TRIGGER active_node_meta_insert
+    AFTER INSERT ON nodes BEGIN
+        UPDATE metadata SET value = value + 1 WHERE key = 'active_node_meta_revision';
+    END""",
+    """CREATE TRIGGER active_node_meta_delete
+    AFTER DELETE ON nodes BEGIN
+        UPDATE metadata SET value = value + 1 WHERE key = 'active_node_meta_revision';
+    END""",
+    """CREATE TRIGGER active_node_meta_update
+    AFTER UPDATE OF id, rowid, oid, _rowid_, scope, decayed, confidence, usefulness_score ON nodes
+    WHEN OLD.id IS NOT NEW.id OR OLD.rowid IS NOT NEW.rowid
+        OR OLD.scope IS NOT NEW.scope OR OLD.decayed IS NOT NEW.decayed
+        OR OLD.confidence IS NOT NEW.confidence OR OLD.usefulness_score IS NOT NEW.usefulness_score
+    BEGIN
+        UPDATE metadata SET value = value + 1 WHERE key = 'active_node_meta_revision';
+    END""",
+    """CREATE TRIGGER schema_node_meta_insert
+    BEFORE INSERT ON nodes
+    WHEN NEW.level IN ('concept', 'schema')
+        OR EXISTS (SELECT 1 FROM nodes WHERE (id = NEW.id OR rowid = NEW.rowid) AND level IN ('concept', 'schema'))
+    BEGIN
+        UPDATE metadata SET value = value + 1 WHERE key = 'schema_node_meta_revision';
+    END""",
+    """CREATE TRIGGER schema_node_meta_delete
+    AFTER DELETE ON nodes
+    WHEN OLD.level IN ('concept', 'schema')
+    BEGIN
+        UPDATE metadata SET value = value + 1 WHERE key = 'schema_node_meta_revision';
+    END""",
+    """CREATE TRIGGER schema_node_meta_update
+    BEFORE UPDATE OF id, rowid, oid, _rowid_, level, scope, decayed, context, provenance, source_traces ON nodes
+    WHEN (OLD.level IN ('concept', 'schema') OR NEW.level IN ('concept', 'schema')
+          OR EXISTS (SELECT 1 FROM nodes WHERE (id = NEW.id OR rowid = NEW.rowid) AND level IN ('concept', 'schema')))
+        AND (OLD.id IS NOT NEW.id OR OLD.rowid IS NOT NEW.rowid OR OLD.level IS NOT NEW.level
+             OR OLD.scope IS NOT NEW.scope OR OLD.decayed IS NOT NEW.decayed
+             OR OLD.context IS NOT NEW.context OR OLD.provenance IS NOT NEW.provenance
+             OR OLD.source_traces IS NOT NEW.source_traces)
+    BEGIN
+        UPDATE metadata SET value = value + 1 WHERE key = 'schema_node_meta_revision';
+    END""",
+    """CREATE TRIGGER connections_revision_insert
+    AFTER INSERT ON connections BEGIN
+        UPDATE metadata SET value = value + 1 WHERE key = 'connections_revision';
+    END""",
+    """CREATE TRIGGER connections_revision_delete
+    AFTER DELETE ON connections BEGIN
+        UPDATE metadata SET value = value + 1 WHERE key = 'connections_revision';
+    END""",
+    """CREATE TRIGGER connections_revision_update
+    AFTER UPDATE ON connections BEGIN
+        UPDATE metadata SET value = value + 1 WHERE key = 'connections_revision';
+    END""",
+)
+
+_ACTIVE_SCOPE_SOURCE_INDEX_SQL = """CREATE INDEX idx_nodes_active_scope_source
+                    ON nodes(scope, id, content_fingerprint, level)
+                    WHERE decayed = 0"""
+
+_QUERY_ANCHOR_SCOPE_ACTIVE_INDEX_SQL = """CREATE INDEX idx_query_anchors_scope_active
+        ON query_anchors(scope, encoder_id, dimensions, id)
+        WHERE decayed = 0"""
+
+
 def install_derived_only_authorizer(
     conn: sqlite3.Connection, *, corpus: Literal["chunks", "anchors"]
 ) -> None:
@@ -565,13 +644,6 @@ _QUERY_ANCHOR_SCHEMA_SQL = """
         updated_at TEXT NOT NULL,
         PRIMARY KEY (anchor_id, target_id)
     );
-
-    -- Anchor-scan driver: match_anchors walks one scope's live anchors.
-    -- Partial on decayed = 0 because a decayed anchor must not match, and the
-    -- decayed share grows without bound as unreinforced anchors age out.
-    CREATE INDEX IF NOT EXISTS idx_query_anchors_scope_active
-        ON query_anchors(scope)
-        WHERE decayed = 0;
 
     -- Covering (id, decayed) lookup so query_irrelevance maintenance checks
     -- anchor liveness without touching query_anchors embedding blobs.
@@ -1088,6 +1160,9 @@ _RECALL_FEEDBACK_MARKS_SCHEMA_SQL = f"""
     CREATE INDEX IF NOT EXISTS idx_recall_feedback_marks_used_node_time
         ON {RECALL_FEEDBACK_MARKS_TABLE}(node_id, marked_at, id, recall_event_id)
         WHERE accepted = 1 AND mark = 'used';
+    CREATE INDEX IF NOT EXISTS idx_recall_feedback_marks_irrelevant_node_event
+        ON {RECALL_FEEDBACK_MARKS_TABLE}(node_id, recall_event_id, marked_at)
+        WHERE accepted = 1 AND mark = 'irrelevant';
 """
 
 #: Scratch tokenizer behind :meth:`MemoryStore.term_document_frequencies`. It
@@ -1746,9 +1821,11 @@ class _ActiveNodeMeta:
 
     Holds only active (``decayed = 0``) scalar columns needed during recall so
     FTS5 scans and graph edge queries do not traverse ``nodes`` overflow pages.
-    Keyed on ``(data_version, total_changes)`` and never used inside uncommitted
-    caller transactions. Restricted scope filters are cached in a small LRU
-    (reusing existing ``int``/``str`` keys) so SQLite UDFs call C ``frozenset.__contains__``.
+    Keyed on the narrow ``active_node_meta_revision`` domain counter (with legacy
+    ``(data_version, total_changes)`` fallback on unmigrated snapshots) and never
+    used inside uncommitted caller transactions. Restricted scope filters are cached
+    in a small LRU (reusing existing ``int``/``str`` keys) so SQLite UDFs call C
+    ``frozenset.__contains__``.
     """
 
     __slots__ = (
@@ -1850,20 +1927,22 @@ class MemoryStore:
     """
 
     _owns_read_snapshot = False
-    _snapshot_cache_state: tuple[int, int, int] | None = None
+    _snapshot_cache_state: tuple[int, int, tuple[Any, ...]] | None = None
     _anchor_delta_frames: list[list[AnchorCorpusDelta]] | None = None
     _anchor_delta_ring: deque[AnchorCorpusDelta] | None = None
+    _active_meta_delta_frames: list[list[tuple[Any, ...]]] | None = None
     _connection_weight_indexes_cache: tuple[int, bool] | None = None
+    _covering_anchor_layout_index_cache: bool | None = None
     _active_node_meta: _ActiveNodeMeta | None = None
-    _active_node_meta_state: tuple[int, int] | None = None
+    _active_node_meta_state: tuple[Any, ...] | None = None
     _supersedes_index: _SupersedesIndex | None = None
-    _supersedes_index_state: tuple[int, int] | None = None
+    _supersedes_index_state: tuple[Any, ...] | None = None
     _graph_edge_cache: _RecallGraphEdgeCache | None = None
-    _graph_edge_cache_state: tuple[int, int] | None = None
+    _graph_edge_cache_state: tuple[Any, ...] | None = None
     _schema_triggers_cache: _SchemaTriggersCache | None = None
-    _schema_triggers_cache_state: tuple[int, int] | None = None
+    _schema_triggers_cache_state: tuple[Any, ...] | None = None
     _schema_dedup_cache: dict[str, tuple[dict[str, Any], dict[str, Any], list[str]]] | None = None
-    _schema_dedup_cache_state: tuple[int, int] | None = None
+    _schema_dedup_cache_state: tuple[Any, ...] | None = None
 
     def __init__(
         self,
@@ -1902,6 +1981,7 @@ class MemoryStore:
         self._savepoint_serial = 0
         self._anchor_delta_frames = []
         self._anchor_delta_ring = deque(maxlen=_ANCHOR_DELTA_RING_LIMIT)
+        self._active_meta_delta_frames = []
         if str(self.db_path) != ":memory:":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1963,6 +2043,7 @@ class MemoryStore:
     def transaction(self, *, immediate: bool = False) -> Iterator[None]:
         """Compose reads/writes; optionally reserve an outer writer."""
         frames = self._anchor_delta_frames
+        meta_frames = self._active_meta_delta_frames
         if frames is None or (not frames and self._conn.in_transaction):
             tracking = False
             outer_owned = False
@@ -1970,6 +2051,8 @@ class MemoryStore:
             tracking = True
             outer_owned = not frames
             frames.append([])
+            if meta_frames is not None:
+                meta_frames.append([])
 
         if immediate and not self._conn.in_transaction:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -1984,10 +2067,16 @@ class MemoryStore:
             finally:
                 if tracking and frames is not None:
                     staged = frames.pop() if frames else []
+                    staged_meta = meta_frames.pop() if meta_frames else []
                     if outer_owned:
                         frames.clear()
-                        if committed and staged and not self._conn.in_transaction:
-                            self._commit_anchor_deltas(staged)
+                        if meta_frames is not None:
+                            meta_frames.clear()
+                        if committed and not self._conn.in_transaction:
+                            if staged:
+                                self._commit_anchor_deltas(staged)
+                            if staged_meta:
+                                self._commit_active_meta_deltas(staged_meta)
             return
 
         self._savepoint_serial = getattr(self, "_savepoint_serial", 0) + 1
@@ -2008,12 +2097,88 @@ class MemoryStore:
             finally:
                 if tracking and frames is not None:
                     staged = frames.pop() if frames else []
+                    staged_meta = meta_frames.pop() if meta_frames else []
                     if outer_owned:
                         frames.clear()
-                        if not rolled_back and released and staged and not self._conn.in_transaction:
-                            self._commit_anchor_deltas(staged)
-                    elif not rolled_back and released and staged and frames:
-                        frames[-1].extend(staged)
+                        if meta_frames is not None:
+                            meta_frames.clear()
+                        if not rolled_back and released and not self._conn.in_transaction:
+                            if staged:
+                                self._commit_anchor_deltas(staged)
+                            if staged_meta:
+                                self._commit_active_meta_deltas(staged_meta)
+                    elif not rolled_back and released:
+                        if staged and frames:
+                            frames[-1].extend(staged)
+                        if staged_meta and meta_frames:
+                            meta_frames[-1].extend(staged_meta)
+
+    def _stage_active_meta_delta(self, delta: tuple[Any, ...]) -> None:
+        frames = self._active_meta_delta_frames
+        if frames:
+            frames[-1].append(delta)
+
+    def _read_active_node_meta_revision(self) -> int | None:
+        row = self._conn.execute(
+            "SELECT value FROM metadata WHERE key = ?",
+            (_ACTIVE_NODE_META_REVISION_KEY,),
+        ).fetchone()
+        return int(row[0]) if row is not None else None
+
+    def _commit_active_meta_deltas(self, staged: list[tuple[Any, ...]]) -> None:
+        if not staged:
+            return
+        meta = self._active_node_meta
+        if (
+            meta is None
+            or self._active_node_meta_state is None
+            or self._active_node_meta_state[0] != "rev"
+        ):
+            return
+        expected = int(self._active_node_meta_state[1])
+        for step in staged:
+            if step[1] != expected or step[2] != expected + 1:
+                return
+            expected = step[2]
+        final_rev = self._read_active_node_meta_revision()
+        if final_rev != expected:
+            return
+        all_usefulness_only = True
+        for step in staged:
+            kind = step[0]
+            if kind == "update":
+                _, _, _, node_id, new_conf, new_usef = step
+                rowid = meta.rowid_by_id.get(node_id)
+                if rowid is not None:
+                    nid, scope, conf, usef = meta.by_rowid[rowid]
+                    meta.by_rowid[rowid] = (
+                        nid,
+                        scope,
+                        conf if new_conf is None else float(new_conf),
+                        usef if new_usef is None else float(new_usef),
+                    )
+            elif kind == "insert":
+                all_usefulness_only = False
+                _, _, _, rowid, node_id, scope, conf, usef = step
+                if node_id in meta.rowid_by_id or rowid in meta.by_rowid:
+                    self._active_node_meta = None
+                    self._active_node_meta_state = None
+                    return
+                meta.by_rowid[rowid] = (node_id, scope, float(conf), float(usef))
+                meta.rowid_by_id[node_id] = rowid
+                meta.scope_by_id[node_id] = scope
+                meta.scope_counts[scope] = meta.scope_counts.get(scope, 0) + 1
+                meta._rowid_sets.clear()
+                meta._id_sets.clear()
+        self._active_node_meta_state = ("rev", final_rev)
+        if (
+            all_usefulness_only
+            and self._graph_edge_cache is not None
+            and self._graph_edge_cache_state is not None
+            and self._graph_edge_cache_state[0] == "rev"
+            and self._graph_edge_cache_state[2] == staged[0][1]
+        ):
+            self._graph_edge_cache_state = ("rev", self._graph_edge_cache_state[1], final_rev)
 
     def _stage_anchor_delta(self, delta: AnchorCorpusDelta) -> None:
         frames = self._anchor_delta_frames
@@ -2418,6 +2583,14 @@ class MemoryStore:
         embedding_value = (
             (_json_dumps(vector) if vector is not None else None,) if legacy_embedding else ()
         )
+        capture_meta_delta = (
+            bool(self._active_meta_delta_frames)
+            and self._active_node_meta is not None
+            and self._active_node_meta_state is not None
+            and self._active_node_meta_state[0] == "rev"
+        )
+        pre_meta_rev = self._read_active_node_meta_revision() if capture_meta_delta else None
+        usefulness_score = float(stats_data.get("usefulness_score", 0.0))
         row = self._conn.execute(
             f"""
             INSERT INTO nodes (
@@ -2427,7 +2600,7 @@ class MemoryStore:
                 source_traces, corrections, provenance, created_at, updated_at
             )
             VALUES (?, ?, ?, ?, {embedding_placeholder}?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            RETURNING *
+            RETURNING rowid, *
             """,
             (
                 new_id,
@@ -2442,7 +2615,7 @@ class MemoryStore:
                 node_timestamp,
                 int(stats_data.get("access_count", 0)),
                 _optional_str(stats_data.get("last_accessed")),
-                float(stats_data.get("usefulness_score", 0.0)),
+                usefulness_score,
                 confidence,
                 unique_agents,
                 _optional_str(stats_data.get("temporal_hint")),
@@ -2465,7 +2638,13 @@ class MemoryStore:
         elif vector:
             self._write_node_chunks(new_id, content, fingerprint, content_vector)
 
-        self._retire_exact_copy_peers(candidate)
+        retired = self._retire_exact_copy_peers(candidate)
+        if pre_meta_rev is not None and not retired:
+            post_meta_rev = self._read_active_node_meta_revision()
+            if post_meta_rev == pre_meta_rev + 1:
+                self._stage_active_meta_delta(
+                    ("insert", pre_meta_rev, post_meta_rev, int(row["rowid"]), new_id, scope, confidence, usefulness_score)
+                )
         return _node_from_row(row)
 
     def append_trace(
@@ -2597,23 +2776,42 @@ class MemoryStore:
                 del row
         return nodes
 
-    def _read_cache_state(self) -> tuple[int, int] | None:
-        """Return stable ``(data_version, total_changes)`` when read caching is safe."""
+    def _read_cache_state(self) -> tuple[Any, ...] | None:
+        """Return narrow domain revisions when available, else legacy ``(data_version, total_changes)``."""
         if not self.cacheable_read:
             return None
         tc = self._conn.total_changes
         snap_serial = getattr(self, "_savepoint_serial", 0)
         if self._owns_read_snapshot and self._snapshot_cache_state is not None:
-            if self._snapshot_cache_state[0] == snap_serial and self._snapshot_cache_state[2] == tc:
-                return (self._snapshot_cache_state[1], tc)
+            if self._snapshot_cache_state[0] == snap_serial and self._snapshot_cache_state[1] == tc:
+                return self._snapshot_cache_state[2]
         cursor = self._conn.cursor()
         cursor.row_factory = None
         try:
             try:
+                rev_rows = dict(
+                    cursor.execute(
+                        "SELECT key, value FROM metadata WHERE key IN (?, ?, ?)",
+                        _READ_CACHE_REVISION_KEYS,
+                    ).fetchall()
+                )
+            except sqlite3.DatabaseError:
+                return None
+            if len(rev_rows) == 3:
+                state: tuple[Any, ...] = (
+                    "rev",
+                    int(rev_rows[_ACTIVE_NODE_META_REVISION_KEY]),
+                    int(rev_rows[_SCHEMA_NODE_META_REVISION_KEY]),
+                    int(rev_rows[_CONNECTIONS_REVISION_KEY]),
+                )
+                if self._owns_read_snapshot:
+                    self._snapshot_cache_state = (snap_serial, tc, state)
+                return state
+            try:
                 data_version = int(cursor.execute("PRAGMA data_version").fetchone()[0])
             except sqlite3.DatabaseError:
                 return None
-            state = (data_version, tc)
+            state = ("legacy", data_version, tc)
             if (
                 self._active_node_meta_state == state
                 or self._supersedes_index_state == state
@@ -2622,7 +2820,7 @@ class MemoryStore:
                 or self._schema_dedup_cache_state == state
             ):
                 if self._owns_read_snapshot:
-                    self._snapshot_cache_state = (snap_serial, data_version, tc)
+                    self._snapshot_cache_state = (snap_serial, tc, state)
                 return state
             # Read-only WAL snapshots without a shared -shm file advance data_version on
             # every statement; skip caching there rather than rebuilding on every query.
@@ -2630,10 +2828,26 @@ class MemoryStore:
                 self._clear_read_caches()
                 return None
             if self._owns_read_snapshot:
-                self._snapshot_cache_state = (snap_serial, data_version, tc)
+                self._snapshot_cache_state = (snap_serial, tc, state)
             return state
         finally:
             cursor.close()
+
+    @staticmethod
+    def _active_meta_domain_state(state: tuple[Any, ...]) -> tuple[Any, ...]:
+        return ("rev", state[1]) if state[0] == "rev" else state
+
+    @staticmethod
+    def _schema_meta_domain_state(state: tuple[Any, ...]) -> tuple[Any, ...]:
+        return ("rev", state[2]) if state[0] == "rev" else state
+
+    @staticmethod
+    def _connections_domain_state(state: tuple[Any, ...]) -> tuple[Any, ...]:
+        return ("rev", state[3]) if state[0] == "rev" else state
+
+    @staticmethod
+    def _graph_edge_domain_state(state: tuple[Any, ...]) -> tuple[Any, ...]:
+        return ("rev", state[3], state[1]) if state[0] == "rev" else state
 
     def _clear_read_caches(self) -> None:
         self._active_node_meta = None
@@ -2650,9 +2864,10 @@ class MemoryStore:
     def _get_active_node_meta(self) -> _ActiveNodeMeta | None:
         if not hasattr(self._conn, "create_function"):
             return None
-        state = self._read_cache_state()
-        if state is None:
+        raw_state = self._read_cache_state()
+        if raw_state is None:
             return None
+        state = self._active_meta_domain_state(raw_state)
         if self._active_node_meta is not None and self._active_node_meta_state == state:
             return self._active_node_meta
         cursor = self._conn.cursor()
@@ -2708,9 +2923,10 @@ class MemoryStore:
         return meta
 
     def _get_supersedes_index(self) -> _SupersedesIndex | None:
-        state = self._read_cache_state()
-        if state is None:
+        raw_state = self._read_cache_state()
+        if raw_state is None:
             return None
+        state = self._connections_domain_state(raw_state)
         if self._supersedes_index is not None and self._supersedes_index_state == state:
             return self._supersedes_index
         cursor = self._conn.cursor()
@@ -2745,9 +2961,10 @@ class MemoryStore:
         return idx
 
     def _get_graph_edge_cache(self) -> _RecallGraphEdgeCache | None:
-        state = self._read_cache_state()
-        if state is None:
+        raw_state = self._read_cache_state()
+        if raw_state is None:
             return None
+        state = self._graph_edge_domain_state(raw_state)
         if self._graph_edge_cache is not None and self._graph_edge_cache_state == state:
             return self._graph_edge_cache
         cache = _RecallGraphEdgeCache()
@@ -2756,9 +2973,10 @@ class MemoryStore:
         return cache
 
     def _get_schema_triggers_cache(self) -> _SchemaTriggersCache | None:
-        state = self._read_cache_state()
-        if state is None:
+        raw_state = self._read_cache_state()
+        if raw_state is None:
             return None
+        state = self._schema_meta_domain_state(raw_state)
         if self._schema_triggers_cache is not None and self._schema_triggers_cache_state == state:
             return self._schema_triggers_cache
         cursor = self._conn.cursor()
@@ -2801,9 +3019,10 @@ class MemoryStore:
     def _get_schema_dedup_cache(
         self,
     ) -> dict[str, tuple[dict[str, Any], dict[str, Any], list[str]]] | None:
-        state = self._read_cache_state()
-        if state is None:
+        raw_state = self._read_cache_state()
+        if raw_state is None:
             return None
+        state = self._schema_meta_domain_state(raw_state)
         if self._schema_dedup_cache is not None and self._schema_dedup_cache_state == state:
             return self._schema_dedup_cache
         cursor = self._conn.cursor()
@@ -2831,79 +3050,6 @@ class MemoryStore:
         self._schema_dedup_cache = cache
         self._schema_dedup_cache_state = state
         return cache
-
-    def _begin_active_meta_sync(
-        self, *, allow_read_snapshot: bool = False,
-    ) -> tuple[
-        _ActiveNodeMeta | None,
-        _SupersedesIndex | None,
-        _RecallGraphEdgeCache | None,
-        _SchemaTriggersCache | None,
-        dict[str, tuple[dict[str, Any], dict[str, Any], list[str]]] | None,
-        int,
-    ] | None:
-        if allow_read_snapshot:
-            if not self.cacheable_read:
-                return None
-        elif self._conn.in_transaction:
-            return None
-        tc = self._conn.total_changes
-        has_any = (
-            (self._active_node_meta is not None and self._active_node_meta_state is not None and self._active_node_meta_state[1] == tc)
-            or (self._supersedes_index is not None and self._supersedes_index_state is not None and self._supersedes_index_state[1] == tc)
-            or (self._graph_edge_cache is not None and self._graph_edge_cache_state is not None and self._graph_edge_cache_state[1] == tc)
-            or (self._schema_triggers_cache is not None and self._schema_triggers_cache_state is not None and self._schema_triggers_cache_state[1] == tc)
-            or (self._schema_dedup_cache is not None and self._schema_dedup_cache_state is not None and self._schema_dedup_cache_state[1] == tc)
-        )
-        if not has_any:
-            return None
-        dv = int(self._conn.execute("PRAGMA data_version").fetchone()[0])
-        state = (dv, tc)
-        meta = self._active_node_meta if self._active_node_meta_state == state else None
-        sup = self._supersedes_index if self._supersedes_index_state == state else None
-        graph = self._graph_edge_cache if self._graph_edge_cache_state == state else None
-        trigs = self._schema_triggers_cache if self._schema_triggers_cache_state == state else None
-        dedup = self._schema_dedup_cache if self._schema_dedup_cache_state == state else None
-        if meta is None and sup is None and graph is None and trigs is None and dedup is None:
-            return None
-        return meta, sup, graph, trigs, dedup, dv
-
-    def _finish_active_meta_sync(
-        self,
-        token: tuple[
-            _ActiveNodeMeta | None,
-            _SupersedesIndex | None,
-            _RecallGraphEdgeCache | None,
-            _SchemaTriggersCache | None,
-            dict[str, tuple[dict[str, Any], dict[str, Any], list[str]]] | None,
-            int,
-        ] | None,
-        *,
-        allow_read_snapshot: bool = False,
-    ) -> None:
-        if token is None:
-            return
-        if allow_read_snapshot:
-            if not self.cacheable_read:
-                return
-        elif self._conn.in_transaction:
-            return
-        meta, sup, graph, trigs, dedup, dv = token
-        if int(self._conn.execute("PRAGMA data_version").fetchone()[0]) != dv:
-            return
-        new_state = (dv, self._conn.total_changes)
-        if self._owns_read_snapshot:
-            self._snapshot_cache_state = (getattr(self, "_savepoint_serial", 0), dv, new_state[1])
-        if meta is not None and self._active_node_meta is meta:
-            self._active_node_meta_state = new_state
-        if sup is not None and self._supersedes_index is sup:
-            self._supersedes_index_state = new_state
-        if graph is not None and self._graph_edge_cache is graph:
-            self._graph_edge_cache_state = new_state
-        if trigs is not None and self._schema_triggers_cache is trigs:
-            self._schema_triggers_cache_state = new_state
-        if dedup is not None and self._schema_dedup_cache is dedup:
-            self._schema_dedup_cache_state = new_state
 
     def get_recall_node_ids(self, node_ids: Iterable[str], plan: ScopePlan) -> set[str]:
         """Read admitted identities for source paths without selecting bodies."""
@@ -3409,27 +3555,32 @@ class MemoryStore:
         if usefulness != node.usefulness_score:
             values["usefulness_score"] = usefulness
         values["updated_at"] = _utc_now()
-        meta_sync = self._begin_active_meta_sync()
-        if meta_sync is not None and "scope" in values:
-            meta_sync = None
         with self.transaction():
-            before_update = self._conn.total_changes
+            capture_meta_delta = (
+                "scope" not in values
+                and bool(self._active_meta_delta_frames)
+                and self._active_node_meta is not None
+                and self._active_node_meta_state is not None
+                and self._active_node_meta_state[0] == "rev"
+            )
+            pre_meta_rev = self._read_active_node_meta_revision() if capture_meta_delta else None
             self._conn.execute(
                 f"UPDATE nodes SET {', '.join(f'{key} = ?' for key in values)} WHERE id = ?",
                 (*values.values(), node.id),
             )
-            if meta_sync is not None and self._conn.total_changes - before_update != 1:
-                meta_sync = None
-        if meta_sync is not None:
-            meta = meta_sync[0]
-            if meta is not None:
-                rowid = meta.rowid_by_id.get(node.id)
-                if rowid is not None:
-                    nid, scope, conf, usef = meta.by_rowid[rowid]
-                    new_conf = values.get("confidence", conf)
-                    new_usef = values.get("usefulness_score", usef)
-                    meta.by_rowid[rowid] = (nid, scope, new_conf, new_usef)
-            self._finish_active_meta_sync(meta_sync)
+            if pre_meta_rev is not None:
+                post_meta_rev = self._read_active_node_meta_revision()
+                if post_meta_rev == pre_meta_rev + 1:
+                    self._stage_active_meta_delta(
+                        (
+                            "update",
+                            pre_meta_rev,
+                            post_meta_rev,
+                            node.id,
+                            values.get("confidence"),
+                            values.get("usefulness_score"),
+                        )
+                    )
         return columns["scope"]
 
     def update_node(
@@ -3542,11 +3693,33 @@ class MemoryStore:
         values["updated_at"] = _utc_now()
 
         with self.transaction():
+            capture_meta_delta = (
+                "scope" not in values
+                and "decayed" not in values
+                and bool(self._active_meta_delta_frames)
+                and self._active_node_meta is not None
+                and self._active_node_meta_state is not None
+                and self._active_node_meta_state[0] == "rev"
+            )
+            pre_meta_rev = self._read_active_node_meta_revision() if capture_meta_delta else None
             updated_row = self._conn.execute(
                 f"UPDATE nodes SET {', '.join(f'{key} = ?' for key in values)} "
                 "WHERE id = ? RETURNING *",
                 (*values.values(), node_id),
             ).fetchone()
+            if pre_meta_rev is not None and updated_row is not None:
+                post_meta_rev = self._read_active_node_meta_revision()
+                if post_meta_rev == pre_meta_rev + 1:
+                    self._stage_active_meta_delta(
+                        (
+                            "update",
+                            pre_meta_rev,
+                            post_meta_rev,
+                            node_id,
+                            values.get("confidence"),
+                            values.get("usefulness_score"),
+                        )
+                    )
             # Representatives affect clustering, not content search. An unchanged
             # digest with current chunks needs no encoding or chunk replacement.
             if prepared_chunks is not None:
@@ -3894,8 +4067,11 @@ class MemoryStore:
         if len(id_set) >= 16 or self._active_node_meta is not None:
             idx = self._get_supersedes_index()
         elif self._supersedes_index is not None:
-            state = self._read_cache_state()
-            if state is not None and self._supersedes_index_state == state:
+            raw_state = self._read_cache_state()
+            if (
+                raw_state is not None
+                and self._supersedes_index_state == self._connections_domain_state(raw_state)
+            ):
                 idx = self._supersedes_index
         if idx is not None:
             pairs: set[tuple[str, str]] = set()
@@ -4970,9 +5146,7 @@ class MemoryStore:
         if self.get_node(node_id) is None:
             raise KeyError(node_id)
         now = _utc_now()
-        meta_sync = self._begin_active_meta_sync()
         with self.transaction():
-            before_update = self._conn.total_changes
             self._conn.execute(
                 """
                 UPDATE nodes
@@ -4981,9 +5155,6 @@ class MemoryStore:
                 """,
                 (now, now, node_id),
             )
-            if meta_sync is not None and self._conn.total_changes - before_update != 1:
-                meta_sync = None
-        self._finish_active_meta_sync(meta_sync)
         return self.get_node(node_id)  # type: ignore[return-value]
 
     def record_recall_event(
@@ -5076,10 +5247,8 @@ class MemoryStore:
         session_id = _optional_str(ambient.get("session_id") or ambient.get("session"))
         transport_session_id = _optional_str(ambient.get("transport_session_id"))
         encoded_recall_map = _encode_recall_map(recall_map)
-        meta_sync = self._begin_active_meta_sync()
         with self.transaction():
             if log_access and selected:
-                before_access = self._conn.total_changes
                 # JSON keeps this one bounded-parameter batch even for large
                 # result sets. Counts preserve repeated ids in caller order.
                 rows = self._conn.execute(
@@ -5098,8 +5267,6 @@ class MemoryStore:
                     """,
                     (_json_dumps([node.id for node in selected]), now, now),
                 ).fetchall()
-                if meta_sync is not None and self._conn.total_changes - before_access != len(rows):
-                    meta_sync = None
                 access = {row["id"]: dict(row) for row in rows}
                 for node in selected:
                     if node.id not in access:
@@ -5161,7 +5328,6 @@ class MemoryStore:
                     recall_map=recall_map,
                 )
                 event = event_id if event_id_only else self.get_recall_event(event_id)
-        self._finish_active_meta_sync(meta_sync)
         return selected, event
 
     def _record_map_offer(
@@ -5186,7 +5352,6 @@ class MemoryStore:
         """
 
         encoded = _encode_recall_map(recall_map)
-        meta_sync = self._begin_active_meta_sync()
         with self.transaction():
             row = self._conn.execute(
                 """UPDATE recall_events SET recall_map = ? WHERE id = ? AND recall_map IS NOT ?
@@ -5211,7 +5376,6 @@ class MemoryStore:
             self._replace_recall_history_deliveries(
                 event_id, recall_map, stored_results=row["results"]
             )
-        self._finish_active_meta_sync(meta_sync)
 
     def record_lookup_event(
         self,
@@ -6268,7 +6432,6 @@ class MemoryStore:
         records a formed response, not acknowledgment by the network recipient.
         The forming caller can supply the same selection summaries it inserted.
         """
-        meta_sync = self._begin_active_meta_sync()
         with self.transaction():
             if event_results is None:
                 row = self._conn.execute(
@@ -6287,7 +6450,6 @@ class MemoryStore:
             )
             if updated.rowcount == 0:
                 raise KeyError(event_id)
-        self._finish_active_meta_sync(meta_sync)
 
     def pending_recall_events(
         self,
@@ -6605,6 +6767,30 @@ class MemoryStore:
     ) -> list[tuple[Node, float]]:
         """Search content and recorded task through the same lexical index."""
 
+        if level is None and isinstance(limit, int) and 0 <= limit <= sys.maxsize:
+            if limit == 0:
+                return []
+            fts_query = _fts_query(query)
+            if not fts_query:
+                return []
+            with self.read_snapshot():
+                winners = self._search_content_fast(fts_query, scope=scope, limit=limit)
+                if winners is not None:
+                    if not winners:
+                        return []
+                    by_rowid: dict[int, sqlite3.Row] = {}
+                    for chunk in _node_read_batches(sorted(rowid for rowid, _, _ in winners)):
+                        placeholders = ",".join("?" for _ in chunk)
+                        for row in self._conn.execute(
+                            f"SELECT rowid, * FROM nodes WHERE rowid IN ({placeholders})",
+                            chunk,
+                        ):
+                            by_rowid[int(row["rowid"])] = row
+                    return [
+                        (_node_from_row(by_rowid[rowid]), score)
+                        for rowid, _, score in winners
+                        if rowid in by_rowid
+                    ]
         rows = self._search_content_rows(query, projection="n.*", level=level, scope=scope, limit=limit)
         return [(_node_from_row(row), float(row["score"])) for row in rows]
 
@@ -6619,6 +6805,20 @@ class MemoryStore:
     ) -> list[tuple[str, float]]:
         """Discover lexical identities and ranks without materializing bodies."""
 
+        if (
+            level is None
+            and pending_encoder is None
+            and isinstance(limit, int)
+            and 0 <= limit <= sys.maxsize
+        ):
+            if limit == 0:
+                return []
+            fts_query = _fts_query(query)
+            if not fts_query:
+                return []
+            winners = self._search_content_fast(fts_query, scope=scope, limit=limit)
+            if winners is not None:
+                return [(node_id, score) for _, node_id, score in winners]
         rows = self._search_content_rows(query, projection="n.id", level=level, scope=scope,
                                          limit=limit, pending_encoder=pending_encoder)
         return [(str(row["id"]), float(row["score"])) for row in rows]
@@ -6887,6 +7087,55 @@ class MemoryStore:
                 winners[scope] = [(str(node_id), -score) for score, _, _, node_id in group[:limit]]
         return winners
 
+    def _search_content_fast(
+        self,
+        fts_query: str,
+        *,
+        scope: str | None,
+        limit: int,
+    ) -> list[tuple[int, str, float]] | None:
+        meta = self._get_active_node_meta()
+        if meta is None:
+            return None
+        if scope is not None and not meta.has_scope(scope):
+            return []
+        self._conn.create_function(
+            "_lm_fts_ok", 1, meta.rowid_predicate(None if scope is None else (scope,)),
+        )
+        with closing(self._conn.cursor()) as cursor:
+            cursor.row_factory = None
+            rows = cursor.execute(
+                "SELECT rowid, bm25(nodes_fts) FROM nodes_fts"
+                " WHERE nodes_fts MATCH ? AND _lm_fts_ok(rowid)",
+                (fts_query,),
+            ).fetchall()
+        by_rowid = meta.by_rowid
+        cap = limit + 1
+        group: list[tuple[float, float, float, str, int]] = []
+        cutoff = float("inf")
+        try:
+            for rowid, score in rows:
+                if score > cutoff:
+                    continue
+                node_id, _, confidence, usefulness = by_rowid[rowid]
+                if len(group) < cap:
+                    heappush(group, (-score, confidence, usefulness, node_id, rowid))
+                    if len(group) == cap:
+                        cutoff = -group[0][0]
+                elif score <= cutoff:
+                    item = (-score, confidence, usefulness, node_id, rowid)
+                    if item > group[0]:
+                        heapreplace(group, item)
+                        cutoff = -group[0][0]
+                elif score != score:
+                    heappushpop(group, (-score, confidence, usefulness, node_id, rowid))
+            group.sort(reverse=True)
+            if any(left[:3] == right[:3] for left, right in pairwise(group)):
+                return None
+        except TypeError:
+            return None
+        return [(rowid, str(node_id), -neg_score) for neg_score, _, _, node_id, rowid in group[:limit]]
+
     def _search_content_rows(
         self,
         query: str,
@@ -7008,7 +7257,6 @@ class MemoryStore:
         keys); rowids attribute each token instance back to its input.
         """
 
-        meta_sync = self._begin_active_meta_sync(allow_read_snapshot=True)
         if not self._fts_term_tokenizer_ready:
             for statement in _FTS_TERM_TOKENIZER_SQL:
                 self._conn.execute(statement)
@@ -7024,7 +7272,6 @@ class MemoryStore:
                 "SELECT doc, term FROM temp.fts_term_tokenizer_instances"
             ):
                 instances.setdefault(int(row["doc"]), []).append(str(row["term"]))
-        self._finish_active_meta_sync(meta_sync, allow_read_snapshot=True)
         folded: dict[str, str | None] = {}
         for index, term in enumerate(terms):
             tokens = instances.get(index, [])
@@ -7117,24 +7364,15 @@ class MemoryStore:
         values is the row's recorded ``dimensions``, which
         :meth:`chunk_embedding_dimensions` reports for the same filters.
 
-        Rows arrive grouped by node and ordered by ``chunk_index`` within a
-        node, so a consumer can max-pool a node's chunks in one pass without
-        sorting. That is a promise of the ``ORDER BY``, not of a query plan:
-        the scoped form pays a temp b-tree for it (~3 ms of the scan below),
-        which is worth not having the grouping silently break the day the
-        planner picks a different join order. Liveness still comes from the
-        join to ``nodes``: soft deletion drops derived embeddings atomically,
-        and filtering ``n.decayed = 0`` remains defense-in-depth for direct SQL
-        updates or unpurged historical rows.
-
-        Measured on an on-disk 12840-node / 44940-chunk database (65.8 MB of
-        vectors, against 134.6 MB of JSON for the same corpus today): ~44 ms to
-        scan every chunk, ~75 ms to go from cold to one ``(44940, 384)`` float32
-        matrix via ``np.frombuffer(b"".join(views), dtype=CHUNK_EMBEDDING_DTYPE)``,
-        and ~1.2 ms for the cosine matmul after that. Most of the scan is the
-        irreducible cost of pulling 45k rows through the Python sqlite3 driver —
-        an unjoined ``SELECT`` over the same rows is ~24 ms — so a consumer that
-        wants this cheaper should cache the matrix, not micro-tune the query.
+        Rows arrive grouped by node and ordered by ``(node_id ASC, chunk_index ASC)``,
+        so a consumer can max-pool a node's chunks in one pass without sorting.
+        Scoped live scans drive off ``idx_nodes_active_scope_source(scope, id, ...)``
+        (or ``idx_nodes_active_level_source(level, scope, id, ...)``) in ``n.id ASC``
+        order and probe ``UNIQUE(node_id, chunk_index)`` per node, streaming without
+        a temp B-tree while guaranteeing per-node ``chunk_index`` order. Liveness
+        still comes from the join to ``nodes``: soft deletion drops derived
+        embeddings atomically, and filtering ``n.decayed = 0`` remains
+        defense-in-depth for direct SQL updates or unpurged historical rows.
 
         ``include_identity`` appends the immutable chunk row id. A max-pool
         winner can then resolve its source address even if the node's chunks
@@ -7153,9 +7391,18 @@ class MemoryStore:
         if not self._chunk_table_present():
             return
 
+        stream_by_node_id = (not include_decayed) and (scope is not None)
         clauses = ["n.decayed = 0"] if not include_decayed else []
         if current_source_version:
-            clauses.extend(["n.content_fingerprint != ''", "c.content_fingerprint = n.content_fingerprint"])
+            # Unary + keeps SQLite probing UNIQUE(node_id, chunk_index) in chunk_index
+            # order instead of idx_chunk_source_space, avoiding a temp B-tree sort over
+            # float32 embedding blobs on scoped scans.
+            fp_match = (
+                "+c.content_fingerprint = n.content_fingerprint"
+                if stream_by_node_id
+                else "c.content_fingerprint = n.content_fingerprint"
+            )
+            clauses.extend(["n.content_fingerprint != ''", fp_match])
         params: list[Any] = []
         if level is not None:
             self._validate_level(level)
@@ -7178,6 +7425,11 @@ class MemoryStore:
             if include_encoder:
                 encoder_column = ", c.encoder_id" if has_encoder else ", NULL"
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        order_by = (
+            "ORDER BY n.id ASC"
+            if stream_by_node_id
+            else "ORDER BY c.node_id ASC, c.chunk_index ASC"
+        )
         cursor.execute(
             f"""
             SELECT c.node_id, c.chunk_index, c.embedding{', c.id' if include_identity else ''}{encoder_column}
@@ -7185,17 +7437,51 @@ class MemoryStore:
             FROM {CHUNK_EMBEDDING_TABLE} c
             JOIN nodes n ON n.id = c.node_id
             {where}
-            ORDER BY c.node_id ASC, c.chunk_index ASC
+            {order_by}
             """,
             params,
         )
+        if not stream_by_node_id:
+            while True:
+                batch = cursor.fetchmany(1024)
+                if not batch:
+                    return
+                for row in batch:
+                    item = (str(row[0]), int(row[1]), memoryview(row[2]))
+                    yield (*item, *row[3:])
+            return
+
+        pending_node: str | None = None
+        pending_rows: list[tuple[Any, ...]] = []
+        prev_chunk_idx = -1
+        sorted_within_node = True
         while True:
             batch = cursor.fetchmany(1024)
             if not batch:
-                return
+                break
             for row in batch:
-                item = (str(row[0]), int(row[1]), memoryview(row[2]))
-                yield (*item, *row[3:])
+                node_id = str(row[0])
+                chunk_index = int(row[1])
+                item = (node_id, chunk_index, memoryview(row[2]), *row[3:])
+                if node_id != pending_node:
+                    if pending_rows:
+                        if not sorted_within_node:
+                            pending_rows.sort(key=lambda r: r[1])
+                        yield from pending_rows
+                        pending_rows.clear()
+                    pending_node = node_id
+                    prev_chunk_idx = chunk_index
+                    sorted_within_node = True
+                    pending_rows.append(item)
+                else:
+                    if chunk_index < prev_chunk_idx:
+                        sorted_within_node = False
+                    prev_chunk_idx = chunk_index
+                    pending_rows.append(item)
+        if pending_rows:
+            if not sorted_within_node:
+                pending_rows.sort(key=lambda r: r[1])
+            yield from pending_rows
 
     def get_chunk_passages(self, chunk_ids: Sequence[str]) -> dict[str, SourcePassage]:
         """Resolve selected row identities without reading vectors or node text.
@@ -7511,7 +7797,7 @@ class MemoryStore:
             WHERE c.encoder_id IS NULL AND c.dimensions = ? AND length(c.embedding) = ?
               AND n.decayed = 0 AND c.content_fingerprint = n.content_fingerprint
               {scope_clause}
-            ORDER BY n.scope, n.level, n.id
+            ORDER BY n.scope, n.id
             """,
             (*params, scope) if scope is not None else params,
         )
@@ -10620,6 +10906,35 @@ class MemoryStore:
         """Source questions available for bounded cross-space candidate discovery."""
         if not self._anchor_tables_present():
             return
+        if scopes is not None and not scopes:
+            return
+        if (
+            scopes is not None
+            and encoder_id is not None
+            and self._anchor_has_encoder()
+            and self.has_covering_anchor_layout_index()
+            and 3 * (len(scopes) + 1) <= self._variable_batch_size()
+        ):
+            scope_tuple = tuple(scopes)
+            placeholders = ",".join("?" for _ in scope_tuple)
+            sql = (
+                f"SELECT id, query FROM {QUERY_ANCHOR_TABLE}"
+                f" WHERE decayed = 0 AND scope IN ({placeholders}) AND encoder_id IS NULL"
+                f" UNION ALL "
+                f"SELECT id, query FROM {QUERY_ANCHOR_TABLE}"
+                f" WHERE decayed = 0 AND scope IN ({placeholders}) AND encoder_id < ?"
+                f" UNION ALL "
+                f"SELECT id, query FROM {QUERY_ANCHOR_TABLE}"
+                f" WHERE decayed = 0 AND scope IN ({placeholders}) AND encoder_id > ?"
+            )
+            params: tuple[Any, ...] = (
+                *scope_tuple,
+                *scope_tuple, encoder_id,
+                *scope_tuple, encoder_id,
+            )
+            for anchor_id, text in self._conn.execute(sql, params):
+                yield anchor_id, text
+            return
         condition, params = self._anchor_space_filter((encoder_id, False))
         if scopes is not None:
             condition += f" AND scope IN ({','.join('?' for _ in scopes)})"
@@ -10640,25 +10955,65 @@ class MemoryStore:
         """Live anchors needing an embedding in ``encoder_id``, as ``(id, query)``."""
         if not encoder_id or limit <= 0 or not self._anchor_tables_present() or not self._anchor_has_encoder():
             return []
-        clauses = ["decayed = 0", "encoder_id IS NOT ?"]
-        params: list[Any] = [str(encoder_id)]
+        enc = str(encoder_id)
+        scope_list: list[str] | None = None
         if scopes is not None:
             scope_list = [normalize_scope(scope) for scope in scopes]
             if not scope_list:
                 return []
+        has_covering = self.has_covering_anchor_layout_index()
+        use_union = (
+            scope_list is not None
+            and has_covering
+            and 3 * (len(scope_list) + 2) + 1 <= self._variable_batch_size()
+        )
+        if use_union:
+            assert scope_list is not None
             placeholders = ",".join("?" for _ in scope_list)
-            clauses.append(f"scope IN ({placeholders})")
-            params.extend(scope_list)
+            scope_tuple = tuple(scope_list)
 
-        def fetch(extra: str, extra_params: tuple[Any, ...], remaining: int) -> list[tuple[str, str]]:
-            where = " AND ".join((*clauses, extra)) if extra else " AND ".join(clauses)
-            return [
-                (str(row[0]), str(row[1]))
-                for row in self._conn.execute(
-                    f"SELECT id, query FROM {QUERY_ANCHOR_TABLE} WHERE {where} ORDER BY id ASC LIMIT ?",
-                    (*params, *extra_params, remaining),
+            def fetch(extra: str, extra_params: tuple[Any, ...], remaining: int) -> list[tuple[str, str]]:
+                extra_sql = f" AND {extra}" if extra else ""
+                sql = (
+                    f"SELECT id, query FROM ("
+                    f"  SELECT id, query FROM {QUERY_ANCHOR_TABLE}"
+                    f"  WHERE decayed = 0 AND scope IN ({placeholders}) AND encoder_id IS NULL{extra_sql}"
+                    f"  UNION ALL"
+                    f"  SELECT id, query FROM {QUERY_ANCHOR_TABLE}"
+                    f"  WHERE decayed = 0 AND scope IN ({placeholders}) AND encoder_id < ?{extra_sql}"
+                    f"  UNION ALL"
+                    f"  SELECT id, query FROM {QUERY_ANCHOR_TABLE}"
+                    f"  WHERE decayed = 0 AND scope IN ({placeholders}) AND encoder_id > ?{extra_sql}"
+                    f") ORDER BY id ASC LIMIT ?"
                 )
-            ]
+                qparams = (
+                    *scope_tuple, *extra_params,
+                    *scope_tuple, enc, *extra_params,
+                    *scope_tuple, enc, *extra_params,
+                    remaining,
+                )
+                return [
+                    (str(row[0]), str(row[1]))
+                    for row in self._conn.execute(sql, qparams)
+                ]
+        else:
+            clauses = ["decayed = 0", "encoder_id IS NOT ?"]
+            params: list[Any] = [enc]
+            if scope_list is not None:
+                placeholders = ",".join("?" for _ in scope_list)
+                clauses.append(f"scope IN ({placeholders})")
+                params.extend(scope_list)
+            index_hint = " INDEXED BY idx_query_anchors_scope_active" if has_covering else ""
+
+            def fetch(extra: str, extra_params: tuple[Any, ...], remaining: int) -> list[tuple[str, str]]:
+                where = " AND ".join((*clauses, extra)) if extra else " AND ".join(clauses)
+                return [
+                    (str(row[0]), str(row[1]))
+                    for row in self._conn.execute(
+                        f"SELECT id, query FROM {QUERY_ANCHOR_TABLE}{index_hint} WHERE {where} ORDER BY id ASC LIMIT ?",
+                        (*params, *extra_params, remaining),
+                    )
+                ]
 
         if after is None:
             return fetch("", (), int(limit))
@@ -10752,6 +11107,17 @@ class MemoryStore:
                         )
                     )
         return updated
+
+    def has_covering_anchor_layout_index(self) -> bool:
+        """True when ``idx_query_anchors_scope_active`` covers ``(scope, encoder_id, dimensions, id)``."""
+        if self._covering_anchor_layout_index_cache is not None:
+            return self._covering_anchor_layout_index_cache
+        row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_query_anchors_scope_active'"
+        ).fetchone()
+        present = row is not None and "dimensions" in str(row[0] or "") and "id" in str(row[0] or "")
+        self._covering_anchor_layout_index_cache = present
+        return present
 
     def query_anchor_vector_layout(
         self,
@@ -11073,6 +11439,39 @@ class MemoryStore:
         ).fetchall()
         return [str(row["target_id"]) for row in rows]
 
+    def _ensure_index_sql(self, name: str, sql: str) -> None:
+        row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+            (name,),
+        ).fetchone()
+        if row is not None and row[0] == sql:
+            return
+        if row is not None:
+            self._conn.execute(f"DROP INDEX IF EXISTS {name}")
+        self._conn.execute(sql)
+
+    def _initialize_read_cache_revisions(self) -> None:
+        """Install domain-revision counters and triggers for read caches."""
+        expected = {sql.split()[2]: sql for sql in _READ_CACHE_REVISION_TRIGGERS}
+        placeholders = ",".join("?" for _ in expected)
+        with self.transaction(immediate=True):
+            for key in _READ_CACHE_REVISION_KEYS:
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO metadata (key, value) VALUES (?, '0')",
+                    (key,),
+                )
+            actual = dict(
+                self._conn.execute(
+                    f"SELECT name, sql FROM sqlite_master "
+                    f"WHERE type = 'trigger' AND name IN ({placeholders})",
+                    tuple(expected),
+                ).fetchall()
+            )
+            for name, sql in expected.items():
+                if actual.get(name) != sql:
+                    self._conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+                    self._conn.execute(sql)
+
     def _sync_chunk_triggers(self) -> None:
         """Install or refresh chunk revision triggers without bumping counters."""
 
@@ -11391,12 +11790,9 @@ class MemoryStore:
                     ON nodes(scope, content)
                     WHERE level IN ('concept', 'schema') AND decayed = 0;
 
-                -- Source identities cover pending-chunk discovery for broad,
-                -- scope-only and level-only reads. The scope-leading index
-                -- also drives active chunk scans without reading node bodies.
-                CREATE INDEX IF NOT EXISTS idx_nodes_active_scope_source
-                    ON nodes(scope, level, id, content_fingerprint)
-                    WHERE decayed = 0;
+                CREATE INDEX IF NOT EXISTS idx_nodes_concepts_level_id
+                    ON nodes(level, id)
+                    WHERE level IN ('concept', 'schema');
 
                 CREATE INDEX IF NOT EXISTS idx_nodes_active_level_source
                     ON nodes(level, scope, id, content_fingerprint)
@@ -11467,6 +11863,7 @@ class MemoryStore:
                     ON recall_events(scope, task_pattern, created_at DESC);
                 """
             )
+            self._ensure_index_sql("idx_nodes_active_scope_source", _ACTIVE_SCOPE_SOURCE_INDEX_SQL)
             self._conn.execute(
                 f"""CREATE INDEX IF NOT EXISTS idx_connections_duplicate_target
                     ON connections(target_id, type)
@@ -11474,6 +11871,7 @@ class MemoryStore:
             )
             self._ensure_recall_event_indexes()
             self._initialize_chunk_revisions()
+            self._initialize_read_cache_revisions()
             # Query anchors (v7). Same script the pre-v7 migration runs, so a
             # fresh database and a migrated one end up with identical objects.
             self._conn.executescript(_QUERY_ANCHOR_SCHEMA_SQL)
@@ -11481,6 +11879,10 @@ class MemoryStore:
                 if not self._anchor_has_encoder():
                     self._conn.execute("ALTER TABLE query_anchors ADD COLUMN encoder_id TEXT")
                     self._conn.execute("DROP TRIGGER IF EXISTS query_anchor_corpus_update")
+                self._ensure_index_sql(
+                    "idx_query_anchors_scope_active", _QUERY_ANCHOR_SCOPE_ACTIVE_INDEX_SQL
+                )
+                self._covering_anchor_layout_index_cache = True
                 self._conn.execute(
                     "INSERT OR IGNORE INTO metadata (key, value) VALUES ('query_anchor_revision', '0')"
                 )

@@ -47,7 +47,7 @@ class ObservedConnection(sqlite3.Connection):
         if "GROUP BY m.node_id, m.recall_event_id" in sql:
             self.grouped = self.cursor(factory=GroupedCursor)
             return self.grouped.execute(sql, parameters)
-        if "SELECT scope, fingerprint, id FROM query_anchors" in sql:
+        if "SELECT scope, fingerprint FROM query_anchors" in sql:
             assert self.grouped.closed and self.grouped.exhausted
             self.anchor_reads += 1
             if self.before_anchors is not None:
@@ -173,8 +173,8 @@ def test_string_subclasses_and_custom_values_are_not_hashed(monkeypatch, custom)
         seed(conn)
 
         def row_factory(cursor, row):
-            if len(row) == 6 and row[4] is not None:
-                return (*row[:4], value, row[5])
+            if len(row) == 3 and row[1] is not None:
+                return (row[0], value, row[2])
             return row
 
         conn.row_factory = row_factory

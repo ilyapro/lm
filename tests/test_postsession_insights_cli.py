@@ -212,10 +212,11 @@ def test_helper_and_cli_reject_unsupported_database_without_writes(
         path.write_bytes(b"not SQLite" if kind == "invalid" else b"")
     else:
         with closing(sqlite3.connect(path)) as conn, conn:
-            conn.execute(
-                "DROP TABLE nodes_fts" if kind == "missing_fts"
-                else "ALTER TABLE nodes DROP COLUMN confidence"
-            )
+            if kind == "missing_fts":
+                conn.execute("DROP TABLE nodes_fts")
+            else:
+                conn.execute("DROP TRIGGER IF EXISTS active_node_meta_update")
+                conn.execute("ALTER TABLE nodes DROP COLUMN confidence")
     before = path.read_bytes()
     connections = _capture_readers(monkeypatch)
     with pytest.raises(sqlite3.DatabaseError):

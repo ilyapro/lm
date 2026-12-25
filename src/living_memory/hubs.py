@@ -76,7 +76,16 @@ _EVENTS = "recall_events"
 _REVISION_TABLES = (_MARKS, _LEDGER, _EXPLICIT, _ANCHORS)
 # Shared by the full recount and appended-row lift. Lookup ledger rows stay in
 # the history and cache revision, but do not count as positive evidence.
-_LIFTING_CREDITS = ((_LEDGER, "c.basis = 'grounded'"), (_EXPLICIT, "1 = 1"))
+_LIFTING_CREDITS = (
+    (_EXPLICIT, "1 = 1", "idx_recall_explicit_credit_node_time"),
+    (_LEDGER, "c.basis = 'grounded'", "idx_recall_credit_ledger_node_time"),
+)
+_USED_MARKS_INDEX = "idx_recall_feedback_marks_used_node_time"
+_HUB_INDEXES = (
+    _USED_MARKS_INDEX,
+    "idx_recall_explicit_credit_node_time",
+    "idx_recall_credit_ledger_node_time",
+)
 
 
 def hub_suppression_factor() -> float | None:
@@ -121,12 +130,31 @@ class HubCount:
     hub: bool
 
 
+def _present_objects(conn: sqlite3.Connection) -> tuple[set[str], set[str]]:
+    tables: set[str] = set()
+    indexes: set[str] = set()
+    for obj_type, name in conn.execute(
+        "SELECT type, name FROM sqlite_master"
+        " WHERE (type = 'table' AND name IN (?, ?, ?, ?, ?))"
+        "    OR (type = 'index' AND name IN (?, ?, ?))",
+        (_MARKS, _LEDGER, _EXPLICIT, _ANCHORS, _EVENTS, *_HUB_INDEXES),
+    ).fetchall():
+        if obj_type == "table":
+            tables.add(str(name))
+        else:
+            indexes.add(str(name))
+    return tables, indexes
+
+
 def _present(conn: sqlite3.Connection) -> set[str]:
-    rows = conn.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?, ?, ?, ?)",
-        (_MARKS, _LEDGER, _EXPLICIT, _ANCHORS, _EVENTS),
-    ).fetchall()
-    return {str(row[0]) for row in rows}
+    return _present_objects(conn)[0]
+
+
+def _variable_limit(conn: sqlite3.Connection) -> int:
+    try:
+        return max(1, min(999, conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)))
+    except (AttributeError, sqlite3.Error):
+        return 999
 
 
 def _before_clause(column: str, before: str | None) -> tuple[str, tuple[Any, ...]]:
@@ -159,17 +187,19 @@ def _hub_counts(
 ) -> list[HubCount]:
     """Share evidence and policy; finalize only the consumer's selected nodes."""
 
-    present = _present(conn)
+    present, indexes = _present_objects(conn)
     if _MARKS not in present:
         return []
+
+    strings: dict[str, str] = {}
+    intern = strings.setdefault
 
     def shared_rows(cursor: sqlite3.Cursor) -> list[tuple[Any, ...]]:
         # Share raw text only within this read; finish the statement before
         # observing anchors so a WAL reader does not retain its older snapshot.
-        strings: dict[str, str] = {}
         try:
             return [
-                tuple(strings.setdefault(value, value) if type(value) is str else value
+                tuple(intern(value, value) if type(value) is str else value
                       for value in row)
                 for row in cursor
             ]
@@ -177,60 +207,95 @@ def _hub_counts(
             cursor.close()
 
     clause, params = _before_clause("m.marked_at", before)
-    if _EVENTS in present:
-        rows = shared_rows(conn.execute(
-            f"""
-            SELECT m.node_id, m.recall_event_id, MIN(m.marked_at), COUNT(*),
-                   e.query, e.scope
-            FROM {_MARKS} m LEFT JOIN {_EVENTS} e ON e.id = m.recall_event_id
-            WHERE m.accepted = 1 AND m.mark = 'irrelevant'{clause}
-            GROUP BY m.node_id, m.recall_event_id
-            """,
-            params,
-        ))
-    else:
-        rows = [
-            (node_id, event_id, marked_at, count, None, None)
-            for node_id, event_id, marked_at, count in shared_rows(conn.execute(
-                f"""
-                SELECT m.node_id, m.recall_event_id, MIN(m.marked_at), COUNT(*)
-                FROM {_MARKS} m
-                WHERE m.accepted = 1 AND m.mark = 'irrelevant'{clause}
-                GROUP BY m.node_id, m.recall_event_id
-                """,
-                params,
-            ))
-        ]
+    rows = shared_rows(conn.execute(
+        f"""
+        SELECT m.node_id, m.recall_event_id, MIN(m.marked_at), COUNT(*)
+        FROM {_MARKS} m
+        WHERE m.accepted = 1 AND m.mark = 'irrelevant'{clause}
+        GROUP BY m.node_id, m.recall_event_id
+        """,
+        params,
+    ))
     if not rows:
         return []
 
-    exact_anchors = (
-        {
-            (scope, fingerprint): f"anchor:{anchor_id}"
-            for scope, fingerprint, anchor_id in conn.execute(
-                f"SELECT scope, fingerprint, id FROM {_ANCHORS}"
-            )
-        }
-        if _ANCHORS in present and _EVENTS in present
-        else {}
-    )
-    anchor_by_event: dict[str, tuple[str, str | None]] = {}
+    var_limit = _variable_limit(conn)
+    event_meta: dict[str, tuple[Any, str | None]] = {}
+    if _EVENTS in present:
+        raw_event_ids = list(dict.fromkeys(event_id for _, event_id, _, _ in rows))
+        if len(raw_event_ids) <= 256:
+            for offset in range(0, len(raw_event_ids), var_limit):
+                batch = raw_event_ids[offset : offset + var_limit]
+                placeholders = ",".join("?" for _ in batch)
+                cur = conn.execute(
+                    f"SELECT id, query, scope FROM {_EVENTS} WHERE id IN ({placeholders})",
+                    batch,
+                )
+                try:
+                    for eid, query, scope in cur:
+                        if query is not None:
+                            s_eid = intern(eid, eid) if type(eid) is str else str(eid)
+                            s_query = intern(query, query) if type(query) is str else query
+                            s_scope = (
+                                None
+                                if scope is None
+                                else (intern(scope, scope) if type(scope) is str else str(scope))
+                            )
+                            event_meta[s_eid] = (s_query, s_scope)
+                finally:
+                    cur.close()
+        else:
+            raw_event_set = set(raw_event_ids)
+            cur = conn.execute(f"SELECT id, query, scope FROM {_EVENTS}")
+            try:
+                for eid, query, scope in cur:
+                    if eid in raw_event_set and query is not None:
+                        s_eid = intern(eid, eid) if type(eid) is str else str(eid)
+                        s_query = intern(query, query) if type(query) is str else query
+                        s_scope = (
+                            None
+                            if scope is None
+                            else (intern(scope, scope) if type(scope) is str else str(scope))
+                        )
+                        event_meta[s_eid] = (s_query, s_scope)
+            finally:
+                cur.close()
 
+    exact_anchors: set[tuple[str, str]] = set()
+    if _ANCHORS in present and _EVENTS in present:
+        cur = conn.execute(f"SELECT scope, fingerprint FROM {_ANCHORS}")
+        try:
+            for scope, fingerprint in cur:
+                s_scope = intern(scope, scope) if type(scope) is str else str(scope)
+                exact_anchors.add((s_scope, str(fingerprint)))
+        finally:
+            cur.close()
+
+    anchor_by_event: dict[str, tuple[str, str | None]] = {}
     anchors: dict[str, set[str]] = {}
     queries: dict[str, set[str]] = {}
     marks: dict[str, int] = {}
     first: dict[str, str] = {}
-    for node_id, event_id, marked_at, count, query, scope in rows:
+    for node_id, event_id, marked_at, count in rows:
         node_id = str(node_id)
         event_id = str(event_id)
-        if query is None:
-            raw_key, exact = f"event:{event_id}", None
-        elif event_id in anchor_by_event:
-            raw_key, exact = anchor_by_event[event_id]
+        cached = anchor_by_event.get(event_id)
+        if cached is not None:
+            raw_key, exact = cached
         else:
-            anchor_scope = normalize_scope(scope or "global")
-            raw_key = f"query:{anchor_scope}\n{' '.join(str(query).split())}"
-            exact = exact_anchors.get((anchor_scope, recall_fingerprint(query, anchor_scope)))
+            ev = event_meta.get(event_id)
+            if ev is None:
+                raw_key, exact = f"event:{event_id}", None
+            else:
+                query, scope = ev
+                anchor_scope = normalize_scope(scope or "global")
+                raw_key = f"query:{anchor_scope}\n{' '.join(str(query).split())}"
+                fp = recall_fingerprint(query, anchor_scope)
+                exact = (
+                    f"anchor:{anchor_scope}\n{fp}"
+                    if (anchor_scope, fp) in exact_anchors
+                    else None
+                )
             anchor_by_event[event_id] = (raw_key, exact)
         anchor_key = exact or raw_key
         anchors.setdefault(node_id, set()).add(anchor_key)
@@ -240,40 +305,131 @@ def _hub_counts(
         if node_id not in first or stamp < first[node_id]:
             first[node_id] = stamp
 
+    threshold = max(1, int(min_queries))
     used: dict[str, int] = {}
-    clause, params = _before_clause("marked_at", before)
-    for node_id, count in conn.execute(
-        f"""
-        SELECT node_id, COUNT(*) FROM {_MARKS}
-        WHERE accepted = 1 AND mark = 'used'{clause} GROUP BY node_id
-        """,
-        params,
-    ):
-        used[str(node_id)] = int(count)
-
-    credits: dict[str, int] = {}
-    clause, params = _before_clause("c.credited_at", before)
-    first_clause, first_params = _before_clause("marked_at", before)
-    for table, predicate in _LIFTING_CREDITS:
-        if table not in present:
-            continue
+    if hubs_only:
+        candidates = [nid for nid, aset in anchors.items() if len(aset) >= threshold]
+        if candidates:
+            if _USED_MARKS_INDEX in indexes:
+                u_clause, u_params = _before_clause("m.marked_at", before)
+                step = min(400, max(1, var_limit - len(u_params)))
+                for offset in range(0, len(candidates), step):
+                    batch = candidates[offset : offset + step]
+                    values = ",".join("(?)" for _ in batch)
+                    for (nid,) in conn.execute(
+                        f"WITH cands(node_id) AS (VALUES {values})"
+                        f" SELECT c.node_id FROM cands c"
+                        f" WHERE EXISTS ("
+                        f"   SELECT 1 FROM {_MARKS} m"
+                        f"   WHERE m.node_id = c.node_id AND m.accepted = 1 AND m.mark = 'used'{u_clause}"
+                        f" )",
+                        (*batch, *u_params),
+                    ):
+                        used[str(nid)] = 1
+            else:
+                u_clause, u_params = _before_clause("marked_at", before)
+                cand_set = set(candidates)
+                for (nid,) in conn.execute(
+                    f"SELECT node_id FROM {_MARKS}"
+                    f" WHERE accepted = 1 AND mark = 'used'{u_clause}",
+                    u_params,
+                ):
+                    s_nid = str(nid)
+                    if s_nid in cand_set:
+                        used[s_nid] = 1
+    else:
+        u_clause, u_params = _before_clause("marked_at", before)
         for node_id, count in conn.execute(
             f"""
-            WITH first AS (
-                SELECT node_id, MIN(marked_at) AS first_at FROM {_MARKS}
-                WHERE accepted = 1 AND mark = 'irrelevant'{first_clause}
-                GROUP BY node_id
-            )
-            SELECT c.node_id, COUNT(*) FROM {table} c
-            JOIN first f ON f.node_id = c.node_id
-            WHERE c.credited_at >= f.first_at AND {predicate}{clause}
-            GROUP BY c.node_id
+            SELECT node_id, COUNT(*) FROM {_MARKS}
+            WHERE accepted = 1 AND mark = 'used'{u_clause} GROUP BY node_id
             """,
-            first_params + params,
+            u_params,
         ):
-            credits[str(node_id)] = credits.get(str(node_id), 0) + int(count)
+            used[str(node_id)] = int(count)
 
-    threshold = max(1, int(min_queries))
+    credits: dict[str, int] = {}
+    c_clause, c_params = _before_clause("c.credited_at", before)
+    pair_step = min(400, max(1, (var_limit - len(c_params)) // 2))
+    if hubs_only:
+        credit_candidates = [
+            (nid, first[nid])
+            for nid in anchors
+            if len(anchors[nid]) >= threshold and not used.get(nid)
+        ]
+        for table, predicate, index_name in _LIFTING_CREDITS:
+            if table not in present or not credit_candidates:
+                continue
+            if index_name in indexes:
+                lifted_ids: set[str] = set()
+                for offset in range(0, len(credit_candidates), pair_step):
+                    batch = credit_candidates[offset : offset + pair_step]
+                    values = ",".join("(?,?)" for _ in batch)
+                    flat = [item for pair in batch for item in pair]
+                    for (nid,) in conn.execute(
+                        f"WITH first(node_id, first_at) AS (VALUES {values})"
+                        f" SELECT f.node_id FROM first f"
+                        f" WHERE EXISTS ("
+                        f"   SELECT 1 FROM {table} c"
+                        f"   WHERE c.node_id = f.node_id AND c.credited_at >= f.first_at"
+                        f"     AND {predicate}{c_clause}"
+                        f" )",
+                        (*flat, *c_params),
+                    ):
+                        s_nid = str(nid)
+                        credits[s_nid] = 1
+                        lifted_ids.add(s_nid)
+                if lifted_ids:
+                    credit_candidates = [
+                        pair for pair in credit_candidates if pair[0] not in lifted_ids
+                    ]
+            else:
+                cand_first = dict(credit_candidates)
+                for nid, credited_at in conn.execute(
+                    f"SELECT c.node_id, c.credited_at FROM {table} c"
+                    f" WHERE {predicate}{c_clause}",
+                    c_params,
+                ):
+                    s_nid = str(nid)
+                    first_at = cand_first.get(s_nid)
+                    if first_at is not None and str(credited_at) >= first_at:
+                        credits[s_nid] = 1
+                credit_candidates = [
+                    pair for pair in credit_candidates if not credits.get(pair[0])
+                ]
+    else:
+        all_pairs = list(first.items())
+        for table, predicate, index_name in _LIFTING_CREDITS:
+            if table not in present:
+                continue
+            if index_name in indexes:
+                for offset in range(0, len(all_pairs), pair_step):
+                    batch = all_pairs[offset : offset + pair_step]
+                    values = ",".join("(?,?)" for _ in batch)
+                    flat = [item for pair in batch for item in pair]
+                    for nid, count in conn.execute(
+                        f"WITH first(node_id, first_at) AS (VALUES {values})"
+                        f" SELECT f.node_id, ("
+                        f"   SELECT COUNT(*) FROM {table} c"
+                        f"   WHERE c.node_id = f.node_id AND c.credited_at >= f.first_at"
+                        f"     AND {predicate}{c_clause}"
+                        f" ) FROM first f",
+                        (*flat, *c_params),
+                    ):
+                        if count:
+                            s_nid = str(nid)
+                            credits[s_nid] = credits.get(s_nid, 0) + int(count)
+            else:
+                for nid, credited_at in conn.execute(
+                    f"SELECT c.node_id, c.credited_at FROM {table} c"
+                    f" WHERE {predicate}{c_clause}",
+                    c_params,
+                ):
+                    s_nid = str(nid)
+                    first_at = first.get(s_nid)
+                    if first_at is not None and str(credited_at) >= first_at:
+                        credits[s_nid] = credits.get(s_nid, 0) + 1
+
     result = []
     for node_id in anchors:
         hub = (
@@ -360,10 +516,12 @@ def _full(conn: sqlite3.Connection, min_queries: int, revision: tuple[Any, ...])
 
 
 def _new_irrelevant(conn: sqlite3.Connection, since: Any) -> bool:
+    # Unary + keeps SQLite seeking INTEGER PRIMARY KEY (rowid > ?) over only
+    # newly appended rows instead of scanning the full partial irrelevant index.
     row = conn.execute(
         f"""
         SELECT 1 FROM {_MARKS}
-        WHERE rowid > ? AND accepted = 1 AND mark = 'irrelevant' LIMIT 1
+        WHERE rowid > ? AND +accepted = 1 AND +mark = 'irrelevant' LIMIT 1
         """,
         (since or 0,),
     ).fetchone()
@@ -381,14 +539,14 @@ def _lift(conn: sqlite3.Connection, cache: _HubCache, revision: tuple[Any, ...])
     if new_marks is not None and new_marks != old_marks:
         for (node_id,) in conn.execute(
             f"""
-            SELECT DISTINCT node_id FROM {_MARKS}
-            WHERE rowid > ? AND accepted = 1 AND mark = 'used'
+            SELECT node_id FROM {_MARKS}
+            WHERE rowid > ? AND +accepted = 1 AND +mark = 'used'
             """,
             (old_marks or 0,),
         ):
             lifted.add(str(node_id))
-    for (table, predicate), old, new in zip(
-        _LIFTING_CREDITS, (old_ledger, old_explicit), (new_ledger, new_explicit)
+    for (table, predicate, _), old, new in zip(
+        _LIFTING_CREDITS, (old_explicit, old_ledger), (new_explicit, new_ledger)
     ):
         if new is None or new == old:
             continue

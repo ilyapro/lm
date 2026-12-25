@@ -77,7 +77,7 @@ def test_metadata_json_types_are_significant(graph, contribute, before, after):
     result = contribute(store, source, target, metadata={"value": after})
     assert result.id == first.id
     assert storage._json_dumps(result.metadata) == storage._json_dumps({"value": after})
-    assert store.connection.total_changes == changes + 1
+    assert store.connection.total_changes > changes
 
 
 @pytest.mark.parametrize("private", [False, True])

@@ -773,45 +773,66 @@ class _AnchorLayout(Sequence[tuple[str, str]]):
 
 
 def _detect_layout_order_mode(
-    layout: _AnchorLayout | Sequence[tuple[str, str]], rowids: Sequence[int],
+    layout: _AnchorLayout | Sequence[tuple[str, str]],
+    rowids: Sequence[int],
+    *,
+    prefer_scope_id: bool = False,
 ) -> str | None:
     n = len(layout)
     if n != len(rowids):
         return None
     if n <= 1:
-        return "scope_rowid"
+        return "scope_id" if prefer_scope_id else "scope_rowid"
+    scope_id_ok = True
     scope_rowid_ok = True
     rowid_ok = True
     if isinstance(layout, _AnchorLayout):
+        ids = layout.ids
         names = layout.scope_names
         codes = layout.scope_codes
         prev_scope = names[codes[0]]
+        prev_id = ids[0]
         prev_rowid = rowids[0]
         for idx in range(1, n):
             scope = names[codes[idx]]
+            anchor_id = ids[idx]
             rowid = rowids[idx]
+            if scope_id_ok and (scope, anchor_id) < (prev_scope, prev_id):
+                scope_id_ok = False
             if scope_rowid_ok and (scope, rowid) < (prev_scope, prev_rowid):
                 scope_rowid_ok = False
             if rowid_ok and rowid < prev_rowid:
                 rowid_ok = False
-            if not scope_rowid_ok and not rowid_ok:
+            if not scope_id_ok and not scope_rowid_ok and not rowid_ok:
                 return None
             prev_scope = scope
+            prev_id = anchor_id
             prev_rowid = rowid
     else:
-        prev_scope = layout[0][1]
+        prev_id, prev_scope = layout[0]
         prev_rowid = rowids[0]
-        for (_anchor_id, scope), rowid in zip(layout[1:], rowids[1:]):
+        for (anchor_id, scope), rowid in zip(layout[1:], rowids[1:]):
+            if scope_id_ok and (scope, anchor_id) < (prev_scope, prev_id):
+                scope_id_ok = False
             if scope_rowid_ok and (scope, rowid) < (prev_scope, prev_rowid):
                 scope_rowid_ok = False
             if rowid_ok and rowid < prev_rowid:
                 rowid_ok = False
-            if not scope_rowid_ok and not rowid_ok:
+            if not scope_id_ok and not scope_rowid_ok and not rowid_ok:
                 return None
             prev_scope = scope
+            prev_id = anchor_id
             prev_rowid = rowid
-    if scope_rowid_ok:
-        return "scope_rowid"
+    if prefer_scope_id:
+        if scope_id_ok:
+            return "scope_id"
+        if scope_rowid_ok:
+            return "scope_rowid"
+    else:
+        if scope_rowid_ok:
+            return "scope_rowid"
+        if scope_id_ok:
+            return "scope_id"
     return "rowid" if rowid_ok else None
 
 
@@ -821,7 +842,9 @@ def _merge_layout_rows(
     entering: Sequence[AnchorMutationRow],
     order_mode: str,
 ) -> tuple[_AnchorLayout, array]:
-    if order_mode == "scope_rowid":
+    if order_mode == "scope_id":
+        additions = sorted(entering, key=lambda row: (row.scope, row.anchor_id))
+    elif order_mode == "scope_rowid":
         additions = sorted(entering, key=lambda row: (row.scope, row.rowid))
     else:
         additions = sorted(entering, key=lambda row: row.rowid)
@@ -847,7 +870,20 @@ def _merge_layout_rows(
     j = 0
     n = len(old_ids)
     m = len(additions)
-    if order_mode == "scope_rowid":
+    if order_mode == "scope_id":
+        while i < n and j < m:
+            row = additions[j]
+            if (old_names[old_codes[i]], old_ids[i]) <= (row.scope, row.anchor_id):
+                merged_ids.append(old_ids[i])
+                merged_codes.append(old_codes[i])
+                merged_rowids.append(rowids[i])
+                i += 1
+            else:
+                merged_ids.append(row.anchor_id)
+                merged_codes.append(add_codes[j])
+                merged_rowids.append(row.rowid)
+                j += 1
+    elif order_mode == "scope_rowid":
         while i < n and j < m:
             row = additions[j]
             if (old_names[old_codes[i]], rowids[i]) <= (row.scope, row.rowid):
@@ -934,6 +970,11 @@ class _AnchorVectorCache:
                 raw_layout = self.store.query_anchor_vector_layout(
                     width, space=space, include_rowid=True,
                 )
+                prefer_scope_id = (
+                    bool(getattr(self.store, "has_covering_anchor_layout_index", lambda: False)())
+                    and space is not None
+                    and space[1]
+                )
                 if raw_layout and len(raw_layout[0]) == 3:
                     layout = _AnchorLayout.from_pairs(
                         (anchor_id, scope) for anchor_id, scope, _rowid in raw_layout
@@ -941,14 +982,20 @@ class _AnchorVectorCache:
                     rids = array("q", (int(rowid) for _anchor_id, _scope, rowid in raw_layout))
                     self.layouts[key] = layout
                     self.rowids[key] = rids
-                    self.order_modes[key] = _detect_layout_order_mode(layout, rids)
+                    self.order_modes[key] = _detect_layout_order_mode(
+                        layout, rids, prefer_scope_id=prefer_scope_id,
+                    )
                 else:
                     layout = _AnchorLayout.from_pairs(
                         (anchor_id, scope) for anchor_id, scope in raw_layout
                     )
                     self.layouts[key] = layout
                     self.rowids[key] = array("q")
-                    self.order_modes[key] = "scope_rowid" if not raw_layout else None
+                    self.order_modes[key] = (
+                        ("scope_id" if prefer_scope_id else "scope_rowid")
+                        if not raw_layout
+                        else None
+                    )
                 self.pending[key] = layout.unique_scopes()
             if corpus is None:
                 corpus = _PreparedAnchorVectors((), (), (), ())

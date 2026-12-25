@@ -1124,6 +1124,7 @@ def _record_explicit_marks(
                             useful=True,
                             signal=signal,
                             scope=event.scope,
+                            include_node=False,
                         )
         except Exception:
             _LOG.warning(

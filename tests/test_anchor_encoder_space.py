@@ -101,7 +101,9 @@ def test_first_historical_match_rescores_text_and_reuses_encoder_work(tmp_path, 
                 DROP TRIGGER anchor_text_delete;
                 DELETE FROM metadata WHERE key LIKE 'anchor_text_revision:%';
                 DROP TRIGGER query_anchor_corpus_update;
+                DROP INDEX idx_query_anchors_scope_active;
                 ALTER TABLE query_anchors DROP COLUMN encoder_id;
+                CREATE INDEX idx_query_anchors_scope_active ON query_anchors(scope) WHERE decayed = 0;
             """)
 
     open_store = ReadOnlyAuditStore.open_path if reader == "old-read-only" else MemoryStore

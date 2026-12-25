@@ -67,7 +67,9 @@ def test_read_only_contracts_never_write_anchors(tmp_path, mode):
                 DROP TRIGGER anchor_text_delete;
                 DELETE FROM metadata WHERE key LIKE 'anchor_text_revision:%';
                 DROP TRIGGER query_anchor_corpus_update;
+                DROP INDEX idx_query_anchors_scope_active;
                 ALTER TABLE query_anchors DROP COLUMN encoder_id;
+                CREATE INDEX idx_query_anchors_scope_active ON query_anchors(scope) WHERE decayed = 0;
             """)
         if mode == "read-only-borrowed":
             with ReadOnlyAuditStore.from_store(store) as reader:
