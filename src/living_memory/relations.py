@@ -26,6 +26,144 @@ CONTENT_REFERENCE_WEIGHT = 0.9
 DERIVED_FROM_WEIGHT = 0.6
 CLUSTER_MEMBERSHIP_WEIGHT = 0.2
 
+EDGE_KIND_OTHER = 0
+EDGE_KIND_DERIVED_FROM = 1
+EDGE_KIND_CONTENT_REFERENCE = 2
+EDGE_KIND_REJECTED_ALTERNATIVE = 3
+
+ConnectionMetaSummary = tuple[int, bool, bool, float | None]
+
+_EMPTY_META_SUMMARY: ConnectionMetaSummary = (EDGE_KIND_OTHER, False, False, None)
+_CLUSTER_META_SUMMARY: ConnectionMetaSummary = (EDGE_KIND_OTHER, False, False, CLUSTER_MEMBERSHIP_WEIGHT)
+_CO_ACCESS_META_SUMMARY: ConnectionMetaSummary = (EDGE_KIND_OTHER, False, False, 0.0)
+_CONN_META_SUMMARY_CACHE: dict[str, ConnectionMetaSummary] = {}
+_CONN_META_SUMMARY_CACHE_MAX = 8192
+
+
+def _is_canonical_uint(text: str) -> bool:
+    return bool(text) and text.isascii() and text.isdigit() and (len(text) == 1 or text[0] != "0")
+
+
+def summarize_connection_metadata(raw_metadata: Any) -> ConnectionMetaSummary:
+    """Extract the compact traversal/projection flags needed by recall graph walks.
+
+    Returns ``(kind_code, has_file_evidence, file_projection_forced, source_cap)``
+    without allocating full metadata dicts on the dominant ``co_access`` / ``cluster``
+    fast paths. Strict JSON validation is preserved so malformed JSON still raises
+    ``json.JSONDecodeError``.
+    """
+    if not raw_metadata or raw_metadata == "{}":
+        return _EMPTY_META_SUMMARY
+    if isinstance(raw_metadata, str):
+        cached = _CONN_META_SUMMARY_CACHE.get(raw_metadata)
+        if cached is not None:
+            return cached
+        if raw_metadata.startswith('{"basis":"cluster"'):
+            if raw_metadata == '{"basis":"cluster"}':
+                return _CLUSTER_META_SUMMARY
+            if (
+                raw_metadata.startswith('{"basis":"cluster","co_access":')
+                and raw_metadata.endswith("}")
+                and _is_canonical_uint(raw_metadata[31:-1])
+            ):
+                return _CLUSTER_META_SUMMARY
+        elif raw_metadata.startswith('{"basis":"co_access"'):
+            if raw_metadata == '{"basis":"co_access"}':
+                return _CO_ACCESS_META_SUMMARY
+            if (
+                raw_metadata.startswith('{"basis":"co_access","left":')
+                and raw_metadata.endswith("}")
+            ):
+                rest = raw_metadata[28:-1]
+                sep = rest.find(',"right":')
+                if sep > 0 and _is_canonical_uint(rest[:sep]) and _is_canonical_uint(rest[sep + 9:]):
+                    return _CO_ACCESS_META_SUMMARY
+        parsed = json.loads(raw_metadata)
+    elif isinstance(raw_metadata, Mapping):
+        parsed = raw_metadata
+    else:
+        parsed = json.loads(raw_metadata)
+
+    if not isinstance(parsed, Mapping):
+        return _EMPTY_META_SUMMARY
+
+    basis = parsed.get("basis")
+    kind = parsed.get("kind")
+    rule = parsed.get("rule")
+    if kind == "derived_from":
+        kind_code = EDGE_KIND_DERIVED_FROM
+    elif kind == "content_reference":
+        kind_code = EDGE_KIND_CONTENT_REFERENCE
+    elif kind == "rejected_alternative":
+        kind_code = EDGE_KIND_REJECTED_ALTERNATIVE
+    else:
+        kind_code = EDGE_KIND_OTHER
+
+    files = parsed.get("files")
+    files_is_list = isinstance(files, list)
+    file_ev = (
+        rule == "R4b"
+        or basis == "shared_files"
+        or parsed.get("rule_basis") == "shared_files"
+        or (rule in ("R4a", "R5a", "R6") and files_is_list)
+    )
+    file_proj_forced = file_ev and (basis in ("co_access", "cluster") or rule != "R4b")
+
+    historical = basis in ("implicit_recall_feedback", "co_access", "cluster")
+    if basis == "implicit_recall_feedback" and kind not in ("content_reference", "derived_from"):
+        source_cap: float | None = 0.0
+    elif kind == "content_reference" and (historical or rule == "R6"):
+        source_cap = CONTENT_REFERENCE_WEIGHT
+    elif kind == "derived_from" and (historical or rule == "R5a"):
+        source_cap = DERIVED_FROM_WEIGHT
+    elif rule == "R4a":
+        source_cap = CONTENT_REFERENCE_WEIGHT
+    elif rule == "R4b" and files_is_list:
+        source_cap = shared_files_weight(files)
+    elif basis == "cluster":
+        source_cap = CLUSTER_MEMBERSHIP_WEIGHT
+    elif basis == "co_access":
+        source_cap = 0.0
+    else:
+        source_cap = None
+
+    summary: ConnectionMetaSummary = (kind_code, file_ev, file_proj_forced, source_cap)
+    if isinstance(raw_metadata, str):
+        if len(_CONN_META_SUMMARY_CACHE) >= _CONN_META_SUMMARY_CACHE_MAX:
+            _CONN_META_SUMMARY_CACHE.clear()
+        _CONN_META_SUMMARY_CACHE[raw_metadata] = summary
+    return summary
+
+
+def needs_source_projection_from_summary(
+    relation_type: str,
+    weight: float,
+    file_proj_forced: bool,
+    source_cap: float | None,
+) -> bool:
+    """Fast equivalent of ``needs_source_projection`` for SQL-validated semantic edges."""
+    if relation_type != "related":
+        return not (weight >= 0.0)
+    if file_proj_forced or not (weight >= 0.0):
+        return True
+    if source_cap is None:
+        return False
+    if source_cap == 0.0:
+        return weight != 0.0
+    return weight > source_cap
+
+
+def source_weight_from_summary(
+    relation_type: str,
+    weight: float,
+    source_cap: float | None,
+) -> float:
+    """Fast equivalent of ``source_relation_weight`` for SQL-validated semantic edges."""
+    w = max(0.0, weight)
+    if relation_type != "related" or source_cap is None:
+        return w
+    return min(w, source_cap)
+
 
 def shared_files_weight(files: Any) -> float:
     return min(0.95, 0.5 + 0.15 * len(files))

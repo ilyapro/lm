@@ -111,12 +111,24 @@ def gate_form_from_env() -> str:
     return GATE_FORM_STUB if raw == GATE_FORM_STUB else GATE_FORM_DROP
 
 
+_RETRIEVAL_MODULE: Any = None
+
+
+def _retrieval_module() -> Any:
+    global _RETRIEVAL_MODULE
+    if _RETRIEVAL_MODULE is None:
+        from living_memory import retrieval
+        _RETRIEVAL_MODULE = retrieval
+    return _RETRIEVAL_MODULE
+
+
 def gate_score(
     result: Any,
     demotions: Mapping[str, float] | None = None,
     *,
     plan: Any = None,
     causal_mode: bool = False,
+    _trigger_by_name: bool | None = None,
 ) -> float:
     """Current source evidence of one ``RecallResult`` on the channel scale.
 
@@ -128,18 +140,17 @@ def gate_score(
     separate instruction-availability scale.
     """
 
-    # Imported lazily: retrieval imports this module at load time.
-    from living_memory.retrieval import _Candidate, _blend_candidate_score, schema_trigger_by_name
-
-    candidate = _Candidate(
+    retrieval = _retrieval_module()
+    by_name = retrieval.schema_trigger_by_name() if _trigger_by_name is None else _trigger_by_name
+    candidate = retrieval._Candidate(
         node=result.node,
         lexical_score=getattr(result, "lexical_score", 0.0),
         vector_score=result.vector_score,
         graph_score=getattr(result, "source_graph_score", 0.0),
-        trigger_score=0.0 if schema_trigger_by_name() else result.trigger_score,
+        trigger_score=0.0 if by_name else result.trigger_score,
         trigger_coverage=getattr(result, "trigger_coverage", 0.0),
     )
-    score = _blend_candidate_score(
+    score = retrieval._blend_candidate_score(
         candidate,
         candidate.graph_score,
         REFERENCE_WEIGHTS,
@@ -158,6 +169,8 @@ def gate_score(
 def trigger_gate_score(
     result: Any,
     demotions: Mapping[str, float] | None = None,
+    *,
+    _trigger_by_name: bool | None = None,
 ) -> float | None:
     """Score of a trigger-found schema on the trigger scale; ``None`` otherwise.
 
@@ -167,13 +180,15 @@ def trigger_gate_score(
     longer question. Scope and causal boosts are left out.
     """
 
-    # Imported lazily: retrieval imports this module at load time.
-    from living_memory.retrieval import schema_trigger_by_name
-
     node = result.node
     if node.level == "trace" or result.trigger_score <= 0.0:
         return None
-    if schema_trigger_by_name():
+    by_name = (
+        _retrieval_module().schema_trigger_by_name()
+        if _trigger_by_name is None
+        else _trigger_by_name
+    )
+    if by_name:
         # ``name`` mode: a named schema earns its slot on the channel scale
         # like any other result; there is no trigger scale.
         return None
@@ -199,13 +214,16 @@ def passes_gate(
     *,
     plan: Any = None,
     causal_mode: bool = False,
+    _trigger_by_name: bool | None = None,
 ) -> bool:
     """Whether ``result`` earns a full slot at ``threshold``."""
 
-    trigger = trigger_gate_score(result, demotions)
+    trigger = trigger_gate_score(result, demotions, _trigger_by_name=_trigger_by_name)
     if trigger is not None and trigger >= SCHEMA_TRIGGER_GATE_MIN:
         return True
-    return gate_score(result, demotions, plan=plan, causal_mode=causal_mode) >= threshold
+    return gate_score(
+        result, demotions, plan=plan, causal_mode=causal_mode, _trigger_by_name=_trigger_by_name,
+    ) >= threshold
 
 
 @dataclass
@@ -248,17 +266,21 @@ class QueryRelevance:
                 edges[original_id] = present
         return edges
 
-    def _passes(self, result: Any) -> bool:
+    def _passes(self, result: Any, *, _trigger_by_name: bool | None = None) -> bool:
         if self.threshold is not None:
             return passes_gate(
                 result, self.threshold, self.demotions,
                 plan=self.plan, causal_mode=self.causal_mode,
+                _trigger_by_name=_trigger_by_name,
             )
-        trigger = trigger_gate_score(result, self.demotions)
+        trigger = trigger_gate_score(
+            result, self.demotions, _trigger_by_name=_trigger_by_name,
+        )
         return (
             trigger is not None and trigger >= SCHEMA_TRIGGER_GATE_MIN
         ) or gate_score(
             result, self.demotions, plan=self.plan, causal_mode=self.causal_mode,
+            _trigger_by_name=_trigger_by_name,
         ) > 0.0
 
     def passes(self, result: Any) -> bool:
@@ -271,8 +293,10 @@ class QueryRelevance:
     def eligible_ids(self) -> frozenset[str]:
         if self._eligible is not None:
             return self._eligible
+        by_name = _retrieval_module().schema_trigger_by_name()
         eligible = {
-            result.node.id for result in self.ranked if self._passes(result)
+            result.node.id for result in self.ranked
+            if self._passes(result, _trigger_by_name=by_name)
         }
         for result in reversed(self.ranked):
             if result.node.id in eligible:

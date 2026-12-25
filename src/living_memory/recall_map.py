@@ -995,8 +995,9 @@ def _ballast_reason(
     if not isinstance(content, str):
         return None
 
-    first_line = _FIRST_LINE_RE.match(content).group()
-    if first_line.startswith(("[file-chunk] ", "[file-chunk]\t")):
+    first_line: str | None = None
+    if content.startswith(("[file-chunk] ", "[file-chunk]\t")):
+        first_line = _FIRST_LINE_RE.match(content).group()
         header = first_line[len("[file-chunk]"):].strip()
         try:
             envelope = json.loads(header)
@@ -1005,25 +1006,28 @@ def _ballast_reason(
         if _is_file_chunk_envelope(envelope):
             return "fc"
 
-    if _STRATEGY_STAGNATION_RE.fullmatch(content):
+    if content.startswith("Strategy stagnation detected on ") and _STRATEGY_STAGNATION_RE.fullmatch(content):
         return "ss"
 
-    kind_values: set[str] = set()
     for mapping in (context, provenance):
-        if not isinstance(mapping, Mapping):
+        if not isinstance(mapping, Mapping) or not mapping:
             continue
         for key in _JOURNAL_METADATA_KEYS:
             try:
                 value = mapping.get(key)
             except (AttributeError, TypeError, ValueError):
                 continue
-            kind_values.add(str(value or "").strip().lower().replace("-", "_"))
-    marker = first_line.strip().lower().replace("-", "_")
-    if kind_values & _JOURNAL_KINDS or marker in {
-        "[supervision_journal]",
-        "[monitoring_journal]",
-    }:
-        return "sj"
+            if value and str(value).strip().lower().replace("-", "_") in _JOURNAL_KINDS:
+                return "sj"
+
+    if content and (content[0] == "[" or content[0].isspace()):
+        if first_line is None:
+            first_line = _FIRST_LINE_RE.match(content).group()
+        if first_line.strip().lower().replace("-", "_") in {
+            "[supervision_journal]",
+            "[monitoring_journal]",
+        }:
+            return "sj"
     return None
 
 

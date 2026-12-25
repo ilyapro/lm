@@ -51,9 +51,10 @@ from living_memory.models import (
     SourcePassage,
 )
 from living_memory.relations import (
+    ConnectionMetaSummary,
     checked_weight_sql, current_relation_sql, has_file_evidence, register_file_evidence,
     correction_sql, is_correction, is_semantic_relation, semantic_relation_sql,
-    source_only_nonzero_hint_sql,
+    source_only_nonzero_hint_sql, summarize_connection_metadata,
 )
 from living_memory.scope import ALL_SCOPES, ScopePlan, normalize_scope, resolve_scope
 from living_memory.temporal import parse_timestamp
@@ -1462,6 +1463,80 @@ class RecallCandidateNode:
         )
 
 
+RecallGraphEdge = tuple[str, str, str, float, str, int, bool, bool, float | None]
+
+_ACTIVE_NODE_META_MIN_NODES = 1000
+
+
+class _ActiveNodeMeta:
+    """Compact active-node projection for FTS filtering and graph endpoint admission.
+
+    Holds only active (``decayed = 0``) scalar columns needed during recall so
+    FTS5 scans and graph edge queries do not traverse ``nodes`` overflow pages.
+    Keyed on ``(data_version, total_changes)`` and never used inside uncommitted
+    caller transactions.
+    """
+
+    __slots__ = (
+        "by_rowid",
+        "rowid_by_id",
+        "scope_by_id",
+        "rowids_by_scope",
+        "ids_by_scope",
+        "_rowid_sets",
+        "_id_sets",
+    )
+
+    def __init__(
+        self,
+        by_rowid: dict[int, tuple[str, str, float, float]],
+        rowid_by_id: dict[str, int],
+        scope_by_id: dict[str, str],
+        rowids_by_scope: dict[str, set[int]],
+        ids_by_scope: dict[str, set[str]],
+    ) -> None:
+        self.by_rowid = by_rowid
+        self.rowid_by_id = rowid_by_id
+        self.scope_by_id = scope_by_id
+        self.rowids_by_scope = rowids_by_scope
+        self.ids_by_scope = ids_by_scope
+        self._rowid_sets: dict[tuple[str, ...], set[int]] = {}
+        self._id_sets: dict[tuple[str, ...], set[str]] = {}
+
+    def allowed_rowids(self, scopes: tuple[str, ...]) -> set[int]:
+        if len(scopes) == 1:
+            return self.rowids_by_scope.get(scopes[0], set())
+        cached = self._rowid_sets.get(scopes)
+        if cached is not None:
+            return cached
+        merged: set[int] = set()
+        for scope in scopes:
+            bucket = self.rowids_by_scope.get(scope)
+            if bucket:
+                merged.update(bucket)
+        self._rowid_sets[scopes] = merged
+        return merged
+
+    def allowed_ids(self, plan: ScopePlan) -> Mapping[str, str] | set[str]:
+        if not plan.restricted:
+            return self.scope_by_id
+        scopes = plan.scopes
+        if not scopes:
+            return set()
+        if len(scopes) == 1:
+            return self.ids_by_scope.get(scopes[0], set())
+        cached = self._id_sets.get(scopes)
+        if cached is not None:
+            return cached
+        merged: set[str] = set()
+        for scope in scopes:
+            bucket = self.ids_by_scope.get(scope)
+            if bucket:
+                merged.update(bucket)
+        self._id_sets[scopes] = merged
+        return merged
+
+
 class MemoryStore:
     """Stable CRUD API over one SQLite file.
 
@@ -1473,6 +1548,8 @@ class MemoryStore:
     _anchor_delta_frames: list[list[AnchorCorpusDelta]] | None = None
     _anchor_delta_ring: deque[AnchorCorpusDelta] | None = None
     _connection_weight_indexes_cache: tuple[int, bool] | None = None
+    _active_node_meta: _ActiveNodeMeta | None = None
+    _active_node_meta_state: tuple[int, int] | None = None
 
     def __init__(
         self,
@@ -2206,6 +2283,103 @@ class MemoryStore:
                 del row
         return nodes
 
+    def _get_active_node_meta(self) -> _ActiveNodeMeta | None:
+        if not self.cacheable_read or not hasattr(self._conn, "create_function"):
+            return None
+        cursor = self._conn.cursor()
+        cursor.row_factory = None
+        try:
+            try:
+                data_version = int(cursor.execute("PRAGMA data_version").fetchone()[0])
+            except sqlite3.DatabaseError:
+                return None
+            state = (data_version, self._conn.total_changes)
+            if self._active_node_meta is not None and self._active_node_meta_state == state:
+                return self._active_node_meta
+            # Read-only WAL snapshots without a shared -shm file advance data_version on
+            # every statement; skip caching there rather than rebuilding on every query.
+            if int(cursor.execute("PRAGMA data_version").fetchone()[0]) != data_version:
+                self._active_node_meta = None
+                self._active_node_meta_state = None
+                return None
+            if _ACTIVE_NODE_META_MIN_NODES > 0:
+                try:
+                    row = cursor.execute("SELECT MAX(rowid) FROM nodes").fetchone()
+                except sqlite3.DatabaseError as exc:
+                    msg = str(exc)
+                    if "is prohibited" in msg or "not authorized" in msg:
+                        return None
+                    raise
+                max_rowid = row[0] if row is not None else None
+                if max_rowid is None or int(max_rowid) < _ACTIVE_NODE_META_MIN_NODES:
+                    self._active_node_meta = None
+                    self._active_node_meta_state = None
+                    return None
+            by_rowid: dict[int, tuple[str, str, float, float]] = {}
+            rowid_by_id: dict[str, int] = {}
+            scope_by_id: dict[str, str] = {}
+            rowids_by_scope: dict[str, set[int]] = {}
+            ids_by_scope: dict[str, set[str]] = {}
+            try:
+                cursor.execute(
+                    "SELECT rowid, id, scope, confidence, usefulness_score"
+                    " FROM nodes WHERE decayed = 0"
+                )
+                for rowid, node_id, scope, confidence, usefulness in cursor:
+                    by_rowid[rowid] = (node_id, scope, confidence, usefulness)
+                    rowid_by_id[node_id] = rowid
+                    scope_by_id[node_id] = scope
+                    r_bucket = rowids_by_scope.get(scope)
+                    if r_bucket is None:
+                        rowids_by_scope[scope] = {rowid}
+                    else:
+                        r_bucket.add(rowid)
+                    i_bucket = ids_by_scope.get(scope)
+                    if i_bucket is None:
+                        ids_by_scope[scope] = {node_id}
+                    else:
+                        i_bucket.add(node_id)
+            except sqlite3.OperationalError as exc:
+                if not str(exc).startswith("Could not decode to UTF-8 column "):
+                    raise
+                self._active_node_meta = None
+                self._active_node_meta_state = None
+                return None
+            except sqlite3.DatabaseError as exc:
+                msg = str(exc)
+                if "is prohibited" in msg or "not authorized" in msg:
+                    return None
+                raise
+        finally:
+            cursor.close()
+        meta = _ActiveNodeMeta(
+            by_rowid, rowid_by_id, scope_by_id, rowids_by_scope, ids_by_scope,
+        )
+        self._active_node_meta = meta
+        self._active_node_meta_state = state
+        return meta
+
+    def _begin_active_meta_sync(self) -> tuple[_ActiveNodeMeta, int] | None:
+        meta = self._active_node_meta
+        state = self._active_node_meta_state
+        if meta is None or state is None or self._conn.in_transaction:
+            return None
+        if self._conn.total_changes != state[1]:
+            return None
+        dv = int(self._conn.execute("PRAGMA data_version").fetchone()[0])
+        if dv != state[0]:
+            return None
+        return meta, dv
+
+    def _finish_active_meta_sync(self, token: tuple[_ActiveNodeMeta, int] | None) -> None:
+        if token is None or self._conn.in_transaction:
+            return
+        meta, dv = token
+        if self._active_node_meta is not meta:
+            return
+        if int(self._conn.execute("PRAGMA data_version").fetchone()[0]) == dv:
+            self._active_node_meta_state = (dv, self._conn.total_changes)
+
     def get_recall_node_ids(self, node_ids: Iterable[str], plan: ScopePlan) -> set[str]:
         """Read admitted identities for source paths without selecting bodies."""
         with closing(self._recall_node_rows(node_ids, plan, columns="id")) as rows:
@@ -2273,7 +2447,8 @@ class MemoryStore:
             with closing(cursor):
                 cursor.execute(
                     "SELECT id, context,"
-                    " CASE WHEN json_valid(provenance)"
+                    r" CASE WHEN (instr(provenance, 'kind') OR instr(provenance, 'type') OR instr(provenance, '\u'))"
+                    " AND json_valid(provenance)"
                     " THEN json_extract(provenance, '$.kind', '$.type', '$.lesson_kind', '$.record_kind')"
                     " ELSE NULL END"
                     f" FROM nodes WHERE id IN ({placeholders}) ORDER BY id",
@@ -2698,11 +2873,26 @@ class MemoryStore:
         if usefulness != node.usefulness_score:
             values["usefulness_score"] = usefulness
         values["updated_at"] = _utc_now()
+        meta_sync = self._begin_active_meta_sync()
+        if meta_sync is not None and "scope" in values:
+            meta_sync = None
         with self.transaction():
+            before_update = self._conn.total_changes
             self._conn.execute(
                 f"UPDATE nodes SET {', '.join(f'{key} = ?' for key in values)} WHERE id = ?",
                 (*values.values(), node.id),
             )
+            if meta_sync is not None and self._conn.total_changes - before_update != 1:
+                meta_sync = None
+        if meta_sync is not None:
+            meta, _dv = meta_sync
+            rowid = meta.rowid_by_id.get(node.id)
+            if rowid is not None:
+                nid, scope, conf, usef = meta.by_rowid[rowid]
+                new_conf = values.get("confidence", conf)
+                new_usef = values.get("usefulness_score", usef)
+                meta.by_rowid[rowid] = (nid, scope, new_conf, new_usef)
+            self._finish_active_meta_sync(meta_sync)
         return columns["scope"]
 
     def update_node(
@@ -3441,6 +3631,65 @@ class MemoryStore:
             conn_cache[cid] = connection
         return connection
 
+    def _decode_recall_graph_edge(
+        self,
+        conn_id: Any,
+        source_id: Any,
+        target_id: Any,
+        conn_type: Any,
+        raw_metadata: Any,
+        created_at: Any,
+        checked_weight: Any,
+        edge_cache: dict[str, RecallGraphEdge] | None = None,
+    ) -> RecallGraphEdge:
+        cid = conn_id if type(conn_id) is str else str(conn_id)
+        if edge_cache is not None:
+            cached_edge = edge_cache.get(cid)
+            if cached_edge is not None:
+                return cached_edge
+        kind_code, file_ev, file_proj_forced, source_cap = summarize_connection_metadata(raw_metadata)
+        edge: RecallGraphEdge = (
+            source_id if type(source_id) is str else str(source_id),
+            target_id if type(target_id) is str else str(target_id),
+            conn_type,
+            checked_weight if type(checked_weight) is float else float(checked_weight),
+            created_at if type(created_at) is str else str(created_at),
+            kind_code,
+            file_ev,
+            file_proj_forced,
+            source_cap,
+        )
+        if edge_cache is not None:
+            edge_cache[cid] = edge
+        return edge
+
+    def has_any_connection_of_types(
+        self, node_ids: Sequence[str], conn_types: tuple[str, ...],
+    ) -> bool:
+        """Return whether any node in ``node_ids`` touches an edge in ``conn_types``."""
+        if not node_ids or not conn_types:
+            return False
+        tph = ",".join("?" for _ in conn_types)
+        max_chunk = max(1, (self._variable_batch_size() - 2 * len(conn_types)) // 2)
+        chunk_size = min(400, max_chunk)
+        cursor = self._conn.cursor()
+        cursor.row_factory = None
+        try:
+            for offset in range(0, len(node_ids), chunk_size):
+                chunk = node_ids[offset : offset + chunk_size]
+                ph = ",".join("?" for _ in chunk)
+                sql = (
+                    f"SELECT 1 FROM connections WHERE source_id IN ({ph}) AND type IN ({tph})"
+                    f" UNION ALL"
+                    f" SELECT 1 FROM connections WHERE target_id IN ({ph}) AND type IN ({tph})"
+                    " LIMIT 1"
+                )
+                if cursor.execute(sql, (*chunk, *conn_types, *chunk, *conn_types)).fetchone() is not None:
+                    return True
+        finally:
+            cursor.close()
+        return False
+
     def _list_recall_connections_bulk(
         self,
         ids: list[str],
@@ -3449,13 +3698,14 @@ class MemoryStore:
         source_only: bool,
         plan: ScopePlan | None,
         use_fast_decode: bool,
-    ) -> dict[str, list[Connection]]:
+        lightweight: bool = False,
+    ) -> dict[str, list[Any]]:
         if self._has_connection_weight_indexes():
             return self._list_recall_connections_legacy_indexed(
                 ids, limit=limit, source_only=source_only, plan=plan,
-                use_fast_decode=use_fast_decode,
+                use_fast_decode=use_fast_decode, lightweight=lightweight,
             )
-        result: dict[str, list[Connection]] = {node_id: [] for node_id in ids}
+        result: dict[str, list[Any]] = {node_id: [] for node_id in ids}
         remaining = len(ids)
         seen: set[str] = set()
         weight = checked_weight_sql(source_only=source_only, assume_semantic=True)
@@ -3463,11 +3713,17 @@ class MemoryStore:
         admission = ""
         scopes: tuple[str, ...] = ()
         if plan is not None:
-            predicate, scopes = _recall_node_predicate(plan)
-            admission = (
-                f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.source_id AND {predicate})"
-                f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.target_id AND {predicate})"
-            )
+            meta = self._get_active_node_meta() if use_fast_decode else None
+            if meta is not None:
+                allowed = meta.allowed_ids(plan)
+                self._conn.create_function("_lm_node_ok", 1, allowed.__contains__)
+                admission = " AND _lm_node_ok(connections.source_id) AND _lm_node_ok(connections.target_id)"
+            else:
+                predicate, scopes = _recall_node_predicate(plan)
+                admission = (
+                    f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.source_id AND {predicate})"
+                    f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.target_id AND {predicate})"
+                )
         meta_cache: dict[str, dict[str, Any]] = {}
         semantic_sql = semantic_relation_sql()
         for i in range(0, len(ids), 400):
@@ -3502,18 +3758,25 @@ class MemoryStore:
                             take_tgt = tgt_list is not None and len(tgt_list) < limit
                         if not take_src and not take_tgt:
                             continue
-                        connection = self._decode_recall_connection(
-                            conn_id, source_id, target_id, conn_type,
-                            raw_metadata, created_at, updated_at, checked_weight,
-                            meta_cache,
-                        )
-                        seen.add(connection.id)
+                        if lightweight:
+                            edge: Any = self._decode_recall_graph_edge(
+                                conn_id, source_id, target_id, conn_type,
+                                raw_metadata, created_at, checked_weight,
+                            )
+                            seen.add(conn_id if type(conn_id) is str else str(conn_id))
+                        else:
+                            edge = self._decode_recall_connection(
+                                conn_id, source_id, target_id, conn_type,
+                                raw_metadata, created_at, updated_at, checked_weight,
+                                meta_cache,
+                            )
+                            seen.add(edge.id)
                         if take_src:
-                            src_list.append(connection)
+                            src_list.append(edge)
                             if len(src_list) == limit:
                                 remaining -= 1
                         if take_tgt:
-                            tgt_list.append(connection)
+                            tgt_list.append(edge)
                             if len(tgt_list) == limit:
                                 remaining -= 1
                         if remaining == 0:
@@ -3566,9 +3829,10 @@ class MemoryStore:
         source_only: bool,
         plan: ScopePlan | None,
         use_fast_decode: bool,
-    ) -> dict[str, list[Connection]]:
+        lightweight: bool = False,
+    ) -> dict[str, list[Any]]:
         """Stream the legacy type-index plan independently of weight indexes."""
-        result: dict[str, list[Connection]] = {node_id: [] for node_id in ids}
+        result: dict[str, list[Any]] = {node_id: [] for node_id in ids}
         remaining = len(ids)
         seen: set[str] = set()
         weight = checked_weight_sql(source_only=source_only, assume_semantic=True)
@@ -3576,11 +3840,17 @@ class MemoryStore:
         admission = ""
         scopes: tuple[str, ...] = ()
         if plan is not None:
-            predicate, scopes = _recall_node_predicate(plan)
-            admission = (
-                f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.source_id AND {predicate})"
-                f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.target_id AND {predicate})"
-            )
+            meta = self._get_active_node_meta() if use_fast_decode else None
+            if meta is not None:
+                allowed = meta.allowed_ids(plan)
+                self._conn.create_function("_lm_node_ok", 1, allowed.__contains__)
+                admission = " AND _lm_node_ok(connections.source_id) AND _lm_node_ok(connections.target_id)"
+            else:
+                predicate, scopes = _recall_node_predicate(plan)
+                admission = (
+                    f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.source_id AND {predicate})"
+                    f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.target_id AND {predicate})"
+                )
         meta_cache: dict[str, dict[str, Any]] = {}
         semantic_sql = semantic_relation_sql()
         for i in range(0, len(ids), 400):
@@ -3639,17 +3909,27 @@ class MemoryStore:
                         take_tgt = tgt_list is not None and len(tgt_list) < limit
                     if not take_src and not take_tgt:
                         continue
-                    connection = self._decode_recall_connection(
-                        conn_id, source_id, target_id, conn_type,
-                        raw_metadata, created_at, updated_at, checked_weight, meta_cache,
-                    ) if use_fast_decode else _connection_from_row(row)
-                    seen.add(connection.id)
+                    if use_fast_decode and lightweight:
+                        edge: Any = self._decode_recall_graph_edge(
+                            conn_id, source_id, target_id, conn_type,
+                            raw_metadata, created_at, checked_weight,
+                        )
+                        seen.add(conn_id if type(conn_id) is str else str(conn_id))
+                    elif use_fast_decode:
+                        edge = self._decode_recall_connection(
+                            conn_id, source_id, target_id, conn_type,
+                            raw_metadata, created_at, updated_at, checked_weight, meta_cache,
+                        )
+                        seen.add(edge.id)
+                    else:
+                        edge = _connection_from_row(row)
+                        seen.add(edge.id)
                     if take_src:
-                        src_list.append(connection)
+                        src_list.append(edge)
                         if len(src_list) == limit:
                             remaining -= 1
                     if take_tgt:
-                        tgt_list.append(connection)
+                        tgt_list.append(edge)
                         if len(tgt_list) == limit:
                             remaining -= 1
                     if remaining == 0:
@@ -3657,6 +3937,16 @@ class MemoryStore:
             finally:
                 cursor.close()
         return result
+
+    def _list_recall_graph_edges(
+        self, node_ids: Iterable[str], *, limit: int, source_only: bool = False,
+        plan: ScopePlan | None = None,
+    ) -> dict[str, list[RecallGraphEdge]]:
+        """Read bounded recall adjacencies as compact tuples for ``_walk_graph``."""
+        return self._read_recall_connections(
+            node_ids, limit=limit, source_only=source_only, plan=plan,
+            readonly_metadata=True, lightweight=True,
+        )
 
     def list_recall_connections(
         self, node_ids: Iterable[str], *, limit: int, source_only: bool = False,
@@ -3670,9 +3960,18 @@ class MemoryStore:
         Source qualification projects and orders source contributions before
         this bound, so historical weights cannot spend its adjacency slots.
         """
+        return self._read_recall_connections(
+            node_ids, limit=limit, source_only=source_only, plan=plan,
+            readonly_metadata=readonly_metadata, lightweight=False,
+        )
 
+    def _read_recall_connections(
+        self, node_ids: Iterable[str], *, limit: int, source_only: bool = False,
+        plan: ScopePlan | None = None, readonly_metadata: bool = False,
+        lightweight: bool = False,
+    ) -> dict[str, list[Any]]:
         ids = list(set(node_ids))
-        result: dict[str, list[Connection]] = {node_id: [] for node_id in ids}
+        result: dict[str, list[Any]] = {node_id: [] for node_id in ids}
         if limit <= 0 or not ids:
             return result
         use_fast_decode = _connection_from_row is _DEFAULT_CONNECTION_FROM_ROW
@@ -3682,7 +3981,7 @@ class MemoryStore:
         ):
             return self._list_recall_connections_bulk(
                 ids, limit=limit, source_only=source_only, plan=plan,
-                use_fast_decode=use_fast_decode,
+                use_fast_decode=use_fast_decode, lightweight=lightweight,
             )
 
         weight = checked_weight_sql(source_only=source_only, assume_semantic=True)
@@ -3691,12 +3990,20 @@ class MemoryStore:
         predicate = ""
         scopes: tuple[str, ...] = ()
         adm_left = adm_right = ""
+        allowed_active_ids: Mapping[str, str] | set[str] | None = None
         if plan is not None:
-            predicate, scopes = _recall_node_predicate(plan)
-            # Either endpoint may be a frontier node, including in another batch.
-            # Only edges between two live, visible nodes can serve a recall walk.
-            adm_left = f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.target_id AND {predicate})"
-            adm_right = f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.source_id AND {predicate})"
+            meta = self._get_active_node_meta()
+            if meta is not None:
+                allowed_active_ids = meta.allowed_ids(plan)
+                self._conn.create_function("_lm_node_ok", 1, allowed_active_ids.__contains__)
+                adm_left = " AND _lm_node_ok(connections.target_id)"
+                adm_right = " AND _lm_node_ok(connections.source_id)"
+            else:
+                predicate, scopes = _recall_node_predicate(plan)
+                # Either endpoint may be a frontier node, including in another batch.
+                # Only edges between two live, visible nodes can serve a recall walk.
+                adm_left = f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.target_id AND {predicate})"
+                adm_right = f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.source_id AND {predicate})"
 
         sql_union = (
             f"SELECT rowid, {_RECALL_CONNECTION_COLUMNS}, {weight} AS checked_weight"
@@ -3713,6 +4020,8 @@ class MemoryStore:
         remaining = len(ids)
         meta_cache: dict[str, dict[str, Any]] = {}
         conn_cache: dict[str, Connection] = {}
+        edge_cache: dict[str, RecallGraphEdge] = {}
+        var_limit = self._variable_batch_size()
         cursor = self._conn.cursor()
         cursor.row_factory = None
         try:
@@ -3725,16 +4034,25 @@ class MemoryStore:
 
                 ph_probe = ",".join("?" for _ in unfilled)
                 deg: dict[str, int] = {}
-                for nid, count in cursor.execute(
-                    f"SELECT source_id, COUNT(*) FROM connections WHERE source_id IN ({ph_probe}) GROUP BY source_id",
-                    unfilled,
-                ):
-                    deg[nid] = count
-                for nid, count in cursor.execute(
-                    f"SELECT target_id, COUNT(*) FROM connections WHERE target_id IN ({ph_probe}) GROUP BY target_id",
-                    unfilled,
-                ):
-                    deg[nid] = deg.get(nid, 0) + count
+                if 2 * len(unfilled) <= var_limit:
+                    for nid, count in cursor.execute(
+                        f"SELECT source_id, COUNT(*) FROM connections WHERE source_id IN ({ph_probe}) GROUP BY source_id"
+                        f" UNION ALL"
+                        f" SELECT target_id, COUNT(*) FROM connections WHERE target_id IN ({ph_probe}) GROUP BY target_id",
+                        (*unfilled, *unfilled),
+                    ):
+                        deg[nid] = deg.get(nid, 0) + count
+                else:
+                    for nid, count in cursor.execute(
+                        f"SELECT source_id, COUNT(*) FROM connections WHERE source_id IN ({ph_probe}) GROUP BY source_id",
+                        unfilled,
+                    ):
+                        deg[nid] = count
+                    for nid, count in cursor.execute(
+                        f"SELECT target_id, COUNT(*) FROM connections WHERE target_id IN ({ph_probe}) GROUP BY target_id",
+                        unfilled,
+                    ):
+                        deg[nid] = deg.get(nid, 0) + count
 
                 hi = [
                     u for u in unfilled
@@ -3752,15 +4070,19 @@ class MemoryStore:
 
                 active_nodes = hi + lo
                 if plan is not None:
-                    aph = ",".join("?" for _ in active_nodes)
-                    admitted_nodes = {
-                        row[0] for row in cursor.execute(
-                            f"SELECT id FROM nodes WHERE id IN ({aph}) AND {predicate}",
-                            (*active_nodes, *scopes),
-                        )
-                    }
-                    admitted_hi = admitted_nodes
-                    admitted_lo = [u for u in lo if u in admitted_nodes]
+                    if allowed_active_ids is not None:
+                        admitted_hi = allowed_active_ids
+                        admitted_lo = [u for u in lo if u in allowed_active_ids]
+                    else:
+                        aph = ",".join("?" for _ in active_nodes)
+                        admitted_nodes = {
+                            row[0] for row in cursor.execute(
+                                f"SELECT id FROM nodes WHERE id IN ({aph}) AND {predicate}",
+                                (*active_nodes, *scopes),
+                            )
+                        }
+                        admitted_hi = admitted_nodes
+                        admitted_lo = [u for u in lo if u in admitted_nodes]
                 else:
                     admitted_hi = set(hi)
                     admitted_lo = lo
@@ -3789,7 +4111,7 @@ class MemoryStore:
                                 cursor.close()
                                 return self._list_recall_connections_bulk(
                                     ids, limit=limit, source_only=source_only, plan=plan,
-                                    use_fast_decode=use_fast_decode,
+                                    use_fast_decode=use_fast_decode, lightweight=lightweight,
                                 )
                             if source_only and raw_w <= 0.0:
                                 break
@@ -3827,15 +4149,24 @@ class MemoryStore:
 
                     heap.sort(reverse=True)
                     u_list = result[u]
-                    for item in heap:
-                        _rid, cid, src, tgt, ctype, _rw, rmeta, ca, ua, cw = item[6]
-                        connection = self._decode_recall_connection(
-                            cid, src, tgt, ctype, rmeta, ca, ua, cw,
-                            meta_cache, conn_cache,
-                            readonly_metadata=readonly_metadata,
-                        )
-                        u_list.append(connection)
-                        chunk_seen.add(connection.id)
+                    if lightweight:
+                        for item in heap:
+                            _rid, cid, src, tgt, ctype, _rw, rmeta, ca, _ua, cw = item[6]
+                            edge = self._decode_recall_graph_edge(
+                                cid, src, tgt, ctype, rmeta, ca, cw, edge_cache,
+                            )
+                            u_list.append(edge)
+                            chunk_seen.add(cid if type(cid) is str else str(cid))
+                    else:
+                        for item in heap:
+                            _rid, cid, src, tgt, ctype, _rw, rmeta, ca, ua, cw = item[6]
+                            connection = self._decode_recall_connection(
+                                cid, src, tgt, ctype, rmeta, ca, ua, cw,
+                                meta_cache, conn_cache,
+                                readonly_metadata=readonly_metadata,
+                            )
+                            u_list.append(connection)
+                            chunk_seen.add(connection.id)
                     if len(u_list) == limit:
                         remaining -= 1
 
@@ -3878,18 +4209,24 @@ class MemoryStore:
                             take_tgt = tgt_list is not None and len(tgt_list) < limit
                         if not take_src and not take_tgt:
                             continue
-                        connection = self._decode_recall_connection(
-                            cid, src, tgt, ctype, rmeta, ca, ua, cw,
-                            meta_cache, conn_cache,
-                            readonly_metadata=readonly_metadata,
-                        )
-                        chunk_seen.add(connection.id)
+                        if lightweight:
+                            edge_item: Any = self._decode_recall_graph_edge(
+                                cid, src, tgt, ctype, rmeta, ca, cw, edge_cache,
+                            )
+                            chunk_seen.add(cid if type(cid) is str else str(cid))
+                        else:
+                            edge_item = self._decode_recall_connection(
+                                cid, src, tgt, ctype, rmeta, ca, ua, cw,
+                                meta_cache, conn_cache,
+                                readonly_metadata=readonly_metadata,
+                            )
+                            chunk_seen.add(edge_item.id)
                         if take_src:
-                            src_list.append(connection)
+                            src_list.append(edge_item)
                             if len(src_list) == limit:
                                 remaining -= 1
                         if take_tgt:
-                            tgt_list.append(connection)
+                            tgt_list.append(edge_item)
                             if len(tgt_list) == limit:
                                 remaining -= 1
 
@@ -3904,7 +4241,9 @@ class MemoryStore:
         if self.get_node(node_id) is None:
             raise KeyError(node_id)
         now = _utc_now()
+        meta_sync = self._begin_active_meta_sync()
         with self.transaction():
+            before_update = self._conn.total_changes
             self._conn.execute(
                 """
                 UPDATE nodes
@@ -3913,6 +4252,9 @@ class MemoryStore:
                 """,
                 (now, now, node_id),
             )
+            if meta_sync is not None and self._conn.total_changes - before_update != 1:
+                meta_sync = None
+        self._finish_active_meta_sync(meta_sync)
         return self.get_node(node_id)  # type: ignore[return-value]
 
     def record_recall_event(
@@ -4005,8 +4347,10 @@ class MemoryStore:
         session_id = _optional_str(ambient.get("session_id") or ambient.get("session"))
         transport_session_id = _optional_str(ambient.get("transport_session_id"))
         encoded_recall_map = _encode_recall_map(recall_map)
+        meta_sync = self._begin_active_meta_sync()
         with self.transaction():
             if log_access and selected:
+                before_access = self._conn.total_changes
                 # JSON keeps this one bounded-parameter batch even for large
                 # result sets. Counts preserve repeated ids in caller order.
                 rows = self._conn.execute(
@@ -4025,6 +4369,8 @@ class MemoryStore:
                     """,
                     (_json_dumps([node.id for node in selected]), now, now),
                 ).fetchall()
+                if meta_sync is not None and self._conn.total_changes - before_access != len(rows):
+                    meta_sync = None
                 access = {row["id"]: dict(row) for row in rows}
                 for node in selected:
                     if node.id not in access:
@@ -4038,53 +4384,55 @@ class MemoryStore:
                     metadata["access_count"] -= 1
                 selected = list(reversed(updated))
             if not log_event:
-                return selected, None
-            self._conn.execute(
-                """
-                INSERT INTO recall_events (
-                    id, query, scope, requested_scope, resolved_scopes, ambient_context,
-                    depth, max_results, results, agent, task, session_id,
-                    transport_session_id, feedback_applied,
-                    feedback_trace_id, feedback_applied_at, created_at, recall_map,
-                    task_pattern
+                event: RecallEvent | str | None = None
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO recall_events (
+                        id, query, scope, requested_scope, resolved_scopes, ambient_context,
+                        depth, max_results, results, agent, task, session_id,
+                        transport_session_id, feedback_applied,
+                        feedback_trace_id, feedback_applied_at, created_at, recall_map,
+                        task_pattern
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, ?, ?)
+                    """,
+                    (
+                        event_id,
+                        query,
+                        scope,
+                        requested_scope or scope,
+                        _json_dumps(list(resolved_scopes or (scope,))),
+                        _json_dumps(ambient),
+                        None if depth is None else str(depth),
+                        int(max_results),
+                        _json_dumps(normalized_results),
+                        agent,
+                        task,
+                        session_id,
+                        transport_session_id,
+                        now,
+                        encoded_recall_map,
+                        task_pattern,
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, ?, ?)
-                """,
-                (
-                    event_id,
-                    query,
-                    scope,
-                    requested_scope or scope,
-                    _json_dumps(list(resolved_scopes or (scope,))),
-                    _json_dumps(ambient),
-                    None if depth is None else str(depth),
-                    int(max_results),
-                    _json_dumps(normalized_results),
-                    agent,
-                    task,
-                    session_id,
-                    transport_session_id,
-                    now,
-                    encoded_recall_map,
-                    task_pattern,
-                ),
-            )
-            self._conn.execute(
-                "INSERT INTO recall_map_observations(action, event_id) VALUES ('recall', ?)",
-                (event_id,),
-            )
-            if recall_map is not None:
-                self._record_map_offer(event_id, now, scope, task, task_pattern, transport_session_id)
-            self._record_recall_history_event(
-                event_id=event_id,
-                occurred_at=now,
-                transport_session_id=transport_session_id,
-                scope=scope,
-                task=task,
-                results=normalized_results,
-                recall_map=recall_map,
-            )
-            event = event_id if event_id_only else self.get_recall_event(event_id)
+                self._conn.execute(
+                    "INSERT INTO recall_map_observations(action, event_id) VALUES ('recall', ?)",
+                    (event_id,),
+                )
+                if recall_map is not None:
+                    self._record_map_offer(event_id, now, scope, task, task_pattern, transport_session_id)
+                self._record_recall_history_event(
+                    event_id=event_id,
+                    occurred_at=now,
+                    transport_session_id=transport_session_id,
+                    scope=scope,
+                    task=task,
+                    results=normalized_results,
+                    recall_map=recall_map,
+                )
+                event = event_id if event_id_only else self.get_recall_event(event_id)
+        self._finish_active_meta_sync(meta_sync)
         return selected, event
 
     def _record_map_offer(
@@ -4109,6 +4457,7 @@ class MemoryStore:
         """
 
         encoded = _encode_recall_map(recall_map)
+        meta_sync = self._begin_active_meta_sync()
         with self.transaction():
             row = self._conn.execute(
                 """UPDATE recall_events SET recall_map = ? WHERE id = ? AND recall_map IS NOT ?
@@ -4133,6 +4482,7 @@ class MemoryStore:
             self._replace_recall_history_deliveries(
                 event_id, recall_map, stored_results=row["results"]
             )
+        self._finish_active_meta_sync(meta_sync)
 
     def record_lookup_event(
         self,
@@ -5177,6 +5527,7 @@ class MemoryStore:
         records a formed response, not acknowledgment by the network recipient.
         The forming caller can supply the same selection summaries it inserted.
         """
+        meta_sync = self._begin_active_meta_sync()
         with self.transaction():
             if event_results is None:
                 row = self._conn.execute(
@@ -5195,6 +5546,7 @@ class MemoryStore:
             )
             if updated.rowcount == 0:
                 raise KeyError(event_id)
+        self._finish_active_meta_sync(meta_sync)
 
     def pending_recall_events(
         self,
@@ -5559,12 +5911,18 @@ class MemoryStore:
                 match = _fts_query(query)
                 if not match:
                     return
-                if any(self._conn.execute(
-                    "SELECT 1 FROM nodes WHERE scope = ? AND decayed = 0 LIMIT 1", (scope,),
-                ).fetchone() for scope in dict.fromkeys(named)):
+                meta = self._get_active_node_meta()
+                has_named = (
+                    any(meta.rowids_by_scope.get(scope) for scope in dict.fromkeys(named))
+                    if meta is not None
+                    else any(self._conn.execute(
+                        "SELECT 1 FROM nodes WHERE scope = ? AND decayed = 0 LIMIT 1", (scope,),
+                    ).fetchone() for scope in dict.fromkeys(named))
+                )
+                if has_named:
                     try:
                         winners = self._partitioned_content_winners(
-                            match, named, limit, include_unnamed=True,
+                            match, named, limit, include_unnamed=True, active_meta=meta,
                         )
                     except TypeError:
                         # SQLite can order mixed storage classes in legacy rows.
@@ -5580,12 +5938,17 @@ class MemoryStore:
                 unique_scopes = tuple(dict.fromkeys(s for s in scopes if s is not None))
                 if len(unique_scopes) >= 2:
                     match = _fts_query(query)
+                    meta = self._get_active_node_meta() if match else None
                     active_scopes = tuple(
                         scope for scope in unique_scopes
-                        if self._conn.execute(
-                            "SELECT 1 FROM nodes WHERE scope = ? AND decayed = 0 LIMIT 1",
-                            (scope,),
-                        ).fetchone()
+                        if (
+                            bool(meta.rowids_by_scope.get(scope))
+                            if meta is not None
+                            else self._conn.execute(
+                                "SELECT 1 FROM nodes WHERE scope = ? AND decayed = 0 LIMIT 1",
+                                (scope,),
+                            ).fetchone()
+                        )
                     )
                     if (
                         match and len(active_scopes) >= 2
@@ -5593,7 +5956,7 @@ class MemoryStore:
                     ):
                         try:
                             winners = self._partitioned_content_winners(
-                                match, active_scopes, limit, include_unnamed=False,
+                                match, active_scopes, limit, include_unnamed=False, active_meta=meta,
                             )
                         except TypeError:
                             # SQLite can order mixed storage classes in legacy rows.
@@ -5628,6 +5991,7 @@ class MemoryStore:
         limit: int,
         *,
         include_unnamed: bool,
+        active_meta: _ActiveNodeMeta | None = None,
     ) -> dict[str | None, list[tuple[str, float]]]:
         groups: dict[str | None, list[tuple[float, float, float, str]]] = {
             scope: [] for scope in scopes
@@ -5635,33 +5999,63 @@ class MemoryStore:
         if include_unnamed:
             unnamed: list[tuple[float, float, float, str]] | None = []
             groups[None] = unnamed
-            sql = """
-                SELECT n.id, n.scope, bm25(nodes_fts), n.confidence, n.usefulness_score
-                FROM nodes_fts CROSS JOIN nodes n ON n.rowid = nodes_fts.rowid
-                WHERE nodes_fts MATCH ? AND n.decayed = 0
-            """
-            params: tuple[Any, ...] = (match,)
         else:
             unnamed = None
-            placeholders = ",".join("?" for _ in scopes)
-            sql = f"""
-                SELECT n.id, n.scope, bm25(nodes_fts), n.confidence, n.usefulness_score
-                FROM nodes_fts CROSS JOIN nodes n ON n.rowid = nodes_fts.rowid
-                WHERE nodes_fts MATCH ? AND n.decayed = 0 AND n.scope IN ({placeholders})
-            """
-            params = (match, *scopes)
-        with closing(self._conn.cursor()) as cursor:
-            cursor.row_factory = None
-            cursor.execute(sql, params)
-            for node_id, scope, score, confidence, usefulness in cursor:
+
+        if active_meta is not None:
+            allowed_rowids = (
+                active_meta.by_rowid
+                if include_unnamed
+                else active_meta.allowed_rowids(scopes)
+            )
+            self._conn.create_function("_lm_fts_ok", 1, allowed_rowids.__contains__)
+            with closing(self._conn.cursor()) as cursor:
+                cursor.row_factory = None
+                rows = cursor.execute(
+                    "SELECT rowid, bm25(nodes_fts) FROM nodes_fts"
+                    " WHERE nodes_fts MATCH ? AND _lm_fts_ok(rowid)",
+                    (match,),
+                ).fetchall()
+            by_rowid = active_meta.by_rowid
+            groups_get = groups.get
+            for rowid, score in rows:
+                node_id, scope, confidence, usefulness = by_rowid[rowid]
                 item = (-score, confidence, usefulness, node_id)
-                group = groups.get(scope, unnamed)
+                group = groups_get(scope, unnamed)
                 if group is None:
                     continue
                 if len(group) <= limit:
                     heappush(group, item)
                 else:
                     heappushpop(group, item)
+        else:
+            if include_unnamed:
+                sql = """
+                    SELECT n.id, n.scope, bm25(nodes_fts), n.confidence, n.usefulness_score
+                    FROM nodes_fts CROSS JOIN nodes n ON n.rowid = nodes_fts.rowid
+                    WHERE nodes_fts MATCH ? AND n.decayed = 0
+                """
+                params: tuple[Any, ...] = (match,)
+            else:
+                placeholders = ",".join("?" for _ in scopes)
+                sql = f"""
+                    SELECT n.id, n.scope, bm25(nodes_fts), n.confidence, n.usefulness_score
+                    FROM nodes_fts CROSS JOIN nodes n ON n.rowid = nodes_fts.rowid
+                    WHERE nodes_fts MATCH ? AND n.decayed = 0 AND n.scope IN ({placeholders})
+                """
+                params = (match, *scopes)
+            with closing(self._conn.cursor()) as cursor:
+                cursor.row_factory = None
+                cursor.execute(sql, params)
+                for node_id, scope, score, confidence, usefulness in cursor:
+                    item = (-score, confidence, usefulness, node_id)
+                    group = groups.get(scope, unnamed)
+                    if group is None:
+                        continue
+                    if len(group) <= limit:
+                        heappush(group, item)
+                    else:
+                        heappushpop(group, item)
 
         if include_unnamed:
             # Every whole-store winner is also a winner in its partition.
@@ -5796,6 +6190,12 @@ class MemoryStore:
         keys); rowids attribute each token instance back to its input.
         """
 
+        meta_sync = None
+        if self._active_node_meta is not None and self._active_node_meta_state is not None and self.cacheable_read:
+            if self._conn.total_changes == self._active_node_meta_state[1]:
+                dv = int(self._conn.execute("PRAGMA data_version").fetchone()[0])
+                if dv == self._active_node_meta_state[0]:
+                    meta_sync = (self._active_node_meta, dv)
         if not self._fts_term_tokenizer_ready:
             for statement in _FTS_TERM_TOKENIZER_SQL:
                 self._conn.execute(statement)
@@ -5811,6 +6211,9 @@ class MemoryStore:
                 "SELECT doc, term FROM temp.fts_term_tokenizer_instances"
             ):
                 instances.setdefault(int(row["doc"]), []).append(str(row["term"]))
+        if meta_sync is not None and self._active_node_meta is meta_sync[0] and self.cacheable_read:
+            if int(self._conn.execute("PRAGMA data_version").fetchone()[0]) == meta_sync[1]:
+                self._active_node_meta_state = (meta_sync[1], self._conn.total_changes)
         folded: dict[str, str | None] = {}
         for index, term in enumerate(terms):
             tokens = instances.get(index, [])

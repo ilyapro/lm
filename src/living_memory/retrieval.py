@@ -29,6 +29,7 @@ from math import log2, sqrt
 from typing import Any, Callable
 
 from living_memory import embeddings as _embeddings
+from living_memory import storage as _storage
 from living_memory.consolidation import memory_connect
 from living_memory.edge_derivation import CONTENT_REFERENCE_KIND, DERIVED_FROM_KIND
 from living_memory.embeddings import (
@@ -74,10 +75,15 @@ from living_memory.query_anchors import (
 )
 from living_memory.schema_dedup import collapse_schema_duplicates, schema_dedup_enabled
 from living_memory.relations import (
+    EDGE_KIND_CONTENT_REFERENCE,
+    EDGE_KIND_DERIVED_FROM,
+    EDGE_KIND_REJECTED_ALTERNATIVE,
     has_file_evidence,
     is_semantic_relation,
     needs_source_projection,
+    needs_source_projection_from_summary,
     source_relation_weight,
+    source_weight_from_summary,
 )
 from living_memory.scope import (
     ALL_SCOPES,
@@ -95,6 +101,7 @@ from living_memory.storage import (
     CHUNK_EMBEDDING_ITEMSIZE,
     MemoryStore,
     RecallCandidateNode,
+    RecallGraphEdge,
     _content_fingerprint,
     unpack_chunk_embedding,
 )
@@ -366,7 +373,7 @@ class _NodeAdjacency:
     source_clean: bool
     outgoing_targets: frozenset[str]
     tied_incoming_in_frontier: tuple[tuple[str, bool], ...]
-    source_edges: tuple[Connection, ...] | None = None
+    source_edges: tuple[Any, ...] | None = None
     source_neighbors: list[tuple[str, float]] | None = None
     source_tied_incoming_in_frontier: tuple[tuple[str, bool], ...] | None = None
 
@@ -2271,8 +2278,23 @@ class MemoryRecallService:
                 entry = metadata.get(node.id)
                 if entry is not None:
                     ctx, prov = entry
-                    node = replace(node, context=ctx, provenance=prov)
-                    result = replace(result, node=node)
+                    if ctx or prov or node.context or node.provenance:
+                        node = RecallCandidateNode(
+                            id=node.id,
+                            level=node.level,
+                            content=node.content,
+                            scope=node.scope,
+                            task=node.task,
+                            decayed=node.decayed,
+                            access_count=node.access_count,
+                            usefulness_score=node.usefulness_score,
+                            confidence=node.confidence,
+                            is_rejected_alternative=node.is_rejected_alternative,
+                            context=ctx,
+                            provenance=prov,
+                            source_traces=node.source_traces,
+                        )
+                        result = replace(result, node=node)
             prepared.append(result)
         return prepared
 
@@ -2871,6 +2893,17 @@ class MemoryRecallService:
             getattr(self.store.list_recall_connections, "__func__", None)
             is MemoryStore.list_recall_connections
         )
+        use_fast_graph_reader = (
+            use_readonly_meta
+            and _storage._connection_from_row is _storage._DEFAULT_CONNECTION_FROM_ROW
+            and _traversal is _DEFAULT_TRAVERSAL
+            and is_semantic_relation is _DEFAULT_IS_SEMANTIC_RELATION
+        )
+        required_edge_types: tuple[str, ...] | None = (
+            ("contradicts",) if decision_mode
+            else ("caused", "requires") if causal_mode
+            else None
+        )
 
         def neighbors_for_nodes(
             node_ids: list[str], *, source_only: bool = False,
@@ -2909,47 +2942,87 @@ class MemoryRecallService:
                             continue
                         tied_incoming = cached.source_tied_incoming_in_frontier
                     elif cached.source_edges is not None:
-                        projected: list[
-                            tuple[float, str, Connection, tuple[str, float]]
-                        ] = []
-                        for edge in cached.source_edges:
-                            sw = source_relation_weight(edge.type, edge.weight, edge.metadata)
-                            if sw <= 0.0:
+                        if use_fast_graph_reader:
+                            projected_fast: list[
+                                tuple[float, str, float, str, str, tuple[str, float]]
+                            ] = []
+                            for gedge in cached.source_edges:
+                                src, tgt, ctype, raw_w, created_at, _kc, _fe, _fpf, source_cap = gedge
+                                sw = source_weight_from_summary(ctype, raw_w, source_cap)
+                                if sw <= 0.0:
+                                    continue
+                                trav = _traversal_from_graph_edge(
+                                    gedge, node_id, causal_mode=causal_mode,
+                                    decision_mode=decision_mode, weight_override=sw,
+                                )
+                                if trav is not None:
+                                    projected_fast.append((sw, created_at, raw_w, src, tgt, trav))
+                            projected_fast.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                            if any(
+                                (left[0], left[1]) == (right[0], right[1])
+                                and left[2] != right[2]
+                                for left, right in zip(projected_fast, projected_fast[1:])
+                            ):
                                 continue
-                            source_edge = edge if sw == edge.weight else replace(edge, weight=sw)
-                            trav = _traversal(
-                                source_edge, node_id, causal_mode=causal_mode,
-                                decision_mode=decision_mode,
-                            )
-                            if trav is not None:
-                                projected.append((sw, edge.created_at, edge, trav))
-                        projected.sort(key=lambda item: (item[0], item[1]), reverse=True)
-                        if any(
-                            (left[0], left[1]) == (right[0], right[1])
-                            and left[2].weight != right[2].weight
-                            for left, right in zip(projected, projected[1:])
-                        ):
-                            # Projection created a tie that was not present in
-                            # the discovery SQL. Its legacy scan order is not
-                            # recoverable from the raw-weight ordering.
-                            continue
-                        source_tied_incoming: dict[str, bool] = {}
-                        for index, (sw, created_at, edge, _) in enumerate(projected):
-                            prev_tie = (
-                                index > 0
-                                and (projected[index - 1][0], projected[index - 1][1])
-                                == (sw, created_at)
-                            )
-                            next_tie = (
-                                index + 1 < len(projected)
-                                and (projected[index + 1][0], projected[index + 1][1])
-                                == (sw, created_at)
-                            )
-                            if (prev_tie or next_tie) and edge.target_id == node_id and edge.source_id != node_id:
-                                source_tied_incoming[edge.source_id] = edge.source_id in requested_set
-                        cached.source_neighbors = [item[3] for item in projected]
-                        cached.source_tied_incoming_in_frontier = tuple(source_tied_incoming.items())
-                        tied_incoming = cached.source_tied_incoming_in_frontier
+                            source_tied_incoming: dict[str, bool] = {}
+                            for index, (sw, created_at, _rw, src, tgt, _) in enumerate(projected_fast):
+                                prev_tie = (
+                                    index > 0
+                                    and (projected_fast[index - 1][0], projected_fast[index - 1][1])
+                                    == (sw, created_at)
+                                )
+                                next_tie = (
+                                    index + 1 < len(projected_fast)
+                                    and (projected_fast[index + 1][0], projected_fast[index + 1][1])
+                                    == (sw, created_at)
+                                )
+                                if (prev_tie or next_tie) and tgt == node_id and src != node_id:
+                                    source_tied_incoming[src] = src in requested_set
+                            cached.source_neighbors = [item[5] for item in projected_fast]
+                            cached.source_tied_incoming_in_frontier = tuple(source_tied_incoming.items())
+                            tied_incoming = cached.source_tied_incoming_in_frontier
+                        else:
+                            projected: list[
+                                tuple[float, str, Connection, tuple[str, float]]
+                            ] = []
+                            for edge in cached.source_edges:
+                                sw = source_relation_weight(edge.type, edge.weight, edge.metadata)
+                                if sw <= 0.0:
+                                    continue
+                                source_edge = edge if sw == edge.weight else replace(edge, weight=sw)
+                                trav = _traversal(
+                                    source_edge, node_id, causal_mode=causal_mode,
+                                    decision_mode=decision_mode,
+                                )
+                                if trav is not None:
+                                    projected.append((sw, edge.created_at, edge, trav))
+                            projected.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                            if any(
+                                (left[0], left[1]) == (right[0], right[1])
+                                and left[2].weight != right[2].weight
+                                for left, right in zip(projected, projected[1:])
+                            ):
+                                # Projection created a tie that was not present in
+                                # the discovery SQL. Its legacy scan order is not
+                                # recoverable from the raw-weight ordering.
+                                continue
+                            source_tied_incoming = {}
+                            for index, (sw, created_at, edge, _) in enumerate(projected):
+                                prev_tie = (
+                                    index > 0
+                                    and (projected[index - 1][0], projected[index - 1][1])
+                                    == (sw, created_at)
+                                )
+                                next_tie = (
+                                    index + 1 < len(projected)
+                                    and (projected[index + 1][0], projected[index + 1][1])
+                                    == (sw, created_at)
+                                )
+                                if (prev_tie or next_tie) and edge.target_id == node_id and edge.source_id != node_id:
+                                    source_tied_incoming[edge.source_id] = edge.source_id in requested_set
+                            cached.source_neighbors = [item[3] for item in projected]
+                            cached.source_tied_incoming_in_frontier = tuple(source_tied_incoming.items())
+                            tied_incoming = cached.source_tied_incoming_in_frontier
                     else:
                         continue
                     if not all(
@@ -2988,83 +3061,169 @@ class MemoryRecallService:
             )
             query_ids = missing if (partial_safe or optimistic_source_partial) else node_ids
             query_frontier = missing_set if (partial_safe or optimistic_source_partial) else requested_set
-            if use_readonly_meta:
-                connections = self.store.list_recall_connections(
-                    query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
-                    readonly_metadata=True,
-                )
-            else:
-                connections = self.store.list_recall_connections(
-                    query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
-                )
-            if optimistic_source_partial:
-                reusable_targets = frozenset().union(*(
-                    node_observations[node_id].outgoing_targets for node_id in reusable
-                ))
-                if any(
-                    node_id in reusable_targets and len(edges) >= MAX_NEIGHBORS_PER_NODE
-                    for node_id, edges in connections.items()
+
+            if use_fast_graph_reader:
+                if (decision_mode and causal_mode) or (
+                    required_edge_types is not None
+                    and not self.store.has_any_connection_of_types(query_ids, required_edge_types)
                 ):
-                    query_ids = node_ids
-                    query_frontier = requested_set
-                    optimistic_source_partial = False
-                    if use_readonly_meta:
-                        connections = self.store.list_recall_connections(
-                            query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
-                            readonly_metadata=True,
-                        )
-                    else:
-                        connections = self.store.list_recall_connections(
-                            query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
-                        )
-            fetched: dict[str, list[tuple[str, float]]] = {node_id: [] for node_id in connections}
-            batch_needs_projection = False
-            for node_id, edges in connections.items():
-                node_needs_projection = False
-                node_has_file_evidence = False
-                for edge in edges:
-                    if not source_only and needs_source_projection(
-                        edge.type, edge.weight, edge.metadata
+                    fetched_empty: dict[str, list[tuple[str, float]]] = {
+                        node_id: [] for node_id in query_ids
+                    }
+                    merged = partial_safe or optimistic_source_partial
+                    neighbors = {**reusable, **fetched_empty} if merged else fetched_empty
+                    observations[key] = neighbors
+                    if not source_only and not merged:
+                        observations[(True, batch_ids)] = neighbors
+                    return neighbors
+
+                graph_edges = self.store._list_recall_graph_edges(
+                    query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
+                )
+                if optimistic_source_partial:
+                    reusable_targets = frozenset().union(*(
+                        node_observations[node_id].outgoing_targets for node_id in reusable
+                    ))
+                    if any(
+                        node_id in reusable_targets and len(edges) >= MAX_NEIGHBORS_PER_NODE
+                        for node_id, edges in graph_edges.items()
                     ):
-                        historical_edges = True
-                        batch_needs_projection = True
-                        node_needs_projection = True
-                        if edge.type == "related" and has_file_evidence(edge.metadata):
-                            node_has_file_evidence = True
-                    traversal = _traversal(
-                        edge, node_id, causal_mode=causal_mode,
-                        decision_mode=decision_mode,
-                    )
-                    if traversal is not None:
-                        fetched[node_id].append(traversal)
-                if not source_only and len(edges) < MAX_NEIGHBORS_PER_NODE:
-                    tied_incoming: dict[str, bool] = {}
-                    for index, edge in enumerate(edges):
-                        prev_tie = (
-                            index > 0
-                            and (edges[index - 1].weight, edges[index - 1].created_at)
-                            == (edge.weight, edge.created_at)
+                        query_ids = node_ids
+                        query_frontier = requested_set
+                        optimistic_source_partial = False
+                        graph_edges = self.store._list_recall_graph_edges(
+                            query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
                         )
-                        next_tie = (
-                            index + 1 < len(edges)
-                            and (edges[index + 1].weight, edges[index + 1].created_at)
-                            == (edge.weight, edge.created_at)
+                fetched: dict[str, list[tuple[str, float]]] = {node_id: [] for node_id in graph_edges}
+                batch_needs_projection = False
+                for node_id, edges in graph_edges.items():
+                    node_needs_projection = False
+                    node_has_file_evidence = False
+                    node_fetched = fetched[node_id]
+                    for gedge in edges:
+                        src, tgt, ctype, weight, _ca, _kc, file_ev, file_proj_forced, source_cap = gedge
+                        if not source_only and needs_source_projection_from_summary(
+                            ctype, weight, file_proj_forced, source_cap,
+                        ):
+                            historical_edges = True
+                            batch_needs_projection = True
+                            node_needs_projection = True
+                            if ctype == "related" and file_ev:
+                                node_has_file_evidence = True
+                        traversal = _traversal_from_graph_edge(
+                            gedge, node_id, causal_mode=causal_mode,
+                            decision_mode=decision_mode,
                         )
-                        if (prev_tie or next_tie) and edge.target_id == node_id and edge.source_id != node_id:
-                            tied_incoming[edge.source_id] = edge.source_id in query_frontier
-                    node_observations[node_id] = _NodeAdjacency(
-                        neighbors=fetched[node_id],
-                        source_clean=not node_needs_projection,
-                        outgoing_targets=frozenset(
-                            edge.target_id for edge in edges if edge.source_id == node_id
-                        ),
-                        tied_incoming_in_frontier=tuple(tied_incoming.items()),
-                        source_edges=(
-                            tuple(edges)
-                            if node_needs_projection and not node_has_file_evidence
-                            else None
-                        ),
+                        if traversal is not None:
+                            node_fetched.append(traversal)
+                    if not source_only and len(edges) < MAX_NEIGHBORS_PER_NODE:
+                        tied_incoming = {}
+                        n_edges = len(edges)
+                        for index, gedge in enumerate(edges):
+                            w_i, ca_i = gedge[3], gedge[4]
+                            prev_tie = (
+                                index > 0
+                                and edges[index - 1][3] == w_i
+                                and edges[index - 1][4] == ca_i
+                            )
+                            next_tie = (
+                                index + 1 < n_edges
+                                and edges[index + 1][3] == w_i
+                                and edges[index + 1][4] == ca_i
+                            )
+                            if (prev_tie or next_tie) and gedge[1] == node_id and gedge[0] != node_id:
+                                tied_incoming[gedge[0]] = gedge[0] in query_frontier
+                        node_observations[node_id] = _NodeAdjacency(
+                            neighbors=node_fetched,
+                            source_clean=not node_needs_projection,
+                            outgoing_targets=frozenset(
+                                gedge[1] for gedge in edges if gedge[0] == node_id
+                            ),
+                            tied_incoming_in_frontier=tuple(tied_incoming.items()),
+                            source_edges=(
+                                tuple(edges)
+                                if node_needs_projection and not node_has_file_evidence
+                                else None
+                            ),
+                        )
+            else:
+                if use_readonly_meta:
+                    connections = self.store.list_recall_connections(
+                        query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
+                        readonly_metadata=True,
                     )
+                else:
+                    connections = self.store.list_recall_connections(
+                        query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
+                    )
+                if optimistic_source_partial:
+                    reusable_targets = frozenset().union(*(
+                        node_observations[node_id].outgoing_targets for node_id in reusable
+                    ))
+                    if any(
+                        node_id in reusable_targets and len(edges) >= MAX_NEIGHBORS_PER_NODE
+                        for node_id, edges in connections.items()
+                    ):
+                        query_ids = node_ids
+                        query_frontier = requested_set
+                        optimistic_source_partial = False
+                        if use_readonly_meta:
+                            connections = self.store.list_recall_connections(
+                                query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
+                                readonly_metadata=True,
+                            )
+                        else:
+                            connections = self.store.list_recall_connections(
+                                query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
+                            )
+                fetched = {node_id: [] for node_id in connections}
+                batch_needs_projection = False
+                for node_id, edges in connections.items():
+                    node_needs_projection = False
+                    node_has_file_evidence = False
+                    for edge in edges:
+                        if not source_only and needs_source_projection(
+                            edge.type, edge.weight, edge.metadata
+                        ):
+                            historical_edges = True
+                            batch_needs_projection = True
+                            node_needs_projection = True
+                            if edge.type == "related" and has_file_evidence(edge.metadata):
+                                node_has_file_evidence = True
+                        traversal = _traversal(
+                            edge, node_id, causal_mode=causal_mode,
+                            decision_mode=decision_mode,
+                        )
+                        if traversal is not None:
+                            fetched[node_id].append(traversal)
+                    if not source_only and len(edges) < MAX_NEIGHBORS_PER_NODE:
+                        tied_incoming = {}
+                        for index, edge in enumerate(edges):
+                            prev_tie = (
+                                index > 0
+                                and (edges[index - 1].weight, edges[index - 1].created_at)
+                                == (edge.weight, edge.created_at)
+                            )
+                            next_tie = (
+                                index + 1 < len(edges)
+                                and (edges[index + 1].weight, edges[index + 1].created_at)
+                                == (edge.weight, edge.created_at)
+                            )
+                            if (prev_tie or next_tie) and edge.target_id == node_id and edge.source_id != node_id:
+                                tied_incoming[edge.source_id] = edge.source_id in query_frontier
+                        node_observations[node_id] = _NodeAdjacency(
+                            neighbors=fetched[node_id],
+                            source_clean=not node_needs_projection,
+                            outgoing_targets=frozenset(
+                                edge.target_id for edge in edges if edge.source_id == node_id
+                            ),
+                            tied_incoming_in_frontier=tuple(tied_incoming.items()),
+                            source_edges=(
+                                tuple(edges)
+                                if node_needs_projection and not node_has_file_evidence
+                                else None
+                            ),
+                        )
 
             merged = partial_safe or optimistic_source_partial
             neighbors = {**reusable, **fetched} if merged else fetched
@@ -3562,9 +3721,12 @@ class _LexicalMatcher:
         "_use_default_canonical",
         "_identifier_terms",
         "_ascii_identifier_terms",
+        "_all_ident_ascii",
         "_identifier_set",
         "_prefix_targets",
         "_ascii_prefix_targets",
+        "_prefix_entries",
+        "_ascii_prefix_entries",
         "_token_terms",
         "_token_cache",
     )
@@ -3580,9 +3742,12 @@ class _LexicalMatcher:
             self._use_default_canonical = True
             self._identifier_terms: tuple[str, ...] = ()
             self._ascii_identifier_terms: tuple[str, ...] = ()
+            self._all_ident_ascii = True
             self._identifier_set: frozenset[str] = frozenset()
             self._prefix_targets: tuple[tuple[str, frozenset[str]], ...] = ()
             self._ascii_prefix_targets: tuple[tuple[str, frozenset[str]], ...] = ()
+            self._prefix_entries: tuple[tuple[str, int, str | None, str | None, frozenset[str]], ...] = ()
+            self._ascii_prefix_entries: tuple[tuple[str, int, str | None, str | None, frozenset[str]], ...] = ()
             self._token_terms: frozenset[str] = frozenset()
             return
 
@@ -3609,6 +3774,7 @@ class _LexicalMatcher:
 
         self._identifier_terms = tuple(identifiers)
         self._ascii_identifier_terms = tuple(ident for ident in identifiers if ident.isascii())
+        self._all_ident_ascii = len(self._ascii_identifier_terms) == len(self._identifier_terms)
         self._identifier_set = frozenset(identifiers)
         self._token_terms = frozenset(token_terms)
 
@@ -3640,6 +3806,23 @@ class _LexicalMatcher:
             item for item in self._prefix_targets if item[0].isascii()
         )
 
+        def _build_entries(
+            items: tuple[tuple[str, frozenset[str]], ...],
+        ) -> tuple[tuple[str, int, str | None, str | None, frozenset[str]], ...]:
+            entries = []
+            for prefix, targets in items:
+                single = next(iter(targets)) if len(targets) == 1 else None
+                exact: str | None = None
+                if self._use_default_canonical and prefix not in _EVIDENCE_STOP_WORDS:
+                    canonical = _canonical_token_for_policy(prefix, cyrillic)
+                    if canonical in self._token_terms:
+                        exact = canonical
+                entries.append((prefix, len(prefix), single, exact, targets))
+            return tuple(entries)
+
+        self._prefix_entries = _build_entries(self._prefix_targets)
+        self._ascii_prefix_entries = _build_entries(self._ascii_prefix_targets)
+
     def matched_terms(self, content: str) -> set[str]:
         if not self.term_count or not content:
             return set()
@@ -3654,10 +3837,20 @@ class _LexicalMatcher:
         matched: set[str] = set()
         ident_terms = self._ascii_identifier_terms if is_ascii else self._identifier_terms
         if ident_terms:
-            folded = low if is_ascii else content.casefold()
+            if is_ascii:
+                folded = low
+            elif self._all_ident_ascii and not (
+                "ß" in low or "ſ" in low or "ﬀ" in low or "ﬁ" in low or "ﬂ" in low
+                or "ﬃ" in low or "ﬄ" in low or "ﬅ" in low or "ﬆ" in low
+            ):
+                # None of the 9 Unicode characters whose casefold differs from lower()
+                # and produces ASCII appear in `low`, so `low` matches ASCII identifiers identically.
+                folded = low
+            else:
+                folded = content.casefold()
             if len(folded) == len(content):
                 for ident in ident_terms:
-                    if _has_maximal_identifier(content, folded, ident):
+                    if ident in folded and _has_maximal_identifier(content, folded, ident):
                         matched.add(ident)
             elif any(ident in folded for ident in ident_terms):
                 ident_set = self._identifier_set
@@ -3666,8 +3859,8 @@ class _LexicalMatcher:
                     if cf in ident_set:
                         matched.add(cf)
 
-        prefix_targets = self._ascii_prefix_targets if is_ascii else self._prefix_targets
-        if not prefix_targets or len(matched) == self.term_count:
+        prefix_entries = self._ascii_prefix_entries if is_ascii else self._prefix_entries
+        if not prefix_entries or len(matched) == self.term_count:
             return matched
 
         low_norm = low if is_ascii or "ё" not in low else low.replace("ё", "е")
@@ -3681,24 +3874,36 @@ class _LexicalMatcher:
         term_count = self.term_count
         find = low_norm.find
 
-        for prefix, targets in prefix_targets:
-            if targets <= matched:
+        for prefix, plen, single, exact, targets in prefix_entries:
+            if single is not None:
+                if single in matched:
+                    continue
+            elif targets <= matched:
                 continue
             pos = find(prefix)
             if pos == -1:
                 continue
-            plen = len(prefix)
             while pos != -1:
                 if pos > 0 and low_norm[pos - 1].isalnum():
                     if not ("a" <= content[pos - 1] <= "z" and "A" <= content[pos] <= "Z"):
                         pos = find(prefix, pos + 1)
                         continue
-                end = pos + plen if content[pos:pos + plen].islower() else pos + 1
+                head = content[pos:pos + plen]
+                if head.islower() or head.isupper() or head[1:].islower():
+                    end = pos + plen
+                else:
+                    end = pos + 1
                 while end < length and low_norm[end].isalnum():
                     if "a" <= content[end - 1] <= "z" and "A" <= content[end] <= "Z":
                         break
                     end += 1
-                if end - pos >= plen:
+                if end - pos == plen and exact is not None:
+                    matched.add(exact)
+                    if len(matched) == term_count:
+                        return matched
+                    if single is not None or targets <= matched:
+                        break
+                elif end - pos >= plen:
                     raw = low_norm[pos:end]
                     if raw not in stop_words:
                         canonical = token_cache.get(raw)
@@ -3713,7 +3918,7 @@ class _LexicalMatcher:
                             matched.add(canonical)
                             if len(matched) == term_count:
                                 return matched
-                            if targets <= matched:
+                            if single is not None or targets <= matched:
                                 break
                 pos = find(prefix, end)
         return matched
@@ -3806,6 +4011,71 @@ def _traversal(
     elif connection.type == "requires":
         factor = 0.85 if forward else 0.45
     elif connection.type == "supersedes":
+        factor = 0.35 if forward else 1.15
+    else:
+        factor = 0.0
+
+    score = base * factor
+    if score <= 0.0:
+        return None
+    return neighbor, score
+
+
+_DEFAULT_TRAVERSAL = _traversal
+_DEFAULT_IS_SEMANTIC_RELATION = is_semantic_relation
+
+
+def _traversal_from_graph_edge(
+    edge: RecallGraphEdge,
+    current_id: str,
+    *,
+    causal_mode: bool,
+    decision_mode: bool = False,
+    weight_override: float | None = None,
+) -> tuple[str, float] | None:
+    """Fast equivalent of ``_traversal`` for SQL-validated lightweight graph edges."""
+    src, tgt, ctype, weight, _ca, kind_code, _fe, _fpf, _sc = edge
+    rejected_alternative = (
+        ctype == "contradicts" and kind_code == EDGE_KIND_REJECTED_ALTERNATIVE
+    )
+    if decision_mode:
+        if not rejected_alternative:
+            return None
+    elif rejected_alternative:
+        return None
+
+    if causal_mode and ctype not in ("caused", "requires"):
+        return None
+
+    if src == current_id:
+        neighbor = tgt
+        forward = True
+    elif tgt == current_id:
+        neighbor = src
+        forward = False
+    else:
+        return None
+
+    base = max(0.0, weight if weight_override is None else weight_override)
+    if rejected_alternative:
+        factor = 1.0
+    elif ctype == "related":
+        if kind_code == EDGE_KIND_DERIVED_FROM:
+            factor = 0.5 if forward else 0.95
+        elif kind_code == EDGE_KIND_CONTENT_REFERENCE:
+            factor = 0.75 if forward else 0.9
+        else:
+            factor = 0.65
+    elif ctype == "contradicts":
+        factor = 0.35
+    elif ctype == "caused":
+        if causal_mode:
+            factor = 0.25 if forward else 1.0
+        else:
+            factor = 0.75 if forward else 0.85
+    elif ctype == "requires":
+        factor = 0.85 if forward else 0.45
+    elif ctype == "supersedes":
         factor = 0.35 if forward else 1.15
     else:
         factor = 0.0

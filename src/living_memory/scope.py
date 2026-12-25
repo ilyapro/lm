@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,22 @@ from typing import Any
 GLOBAL_SCOPE = "global"
 # Trailing entry of a plan that admits every scope it does not name.
 ALL_SCOPES = "*"
+
+
+@lru_cache(maxsize=128)
+def _scope_plan_layout(
+    scopes: tuple[str, ...],
+) -> tuple[bool, tuple[str, ...], dict[str, int], int, dict[str, int], int]:
+    restricted = ALL_SCOPES not in scopes
+    named = tuple(scope for scope in scopes if scope != ALL_SCOPES)
+    default_rank = len(named) - (0 if restricted else 1)
+    ranks: dict[str, int] = {}
+    for index, scope in enumerate(named):
+        ranks.setdefault(scope, index)
+    n_named = len(named)
+    boosts = {scope: max(0, n_named - index - 1) for scope, index in ranks.items()}
+    default_boost = max(0, n_named - default_rank - 1)
+    return restricted, named, ranks, default_rank, boosts, default_boost
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,11 +47,11 @@ class ScopePlan:
 
     @property
     def restricted(self) -> bool:
-        return ALL_SCOPES not in self.scopes
+        return _scope_plan_layout(self.scopes)[0]
 
     @property
     def named_scopes(self) -> tuple[str, ...]:
-        return tuple(scope for scope in self.scopes if scope != ALL_SCOPES)
+        return _scope_plan_layout(self.scopes)[1]
 
     @property
     def search_scopes(self) -> tuple[str | None, ...]:
@@ -54,15 +71,18 @@ class ScopePlan:
     def rank(self, scope: str) -> int:
         """Position among the named scopes; an unnamed admitted scope ranks broadest."""
 
-        named = self.named_scopes
-        if scope in named:
-            return named.index(scope)
-        return len(named) - (0 if self.restricted else 1)
+        _restricted, _named, ranks, default_rank, _boosts, _default_boost = _scope_plan_layout(
+            self.scopes
+        )
+        return ranks.get(scope, default_rank)
 
     def boost_steps(self, scope: str) -> int:
         """How many named scopes rank below ``scope`` (0 for the broadest)."""
 
-        return max(0, len(self.named_scopes) - self.rank(scope) - 1)
+        _restricted, _named, _ranks, _default_rank, boosts, default_boost = _scope_plan_layout(
+            self.scopes
+        )
+        return boosts.get(scope, default_boost)
 
 
 class ScopeResolver:
