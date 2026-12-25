@@ -757,11 +757,12 @@ def test_prune_recall_telemetry_cleans_orphan_child_tables_preserving_invariants
         # recall_lookup_events:
         # - earliest row MUST be kept (observability epoch MIN(occurred_at)).
         # - expired row not in map_reads -> deleted.
-        # - expired row referenced by recall_map_reads -> MUST be kept!
+        # - multi-node batch lookup where one node_id is in recall_map_reads and a sibling
+        #   node_id is not -> map_read node kept, sibling node deleted (no column shadowing!).
         # - recent row -> kept.
         lk_epoch = store.record_lookup_event([live_hub.id], occurred_at=old_1)
         lk_expired = store.record_lookup_event([live_hub.id], occurred_at=old_2)
-        lk_map_read = store.record_lookup_event([live_hub.id], occurred_at=old_3)
+        lk_map_read = store.record_lookup_event([live_hub.id, live_lifted_used.id], occurred_at=old_3)
         lk_recent = store.record_lookup_event([live_hub.id], occurred_at=recent)
         with store.transaction():
             store.connection.execute(
@@ -816,14 +817,14 @@ def test_prune_recall_telemetry_cleans_orphan_child_tables_preserving_invariants
         assert dry["counts"]["recall_feedback_marks"] == 2
         assert dry["counts"]["recall_explicit_credit"] == 3
         assert dry["counts"]["recall_credit_ledger"] == 2
-        assert dry["counts"]["recall_lookup_events"] == 1
+        assert dry["counts"]["recall_lookup_events"] == 2
         assert dry["counts"]["query_irrelevance"] == 3
 
         applied = maintenance.prune_recall_telemetry(store, max_age_days=14, batch_size=2, now=now, apply=True)
         assert applied["counts"]["recall_feedback_marks"] == 2
         assert applied["counts"]["recall_explicit_credit"] == 3
         assert applied["counts"]["recall_credit_ledger"] == 2
-        assert applied["counts"]["recall_lookup_events"] == 1
+        assert applied["counts"]["recall_lookup_events"] == 2
         assert applied["counts"]["query_irrelevance"] == 3
 
         # 100% invariant hub suppression verdicts & demotions & lookup observability epoch!
@@ -831,11 +832,15 @@ def test_prune_recall_telemetry_cleans_orphan_child_tables_preserving_invariants
         assert hubs.hub_demotions(store) == demotions_before
         assert store._first_recorded_lookup_at() == epoch_before
 
-        # Exact survivors in recall_lookup_events: epoch, map_read, recent (lk_expired deleted).
+        # Exact survivors in recall_lookup_events: epoch, map_read(live_hub only), recent.
         kept_lookups = {
-            r[0] for r in store.connection.execute("SELECT lookup_event_id FROM recall_lookup_events")
+            (r[0], r[1]) for r in store.connection.execute("SELECT lookup_event_id, node_id FROM recall_lookup_events")
         }
-        assert kept_lookups == {lk_epoch, lk_map_read, lk_recent}
+        assert kept_lookups == {
+            (lk_epoch, live_hub.id),
+            (lk_map_read, live_hub.id),
+            (lk_recent, live_hub.id),
+        }
 
         # Exact survivors in query_irrelevance: old active live pair + recent cancelled pair.
         kept_qi = {

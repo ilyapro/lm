@@ -7997,7 +7997,9 @@ class MemoryStore:
 
             # 5. Safe expired recall_lookup_events (preserving MIN(occurred_at) & map reads).
             if expired_lookup_keys and RECALL_LOOKUP_EVENT_TABLE in present:
-                bare_lookup_where = self._safe_expired_lookup_events_where(present, "")
+                bare_lookup_where = self._safe_expired_lookup_events_where(
+                    present, RECALL_LOOKUP_EVENT_TABLE,
+                )
                 for lookup_id, node_id in expired_lookup_keys:
                     cur = self._conn.execute(
                         f"""
@@ -8010,7 +8012,9 @@ class MemoryStore:
 
             # 6. Dead query_irrelevance rows (decayed/missing endpoints or expired cancellations).
             if dead_irrelevance_keys and QUERY_IRRELEVANCE_TABLE in present:
-                bare_qi_where = self._dead_query_irrelevance_where(present, "")
+                bare_qi_where = self._dead_query_irrelevance_where(
+                    present, QUERY_IRRELEVANCE_TABLE,
+                )
                 for anchor_id, node_id in dead_irrelevance_keys:
                     cur = self._conn.execute(
                         f"""
