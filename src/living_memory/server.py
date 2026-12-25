@@ -6,6 +6,7 @@ from argparse import ArgumentParser
 from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import wraps
@@ -874,6 +875,68 @@ _CONSOLIDATE_DESCRIPTION = (
     "elsewhere (anti-pattern: lookup-table-as-learning)."
 )
 
+ACCESS_LOG_MODES = ("errors", "all", "off")
+DEFAULT_ACCESS_LOG_MODE = "errors"
+
+
+class _SuppressRoutineAccessLogFilter(logging.Filter):
+    """Drop routine 2xx HTTP access records while keeping 3xx/4xx/5xx and warnings."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno >= logging.WARNING:
+            return True
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 5:
+            status = args[4]
+            if isinstance(status, int) and 200 <= status < 300:
+                return False
+        return True
+
+
+def _normalize_access_log_mode(access_log: str | None) -> str:
+    raw = (access_log or "").strip().lower()
+    if not raw:
+        return DEFAULT_ACCESS_LOG_MODE
+    if raw not in ACCESS_LOG_MODES:
+        raise ValueError(
+            f"Invalid access log mode {access_log!r}: expected one of {', '.join(ACCESS_LOG_MODES)}."
+        )
+    return raw
+
+
+def _access_error_only_log_config() -> dict[str, Any]:
+    """Return uvicorn dictConfig that suppresses routine 2xx access logs."""
+
+    try:
+        from uvicorn.config import LOGGING_CONFIG
+    except ImportError:
+        base: dict[str, Any] = {
+            "version": 1,
+            "disable_existing_loggers": False,
+            "handlers": {
+                "default": {"class": "logging.StreamHandler", "stream": "ext://sys.stderr"},
+                "access": {"class": "logging.StreamHandler", "stream": "ext://sys.stdout"},
+            },
+            "loggers": {
+                "uvicorn": {"handlers": ["default"], "level": "INFO", "propagate": False},
+                "uvicorn.error": {"level": "INFO"},
+                "uvicorn.access": {"handlers": ["access"], "level": "INFO", "propagate": False},
+            },
+        }
+    else:
+        base = deepcopy(LOGGING_CONFIG)
+    filters = base.setdefault("filters", {})
+    filters["suppress_routine_2xx"] = {
+        "()": "living_memory.server._SuppressRoutineAccessLogFilter",
+    }
+    access_handler = base.setdefault("handlers", {}).setdefault("access", {})
+    existing_filters = list(access_handler.get("filters") or [])
+    if "suppress_routine_2xx" not in existing_filters:
+        existing_filters.append("suppress_routine_2xx")
+    access_handler["filters"] = existing_filters
+    return base
+
+
 def _tls_uvicorn_config(
     tls_cert: str | None, tls_key: str | None
 ) -> dict[str, Any] | None:
@@ -895,6 +958,29 @@ def _tls_uvicorn_config(
             "and --tls-key/LM_TLS_KEY together (or neither for plain HTTP)."
         )
     return {"ssl_certfile": cert, "ssl_keyfile": key}
+
+
+def _build_uvicorn_config(
+    tls_cert: str | None,
+    tls_key: str | None,
+    *,
+    access_log: str | None = None,
+) -> dict[str, Any]:
+    """Compose uvicorn TLS and HTTP access-log settings for HTTP/SSE transport."""
+
+    mode = _normalize_access_log_mode(access_log)
+    config: dict[str, Any] = {}
+    tls_config = _tls_uvicorn_config(tls_cert, tls_key)
+    if tls_config is not None:
+        config.update(tls_config)
+    if mode == "off":
+        config["access_log"] = False
+    elif mode == "all":
+        config["access_log"] = True
+    else:
+        config["access_log"] = True
+        config["log_config"] = _access_error_only_log_config()
+    return config
 
 
 def _is_jsonrpc_notification(body: bytes) -> bool:
@@ -1039,6 +1125,7 @@ def run_server(
     port: int = 8000,
     tls_cert: str | None = None,
     tls_key: str | None = None,
+    access_log: str | None = None,
 ) -> None:
     mcp = create_mcp_server(
         db_path=db_path,
@@ -1053,9 +1140,12 @@ def run_server(
         mcp.run(**run_kwargs)
         return
     run_kwargs.update({"transport": transport, "host": host, "port": port})
-    tls_config = _tls_uvicorn_config(tls_cert, tls_key)
-    if tls_config is not None:
-        run_kwargs["uvicorn_config"] = tls_config
+    effective_access_log = access_log if access_log is not None else os.environ.get("LM_ACCESS_LOG")
+    uvicorn_config = _build_uvicorn_config(
+        tls_cert, tls_key, access_log=effective_access_log,
+    )
+    if uvicorn_config:
+        run_kwargs["uvicorn_config"] = uvicorn_config
     # Attach the session-less notification shim as ASGI middleware so a client that
     # fires notifications/roots/list_changed before it has threaded the session id
     # (e.g. agy over a higher-latency path) gets 202 instead of a fatal 400. Going
@@ -1075,6 +1165,7 @@ def main(argv: list[str] | None = None) -> int:
     default_scope = args.default_scope or os.environ.get("LM_DEFAULT_SCOPE") or os.environ.get("LM_SCOPE")
     tls_cert = args.tls_cert or os.environ.get("LM_TLS_CERT")
     tls_key = args.tls_key or os.environ.get("LM_TLS_KEY")
+    access_log = args.access_log or os.environ.get("LM_ACCESS_LOG")
     if args.embedding:
         os.environ["LIVING_MEMORY_EMBEDDING_BACKEND"] = args.embedding
     try:
@@ -1087,6 +1178,7 @@ def main(argv: list[str] | None = None) -> int:
             port=args.port,
             tls_cert=tls_cert,
             tls_key=tls_key,
+            access_log=access_log,
         )
     except ModuleNotFoundError as exc:
         print(str(exc), file=sys.stderr)
@@ -3001,6 +3093,16 @@ def _build_parser() -> ArgumentParser:
         dest="embedding",
         help="Embedding backend override (e.g. 'hash', 'online', 'auto'). "
              "Sets LIVING_MEMORY_EMBEDDING_BACKEND for the running server.",
+    )
+    parser.add_argument(
+        "--access-log",
+        dest="access_log",
+        choices=ACCESS_LOG_MODES,
+        default=None,
+        help="HTTP access log policy for uvicorn ('errors' suppresses routine 2xx "
+             "requests while keeping 3xx/4xx/5xx and server lifecycle/error logs; "
+             "'off' disables access logs; 'all' logs every HTTP request). "
+             "Also reads LM_ACCESS_LOG (CLI wins, default: errors).",
     )
     return parser
 

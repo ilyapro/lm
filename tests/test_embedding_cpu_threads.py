@@ -212,6 +212,57 @@ def test_tokenizers_parallelism_preserves_explicit_value(
     assert os.environ.get("TOKENIZERS_PARALLELISM") == "true"
 
 
+def test_blas_thread_policy_caps_openblas_and_respects_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+    from living_memory import embeddings as emb_module
+
+    class _FakeLib:
+        def __init__(self, api: str, num_threads: int) -> None:
+            self.user_api = api
+            self.num_threads = num_threads
+            self.set_calls: list[int] = []
+
+        def set_num_threads(self, count: int) -> None:
+            self.set_calls.append(count)
+            self.num_threads = count
+
+    blas_lib = _FakeLib("blas", 16)
+    omp_lib = _FakeLib("openmp", 16)
+
+    class _FakeController:
+        def __init__(self) -> None:
+            self.lib_controllers = [blas_lib, omp_lib]
+
+    fake_tp = types.SimpleNamespace(ThreadpoolController=_FakeController)
+    monkeypatch.setitem(sys.modules, "threadpoolctl", fake_tp)
+
+    _clear_thread_env(monkeypatch)
+    monkeypatch.setattr(emb_module, "_BLAS_THREADS_CONFIGURED", False)
+    emb_module._configure_blas_cpu_threads()
+    assert blas_lib.num_threads == DEFAULT_EMBEDDING_CPU_THREADS
+    assert omp_lib.num_threads == 16
+
+    # Operator env var prevents capping.
+    blas_lib.num_threads = 8
+    blas_lib.set_calls.clear()
+    monkeypatch.setenv("OPENBLAS_NUM_THREADS", "8")
+    monkeypatch.setattr(emb_module, "_BLAS_THREADS_CONFIGURED", False)
+    emb_module._configure_blas_cpu_threads()
+    assert blas_lib.set_calls == []
+    assert blas_lib.num_threads == 8
+
+    # Explicit LIVING_MEMORY_EMBEDDING_THREADS applies.
+    monkeypatch.setenv("LIVING_MEMORY_EMBEDDING_THREADS", "4")
+    monkeypatch.setattr(emb_module, "_BLAS_THREADS_CONFIGURED", False)
+    emb_module._configure_blas_cpu_threads()
+    assert blas_lib.num_threads == 4
+
+    # trim_process_heap is safe to call repeatedly.
+    emb_module.trim_process_heap()
+
+
 def test_model_embedding_dimension_prefers_new_api_without_future_warning(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

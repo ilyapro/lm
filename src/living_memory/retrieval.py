@@ -39,12 +39,14 @@ from living_memory.embeddings import (
     EncodedVector,
     LocalEmbeddingModel,
     _canonical_token_for_policy,
+    _configure_blas_cpu_threads,
     cosine_similarity,
     cyrillic_prefix_terms,
     cyrillic_stem_enabled,
     distinct_evidence_tokens,
     repair_search_terms,
     tokenize,
+    trim_process_heap,
 )
 from living_memory.feedback import (
     FeedbackService,
@@ -1502,7 +1504,10 @@ class MemoryRecallService:
                 matcher = _LexicalMatcher(_lexical_terms(query))
                 lexical_support = matcher.support
                 candidates = {}
-                self._collect_bm25(query, plan, candidates, max_results=max_results)
+                if getattr(self._collect_bm25, "__func__", None) is MemoryRecallService._collect_bm25:
+                    self._collect_bm25(query, plan, candidates, max_results=max_results, matcher=matcher)
+                else:
+                    self._collect_bm25(query, plan, candidates, max_results=max_results)
                 self._collect_vector(query_embedding, plan, candidates, max_results=max_results,
                                      encoder_id=prepared.encoder_id)
             by_name = schema_trigger_by_name()
@@ -1564,9 +1569,7 @@ class MemoryRecallService:
             # duplicates give up their slot, then the quality gate decides what is
             # delivered and what stays in the residual the recall map describes.
             if schema_dedup_enabled():
-                ranked = self._hydrate_results(
-                    ranked, plan, predicate=lambda r: r.node.level in ("concept", "schema"),
-                )
+                ranked = self._prepare_results_for_schema_dedup(ranked, plan)
             ranked, _collapsed = collapse_schema_duplicates(ranked)
             self.last_query_relevance = QueryRelevance(
                 ranked, plan=plan, demotions=demotions, causal_mode=causal_mode,
@@ -2273,6 +2276,38 @@ class MemoryRecallService:
             prepared.append(result)
         return prepared
 
+    def _prepare_results_for_schema_dedup(
+        self, results: list[RecallResult], plan: ScopePlan,
+    ) -> list[RecallResult]:
+        """Populate procedural derivation metadata on concepts/schemas without full hydration."""
+        reader = getattr(self.store, "get_recall_schema_dedup_metadata", None)
+        if reader is None:
+            return self._hydrate_results(
+                results, plan, predicate=lambda r: r.node.level in ("concept", "schema"),
+            )
+        needed_ids = list(dict.fromkeys(
+            result.node_id
+            for result in results
+            if isinstance(result.node, RecallCandidateNode)
+            and result.node.level in ("concept", "schema")
+        ))
+        if not needed_ids:
+            return results
+        metadata = reader(needed_ids)
+        if not metadata:
+            return results
+        prepared: list[RecallResult] = []
+        for result in results:
+            node = result.node
+            if isinstance(node, RecallCandidateNode) and node.level in ("concept", "schema"):
+                entry = metadata.get(node.id)
+                if entry is not None:
+                    ctx, prov, sources = entry
+                    node = replace(node, context=ctx, provenance=prov, source_traces=sources)
+                    result = replace(result, node=node)
+            prepared.append(result)
+        return prepared
+
     def _collect_bm25(
         self,
         query: str,
@@ -2415,6 +2450,7 @@ class MemoryRecallService:
         change, with no second persistent corpus matrix.
         """
 
+        rebuilt_rows = 0
         with self.store.read_snapshot():
             cacheable = self.store.cacheable_read
             revisions = self.store.chunk_corpus_revisions(
@@ -2425,12 +2461,20 @@ class MemoryRecallService:
                 self._chunk_index.clear()
                 self._chunk_gathers.clear()
                 indexes = [self._build_chunk_index(scope, None) for scope in plan.search_scopes]
+                rebuilt_rows = sum(index.row_count for index in indexes)
             else:
                 scopes = plan.scopes if plan.restricted else revisions
-                indexes = [
-                    self._scope_chunk_index(scope, revisions[scope], cacheable=cacheable)
-                    for scope in scopes if scope in revisions
-                ]
+                indexes = []
+                for scope in scopes:
+                    if scope not in revisions:
+                        continue
+                    prev = self._chunk_index.get(scope) if cacheable else None
+                    index = self._scope_chunk_index(scope, revisions[scope], cacheable=cacheable)
+                    if prev is not index:
+                        rebuilt_rows += index.row_count
+                    indexes.append(index)
+        if rebuilt_rows >= 4096:
+            trim_process_heap()
         blocks = tuple(block for index in indexes for block in index.blocks
                        if block.dimension == dimension and block.encoder_id == encoder_id)
         if len(blocks) > 1 and not plan.restricted and revisions is not None:
@@ -2823,6 +2867,11 @@ class MemoryRecallService:
         observed_state: tuple[int, int] | None = None
         historical_edges = False
 
+        use_readonly_meta = (
+            getattr(self.store.list_recall_connections, "__func__", None)
+            is MemoryStore.list_recall_connections
+        )
+
         def neighbors_for_nodes(
             node_ids: list[str], *, source_only: bool = False,
         ) -> dict[str, list[tuple[str, float]]]:
@@ -2939,9 +2988,15 @@ class MemoryRecallService:
             )
             query_ids = missing if (partial_safe or optimistic_source_partial) else node_ids
             query_frontier = missing_set if (partial_safe or optimistic_source_partial) else requested_set
-            connections = self.store.list_recall_connections(
-                query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
-            )
+            if use_readonly_meta:
+                connections = self.store.list_recall_connections(
+                    query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
+                    readonly_metadata=True,
+                )
+            else:
+                connections = self.store.list_recall_connections(
+                    query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
+                )
             if optimistic_source_partial:
                 reusable_targets = frozenset().union(*(
                     node_observations[node_id].outgoing_targets for node_id in reusable
@@ -2953,9 +3008,15 @@ class MemoryRecallService:
                     query_ids = node_ids
                     query_frontier = requested_set
                     optimistic_source_partial = False
-                    connections = self.store.list_recall_connections(
-                        query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
-                    )
+                    if use_readonly_meta:
+                        connections = self.store.list_recall_connections(
+                            query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
+                            readonly_metadata=True,
+                        )
+                    else:
+                        connections = self.store.list_recall_connections(
+                            query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
+                        )
             fetched: dict[str, list[tuple[str, float]]] = {node_id: [] for node_id in connections}
             batch_needs_projection = False
             for node_id, edges in connections.items():
@@ -3123,7 +3184,10 @@ class MemoryRecallService:
             # Prepare each path-dependent transition once, in traversal order.
             # best_seen must also be checked when consuming the transitions:
             # an earlier item at this level can strengthen the same neighbor.
-            final_source_level = source_pass and current_depth + 1 == max_depth
+            next_depth = current_depth + 1
+            final_level = next_depth >= max_depth
+            final_source_level = source_pass and final_level
+            decay = 0.72 ** current_depth
             transitions = []
             needed_neighbor_ids = set()
             for node_id, activation, depth, path in level_items:
@@ -3131,7 +3195,7 @@ class MemoryRecallService:
                     if neighbor_id in path:
                         continue
 
-                    next_score = activation * relation_score * (0.72 ** depth)
+                    next_score = activation * relation_score * decay
                     if next_score <= best_seen.get(neighbor_id, 0.0):
                         continue
 
@@ -3141,7 +3205,7 @@ class MemoryRecallService:
                             candidate.source_graph_score = max(candidate.source_graph_score, min(1.5, next_score))
                         continue
 
-                    transitions.append((neighbor_id, next_score, depth + 1, path + (neighbor_id,)))
+                    transitions.append((neighbor_id, next_score, next_depth, path + (neighbor_id,)))
                     if (neighbor_id not in node_cache and neighbor_id not in source_admission
                             and neighbor_id not in candidates):
                         needed_neighbor_ids.add(neighbor_id)
@@ -3185,7 +3249,8 @@ class MemoryRecallService:
                 else:
                     candidate.graph_score = max(candidate.graph_score, min(1.5, next_score))
                     candidate.path = path
-                queue.append((neighbor_id, next_score, depth, path))
+                if not final_level:
+                    queue.append((neighbor_id, next_score, depth, path))
 
     def _rechunk_node(
         self, node: Node, *, encoder_id: str | None = None,
@@ -3496,8 +3561,10 @@ class _LexicalMatcher:
         "_cyrillic",
         "_use_default_canonical",
         "_identifier_terms",
+        "_ascii_identifier_terms",
         "_identifier_set",
         "_prefix_targets",
+        "_ascii_prefix_targets",
         "_token_terms",
         "_token_cache",
     )
@@ -3512,8 +3579,10 @@ class _LexicalMatcher:
             self._cyrillic = False
             self._use_default_canonical = True
             self._identifier_terms: tuple[str, ...] = ()
+            self._ascii_identifier_terms: tuple[str, ...] = ()
             self._identifier_set: frozenset[str] = frozenset()
             self._prefix_targets: tuple[tuple[str, frozenset[str]], ...] = ()
+            self._ascii_prefix_targets: tuple[tuple[str, frozenset[str]], ...] = ()
             self._token_terms: frozenset[str] = frozenset()
             return
 
@@ -3539,6 +3608,7 @@ class _LexicalMatcher:
                 token_terms.add(term)
 
         self._identifier_terms = tuple(identifiers)
+        self._ascii_identifier_terms = tuple(ident for ident in identifiers if ident.isascii())
         self._identifier_set = frozenset(identifiers)
         self._token_terms = frozenset(token_terms)
 
@@ -3566,6 +3636,9 @@ class _LexicalMatcher:
             key=lambda item: (item[0] not in token_terms, -len(item[0]), item[0]),
         )
         self._prefix_targets = tuple((prefix, frozenset(targets)) for prefix, targets in ordered)
+        self._ascii_prefix_targets = tuple(
+            item for item in self._prefix_targets if item[0].isascii()
+        )
 
     def matched_terms(self, content: str) -> set[str]:
         if not self.term_count or not content:
@@ -3579,20 +3652,22 @@ class _LexicalMatcher:
             return set(self.query_terms.intersection(_lexical_terms(content)))
 
         matched: set[str] = set()
-        if self._identifier_terms:
+        ident_terms = self._ascii_identifier_terms if is_ascii else self._identifier_terms
+        if ident_terms:
             folded = low if is_ascii else content.casefold()
             if len(folded) == len(content):
-                for ident in self._identifier_terms:
+                for ident in ident_terms:
                     if _has_maximal_identifier(content, folded, ident):
                         matched.add(ident)
-            elif any(ident in folded for ident in self._identifier_terms):
+            elif any(ident in folded for ident in ident_terms):
                 ident_set = self._identifier_set
                 for found in _LEXICAL_IDENTIFIER_RE.findall(content):
                     cf = found.casefold()
                     if cf in ident_set:
                         matched.add(cf)
 
-        if not self._prefix_targets or len(matched) == self.term_count:
+        prefix_targets = self._ascii_prefix_targets if is_ascii else self._prefix_targets
+        if not prefix_targets or len(matched) == self.term_count:
             return matched
 
         low_norm = low if is_ascii or "ё" not in low else low.replace("ё", "е")
@@ -3604,18 +3679,21 @@ class _LexicalMatcher:
         use_default_canonical = self._use_default_canonical
         canonical_override = _embeddings._canonical_token
         term_count = self.term_count
+        find = low_norm.find
 
-        for prefix, targets in self._prefix_targets:
+        for prefix, targets in prefix_targets:
             if targets <= matched:
                 continue
+            pos = find(prefix)
+            if pos == -1:
+                continue
             plen = len(prefix)
-            pos = low_norm.find(prefix)
             while pos != -1:
                 if pos > 0 and low_norm[pos - 1].isalnum():
                     if not ("a" <= content[pos - 1] <= "z" and "A" <= content[pos] <= "Z"):
-                        pos = low_norm.find(prefix, pos + 1)
+                        pos = find(prefix, pos + 1)
                         continue
-                end = pos + 1
+                end = pos + plen if content[pos:pos + plen].islower() else pos + 1
                 while end < length and low_norm[end].isalnum():
                     if "a" <= content[end - 1] <= "z" and "A" <= content[end] <= "Z":
                         break
@@ -3637,7 +3715,7 @@ class _LexicalMatcher:
                                 return matched
                             if targets <= matched:
                                 break
-                pos = low_norm.find(prefix, end)
+                pos = find(prefix, end)
         return matched
 
     def support(self, content: str) -> float:
@@ -4219,6 +4297,7 @@ def _pooled_chunk_similarities(
     if _np is not None and block.gather_plan is not None:
         if q_arr is None:
             return (), block.chunk_ids.__getitem__
+        _configure_blas_cpu_threads()
         plan = block.gather_plan
         normalize = block.needs_normalization
         pooled = _np.empty(len(block.node_ids), dtype=CHUNK_EMBEDDING_DTYPE)
@@ -4250,6 +4329,7 @@ def _pooled_chunk_similarities(
     if _np is not None and isinstance(block.rows, _np.ndarray):
         if q_arr is None:
             return (), block.chunk_ids.__getitem__
+        _configure_blas_cpu_threads()
         rows = block.rows / block.norms[:, None] if block.needs_normalization else block.rows
         sims = rows @ q_arr
         # `starts` is the run boundary of each node, so one reduceat pools

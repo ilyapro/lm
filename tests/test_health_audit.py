@@ -442,6 +442,64 @@ def test_hot_recall_latency_passes_scope_through(tmp_path: Path) -> None:
     assert scoped["samples"] == 1
 
 
+def test_hot_recall_latency_reuses_single_service_instance_and_preserves_read_only_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Warmup and all measured samples share one MemoryRecallService over ReadOnlyAuditStore."""
+    from living_memory import health_audit
+    from living_memory.retrieval import MemoryRecallService as RealRecallService
+
+    created: list[RealRecallService] = []
+    calls: list[tuple[int, dict[str, Any]]] = []
+
+    class TrackingRecallService(RealRecallService):
+        def __init__(self, store_arg: Any, *args: Any, **kwargs: Any) -> None:
+            assert isinstance(store_arg, ReadOnlyAuditStore)
+            assert store_arg.list_unembedded_nodes() == []
+            super().__init__(store_arg, *args, **kwargs)
+            created.append(self)
+
+        def memory_recall(self, query: str, **kwargs: Any) -> list[Any]:
+            calls.append((id(self), dict(kwargs)))
+            return super().memory_recall(query, **kwargs)
+
+    monkeypatch.setattr(health_audit, "MemoryRecallService", TrackingRecallService)
+
+    fixture_path = tmp_path / "reuse.sqlite3"
+    with _build_fixture(fixture_path) as store:
+        store.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    md5_before = _md5_of_file(fixture_path)
+
+    with open_read_only_store(fixture_path) as ro_store:
+        before_events = ro_store.connection.execute(
+            "SELECT COUNT(*) FROM recall_events"
+        ).fetchone()[0]
+        before_access = ro_store.connection.execute(
+            "SELECT COALESCE(SUM(access_count), 0) FROM nodes"
+        ).fetchone()[0]
+
+        latency = health_audit.hot_recall_latency(ro_store, samples=3)
+
+        after_events = ro_store.connection.execute(
+            "SELECT COUNT(*) FROM recall_events"
+        ).fetchone()[0]
+        after_access = ro_store.connection.execute(
+            "SELECT COALESCE(SUM(access_count), 0) FROM nodes"
+        ).fetchone()[0]
+
+    assert latency is not None
+    assert len(created) == 1
+    assert len(calls) == 4  # 1 warmup + 3 samples
+    assert {svc_id for svc_id, _ in calls} == {id(created[0])}
+    assert all(
+        kwargs["log_access"] is False and kwargs["log_event"] is False
+        for _, kwargs in calls
+    )
+    assert after_events == before_events
+    assert after_access == before_access
+    assert _md5_of_file(fixture_path) == md5_before
+
+
 # ---------------------------------------------------------------------------
 # Deterministic output
 # ---------------------------------------------------------------------------

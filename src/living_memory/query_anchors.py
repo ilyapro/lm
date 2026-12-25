@@ -22,7 +22,7 @@ from heapq import nsmallest
 from typing import Any, NamedTuple, Protocol
 import math
 
-from living_memory.embeddings import EncodedVector
+from living_memory.embeddings import EncodedVector, trim_process_heap
 from living_memory.models import Connection, ConnectionType, Node
 from living_memory.scope import ScopePlan, normalize_scope
 from living_memory.storage import (
@@ -959,11 +959,38 @@ def _prepare_anchor_vectors(
     *,
     index_scopes: bool = False,
 ) -> _PreparedAnchorVectors:
-    """Prepare one width in scan order, discarding the source BLOB rows."""
+    """Prepare one width in scan order, streaming BLOBs directly into one buffer."""
 
     ids: list[str] = []
-    blobs: list[Any] = []
     by_scope: dict[str, Any] = {}
+    if _np is not None:
+        payload = bytearray()
+        for anchor_id, scope, dimensions, blob in rows:
+            if dimensions == width:
+                if index_scopes:
+                    by_scope.setdefault(scope, []).append(len(ids))
+                ids.append(anchor_id)
+                payload += blob
+        if not ids:
+            return _PreparedAnchorVectors((), (), (), ())
+        matrix = _np.frombuffer(payload, dtype="<f4").reshape(len(ids), width)
+        # Compute L2 norms in bounded slices to match np.linalg.norm bit-for-bit
+        # without allocating a second full-corpus (N, width) float32 temporary.
+        row_count = len(ids)
+        norms = _np.empty(row_count, dtype="<f4")
+        for offset in range(0, row_count, 4096):
+            stop = min(offset + 4096, row_count)
+            norms[offset:stop] = _np.linalg.norm(matrix[offset:stop], axis=1)
+        nonzero = norms > 0.0
+        prepared = _PreparedAnchorVectors(
+            tuple(ids), matrix, _np.where(nonzero, norms, 1.0), nonzero,
+            {scope: _np.asarray(indices, dtype=_np.intp) for scope, indices in by_scope.items()},
+        )
+        if len(ids) >= 4096:
+            trim_process_heap()
+        return prepared
+
+    blobs: list[Any] = []
     for anchor_id, scope, dimensions, blob in rows:
         if dimensions == width:
             if index_scopes:
@@ -972,14 +999,6 @@ def _prepare_anchor_vectors(
             blobs.append(blob)
     if not ids:
         return _PreparedAnchorVectors((), (), (), ())
-    if _np is not None:
-        matrix = _np.frombuffer(b"".join(blobs), dtype="<f4").reshape(len(ids), width)
-        norms = _np.linalg.norm(matrix, axis=1)
-        nonzero = norms > 0.0
-        return _PreparedAnchorVectors(
-            tuple(ids), matrix, _np.where(nonzero, norms, 1.0), nonzero,
-            {scope: _np.asarray(indices, dtype=_np.intp) for scope, indices in by_scope.items()},
-        )
     matrix = tuple(array("f", unpack_chunk_embedding(blob, width)) for blob in blobs)
     squared_norms = []
     for row in matrix:

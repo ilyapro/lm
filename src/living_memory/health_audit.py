@@ -15,7 +15,7 @@ import time
 from living_memory.relations import register_file_evidence
 from living_memory.config import MemoryConfig
 from living_memory.models import Node, RecallEvent, RetrievalWeights
-from living_memory.retrieval import memory_recall
+from living_memory.retrieval import MemoryRecallService
 from living_memory.scope import normalize_scope, scope_family
 from living_memory.storage import MemoryStore
 
@@ -206,11 +206,12 @@ def hot_recall_latency(
         return None
 
     latency_store = _read_only_latency_store(store)
+    recall_service = MemoryRecallService(latency_store)
+    recall_service.include_candidate_embeddings = False
 
     def run_once() -> float:
         started = time.perf_counter()
-        memory_recall(
-            latency_store,
+        recall_service.memory_recall(
             query,
             scope=scope,
             ambient_context={"benchmark": "memory_health.latency_probe"},
@@ -223,6 +224,8 @@ def hot_recall_latency(
 
     warmup_ms = run_once()
     samples_ms = [run_once() for _ in range(sample_count)]
+    recall_service.last_residual = []
+    recall_service.last_query_relevance = None
     return {
         "query": query,
         "scope": scope or "all",

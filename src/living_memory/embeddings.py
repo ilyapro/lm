@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
+import ctypes
 from functools import lru_cache, wraps
 from hashlib import blake2b
 import importlib.util
@@ -751,6 +752,7 @@ class LocalEmbeddingModel:
             if dimension:
                 self.dimensions = dimension
             _MODEL_CACHE[cache_key] = self._model
+            trim_process_heap()
         except Exception as exc:  # pragma: no cover - depends on local model cache/network
             self._warn_fallback(f"could not load embedding model {model_source!r}", exc)
             self._model = None
@@ -779,13 +781,97 @@ def _parse_positive_thread_count(raw: str) -> int | None:
     return value if value > 0 else None
 
 
+_MALLOC_TRIM_FN: Any = None
+_MALLOC_TRIM_INITIALIZED = False
+_BLAS_THREADS_CONFIGURED = False
+
+
+def trim_process_heap() -> None:
+    """Return freed glibc heap arenas to the OS on Linux after bulk allocations."""
+
+    global _MALLOC_TRIM_FN, _MALLOC_TRIM_INITIALIZED
+    if sys.platform != "linux":
+        return
+    if not _MALLOC_TRIM_INITIALIZED:
+        _MALLOC_TRIM_INITIALIZED = True
+        try:
+            libc = ctypes.CDLL("libc.so.6")
+            fn = getattr(libc, "malloc_trim", None)
+            if fn is not None:
+                fn.argtypes = [ctypes.c_size_t]
+                fn.restype = ctypes.c_int
+                _MALLOC_TRIM_FN = fn
+        except OSError:
+            _MALLOC_TRIM_FN = None
+    if _MALLOC_TRIM_FN is not None:
+        try:
+            _MALLOC_TRIM_FN(0)
+        except Exception:
+            pass
+
+
+def _resolve_cpu_thread_policy(*, warn_invalid: bool = True) -> tuple[int | None, bool]:
+    """Return ``(explicit_threads, operator_managed)`` for CPU thread bounding."""
+
+    raw_override = os.environ.get(_EMBEDDING_THREADS_ENV_VAR)
+    if raw_override is not None and raw_override.strip():
+        requested = _parse_positive_thread_count(raw_override.strip())
+        if requested is not None:
+            return requested, False
+        if warn_invalid:
+            _LOG.warning(
+                "ignoring invalid %s=%r; applying default CPU thread policy",
+                _EMBEDDING_THREADS_ENV_VAR,
+                raw_override,
+            )
+    if any((os.environ.get(name) or "").strip() for name in _OPERATOR_THREAD_ENV_VARS):
+        return None, True
+    return None, False
+
+
+def _configure_blas_cpu_threads(
+    *, explicit: int | None = None, operator_managed: bool = False, force: bool = False,
+) -> None:
+    """Cap NumPy/OpenBLAS thread pools under the same policy as PyTorch threads.
+
+    Prevents 16-thread OpenBLAS pthread spin-barrier convoying on small per-scope
+    chunk/anchor matrix-vector products without overriding explicit operator env vars.
+    """
+
+    global _BLAS_THREADS_CONFIGURED
+    if _BLAS_THREADS_CONFIGURED and not force:
+        return
+    if not force:
+        explicit, operator_managed = _resolve_cpu_thread_policy(warn_invalid=False)
+    if operator_managed:
+        _BLAS_THREADS_CONFIGURED = True
+        return
+    try:
+        import threadpoolctl  # type: ignore[import-not-found]
+    except ImportError:
+        _BLAS_THREADS_CONFIGURED = True
+        return
+    try:
+        controller = threadpoolctl.ThreadpoolController()
+        for lib in controller.lib_controllers:
+            if lib.user_api != "blas":
+                continue
+            current = int(lib.num_threads)
+            target = explicit if explicit is not None else min(current, DEFAULT_EMBEDDING_CPU_THREADS)
+            if target > 0 and target != current:
+                lib.set_num_threads(target)
+        _BLAS_THREADS_CONFIGURED = True
+    except Exception:
+        return
+
+
 def _configure_embedding_cpu_threads() -> None:
-    """Bound PyTorch intra-op CPU threads before loading a local encoder.
+    """Bound PyTorch and BLAS intra-op CPU threads before loading a local encoder.
 
     Respects explicit ``LIVING_MEMORY_EMBEDDING_THREADS`` or operator OpenMP/BLAS
-    thread variables; otherwise caps PyTorch's default to
-    ``DEFAULT_EMBEDDING_CPU_THREADS`` to avoid OpenMP spin-barrier convoying on
-    small MiniLM matmuls under concurrent workloads.
+    thread variables; otherwise caps defaults to ``DEFAULT_EMBEDDING_CPU_THREADS``
+    to avoid spin-barrier convoying on small MiniLM and vector matmuls under
+    concurrent workloads.
     """
 
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
@@ -800,25 +886,20 @@ def _configure_embedding_cpu_threads() -> None:
             return
         torch = imported_torch
 
-    raw_override = os.environ.get(_EMBEDDING_THREADS_ENV_VAR)
-    if raw_override is not None and raw_override.strip():
-        requested = _parse_positive_thread_count(raw_override.strip())
-        if requested is not None:
-            torch.set_num_threads(requested)
-            return
-        _LOG.warning(
-            "ignoring invalid %s=%r; applying default CPU thread policy",
-            _EMBEDDING_THREADS_ENV_VAR,
-            raw_override,
-        )
+    requested, operator_managed = _resolve_cpu_thread_policy(warn_invalid=True)
+    if requested is not None:
+        torch.set_num_threads(requested)
+        _configure_blas_cpu_threads(explicit=requested, operator_managed=False, force=True)
+        return
 
-    if any((os.environ.get(name) or "").strip() for name in _OPERATOR_THREAD_ENV_VARS):
+    if operator_managed:
         return
 
     current = int(torch.get_num_threads())
     target = min(current, DEFAULT_EMBEDDING_CPU_THREADS)
     if target > 0 and target != current:
         torch.set_num_threads(target)
+    _configure_blas_cpu_threads(explicit=None, operator_managed=False, force=True)
 
 
 def _model_embedding_dimension(model: Any) -> int | None:

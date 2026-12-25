@@ -32,6 +32,9 @@ from living_memory.embeddings import (
 )
 from living_memory.models import (
     content_identity,
+    node_derivation_identity,
+    node_materializer,
+    node_materializer_sources,
     CONNECTION_TYPES,
     NODE_LEVELS,
     REJECTED_ALTERNATIVE_KIND,
@@ -84,6 +87,9 @@ _RECALL_CONNECTION_COLUMNS = (
 )
 _RECALL_CONNECTION_INDEX_EXCESS = 32
 _IMMUTABLE_JSON_SCALARS = (str, int, float, bool, type(None))
+_EMPTY_READONLY_METADATA: dict[str, Any] = {}
+_READONLY_CONN_META_CACHE: dict[str, dict[str, Any]] = {}
+_READONLY_CONN_META_CACHE_MAX = 4096
 
 
 def _dead_connection_sql(alias: str = "") -> str:
@@ -184,6 +190,11 @@ class _ReverseOrder:
 
     def __eq__(self, other: object) -> bool:
         return isinstance(other, _ReverseOrder) and self.value == other.value
+
+
+_REVERSE_CONNECTION_TYPES: dict[str, _ReverseOrder] = {
+    conn_type: _ReverseOrder(conn_type) for conn_type in CONNECTION_TYPES
+}
 _MAP_PROVENANCE_KEYS = ("kind", "type", "lesson_kind", "record_kind")
 _SESSION_SCOPE_PREFIX = "session:"
 _SESSION_SCOPE_UPPER = "session;"
@@ -1370,11 +1381,17 @@ class RecallCandidateNode:
 
     @property
     def materializer(self) -> str | None:
-        return None
+        return node_materializer(self.level, self.provenance)
+
+    @property
+    def materializer_sources(self) -> list[str]:
+        return node_materializer_sources(self.level, self.provenance, self.source_traces)
 
     @property
     def derivation_identity(self) -> tuple[str, str, frozenset[str]] | None:
-        return None
+        return node_derivation_identity(
+            self.level, self.provenance, self.context, self.source_traces,
+        )
 
 
 class MemoryStore:
@@ -2213,6 +2230,54 @@ class MemoryStore:
                             if value is not None
                         }
                     metadata[str(node_id)] = (ctx, prov)
+        return metadata
+
+    def get_recall_schema_dedup_metadata(
+        self, node_ids: Iterable[str],
+    ) -> dict[str, tuple[dict[str, Any], dict[str, Any], list[str]]]:
+        """Read only procedural derivation metadata needed by ``collapse_schema_duplicates``."""
+        metadata: dict[str, tuple[dict[str, Any], dict[str, Any], list[str]]] = {}
+        for chunk in _node_read_batches(node_ids):
+            placeholders = ",".join("?" for _ in chunk)
+            cursor = self._conn.cursor()
+            cursor.row_factory = None
+            with closing(cursor):
+                cursor.execute(
+                    "SELECT id,"
+                    " CASE WHEN json_valid(provenance)"
+                    " THEN json_extract(provenance, '$.strategy', '$.procedure_key')"
+                    " ELSE NULL END,"
+                    " CASE WHEN json_valid(context)"
+                    " THEN json_extract(context, '$.procedure_key', '$.task_pattern', '$.procedure_id')"
+                    " ELSE NULL END,"
+                    " source_traces"
+                    f" FROM nodes WHERE id IN ({placeholders})"
+                    " AND level IN ('concept', 'schema')"
+                    r" AND (instr(provenance, 'procedural') OR instr(provenance, '\u'))",
+                    chunk,
+                )
+                for node_id, raw_prov, raw_ctx, raw_sources in cursor:
+                    if not raw_prov:
+                        continue
+                    prov_vals = json.loads(raw_prov)
+                    if prov_vals[0] != "procedural":
+                        continue
+                    prov: dict[str, Any] = {"strategy": "procedural"}
+                    if prov_vals[1] is not None:
+                        prov["procedure_key"] = prov_vals[1]
+                    ctx: dict[str, Any] = {}
+                    if raw_ctx and raw_ctx != "[null,null,null]":
+                        ctx_vals = json.loads(raw_ctx)
+                        if ctx_vals[0] is not None:
+                            ctx["procedure_key"] = ctx_vals[0]
+                        if ctx_vals[1] is not None:
+                            ctx["task_pattern"] = ctx_vals[1]
+                        if ctx_vals[2] is not None:
+                            ctx["procedure_id"] = ctx_vals[2]
+                    sources = _json_loads(raw_sources, []) if raw_sources and raw_sources != "[]" else []
+                    if not isinstance(sources, list):
+                        sources = []
+                    metadata[str(node_id)] = (ctx, prov, sources)
         return metadata
 
     def _recall_node_rows(
@@ -3256,14 +3321,29 @@ class MemoryStore:
         checked_weight: Any,
         meta_cache: dict[str, dict[str, Any]],
         conn_cache: dict[str, Connection] | None = None,
+        *,
+        readonly_metadata: bool = False,
     ) -> Connection:
-        cid = str(conn_id)
+        cid = conn_id if type(conn_id) is str else str(conn_id)
         if conn_cache is not None:
             cached_conn = conn_cache.get(cid)
             if cached_conn is not None:
                 return cached_conn
         if not raw_metadata or raw_metadata == "{}":
-            metadata: dict[str, Any] = {}
+            metadata: dict[str, Any] = _EMPTY_READONLY_METADATA if readonly_metadata else {}
+        elif readonly_metadata:
+            cached_meta = _READONLY_CONN_META_CACHE.get(raw_metadata)
+            if cached_meta is not None:
+                metadata = cached_meta
+            else:
+                parsed = _json_loads(raw_metadata, {})
+                if isinstance(parsed, dict):
+                    if len(_READONLY_CONN_META_CACHE) >= _READONLY_CONN_META_CACHE_MAX:
+                        _READONLY_CONN_META_CACHE.clear()
+                    _READONLY_CONN_META_CACHE[raw_metadata] = parsed
+                    metadata = parsed
+                else:
+                    metadata = parsed
         else:
             cached_meta = meta_cache.get(raw_metadata)
             if cached_meta is not None:
@@ -3279,13 +3359,13 @@ class MemoryStore:
                     metadata = parsed
         connection = Connection(
             id=cid,
-            source_id=str(source_id),
-            target_id=str(target_id),
+            source_id=source_id if type(source_id) is str else str(source_id),
+            target_id=target_id if type(target_id) is str else str(target_id),
             type=conn_type,
-            weight=float(checked_weight),
+            weight=checked_weight if type(checked_weight) is float else float(checked_weight),
             metadata=metadata,
-            created_at=str(created_at),
-            updated_at=str(updated_at),
+            created_at=created_at if type(created_at) is str else str(created_at),
+            updated_at=updated_at if type(updated_at) is str else str(updated_at),
         )
         if conn_cache is not None:
             conn_cache[cid] = connection
@@ -3510,7 +3590,7 @@ class MemoryStore:
 
     def list_recall_connections(
         self, node_ids: Iterable[str], *, limit: int, source_only: bool = False,
-        plan: ScopePlan | None = None,
+        plan: ScopePlan | None = None, readonly_metadata: bool = False,
     ) -> dict[str, list[Connection]]:
         """Bound each adjacency before decoding connections and their metadata.
 
@@ -3540,15 +3620,11 @@ class MemoryStore:
         semantic_sql = semantic_relation_sql()
         predicate = ""
         scopes: tuple[str, ...] = ()
-        adm_bulk = adm_left = adm_right = ""
+        adm_left = adm_right = ""
         if plan is not None:
             predicate, scopes = _recall_node_predicate(plan)
             # Either endpoint may be a frontier node, including in another batch.
             # Only edges between two live, visible nodes can serve a recall walk.
-            adm_bulk = (
-                f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.source_id AND {predicate})"
-                f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.target_id AND {predicate})"
-            )
             adm_left = f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.target_id AND {predicate})"
             adm_right = f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.source_id AND {predicate})"
 
@@ -3604,20 +3680,27 @@ class MemoryStore:
 
                 chunk_seen: set[str] = set()
 
-                admitted_hi = set(hi)
+                active_nodes = hi + lo
                 if plan is not None:
-                    hph = ",".join("?" for _ in hi)
-                    admitted_hi = {
+                    aph = ",".join("?" for _ in active_nodes)
+                    admitted_nodes = {
                         row[0] for row in cursor.execute(
-                            f"SELECT id FROM nodes WHERE id IN ({hph}) AND {predicate}",
-                            (*hi, *scopes),
+                            f"SELECT id FROM nodes WHERE id IN ({aph}) AND {predicate}",
+                            (*active_nodes, *scopes),
                         )
                     }
+                    admitted_hi = admitted_nodes
+                    admitted_lo = [u for u in lo if u in admitted_nodes]
+                else:
+                    admitted_hi = set(hi)
+                    admitted_lo = lo
 
                 # Branch-and-bound top-K over weight-ordered indexes:
                 # checked_weight <= weight for all numeric weights, so once raw
                 # (weight, created_at) drops below the K-th checked_weight/created_at,
                 # no subsequent row in either index arm can enter top-K.
+                rev_nodes: dict[str, _ReverseOrder] = {}
+                rev_types = _REVERSE_CONNECTION_TYPES
                 for u in hi:
                     if u not in admitted_hi:
                         continue
@@ -3644,14 +3727,27 @@ class MemoryStore:
                                 min_cw, min_ca = heap[0][0], heap[0][1]
                                 if raw_w < min_cw or (raw_w == min_cw and ca < min_ca):
                                     break
-                            if cw is None or (source_only and cw <= 0.0):
+                                if cw is None or (source_only and cw <= 0.0):
+                                    continue
+                                if cw < min_cw or (cw == min_cw and ca < min_ca):
+                                    continue
+                            elif cw is None or (source_only and cw <= 0.0):
                                 continue
                             if conn_id in seen:
                                 continue
+                            rev_ctype = rev_types.get(_ctype)
+                            if rev_ctype is None:
+                                rev_ctype = _ReverseOrder(_ctype)
                             if src in chunk_set:
-                                item = (cw, ca, 0, _ReverseOrder(src), _ReverseOrder(_ctype), -rowid, row)
+                                rev_node = rev_nodes.get(src)
+                                if rev_node is None:
+                                    rev_node = rev_nodes[src] = _ReverseOrder(src)
+                                item = (cw, ca, 0, rev_node, rev_ctype, -rowid, row)
                             else:
-                                item = (cw, ca, -1, _ReverseOrder(tgt), _ReverseOrder(_ctype), -rowid, row)
+                                rev_node = rev_nodes.get(tgt)
+                                if rev_node is None:
+                                    rev_node = rev_nodes[tgt] = _ReverseOrder(tgt)
+                                item = (cw, ca, -1, rev_node, rev_ctype, -rowid, row)
                             if len(heap) < need:
                                 heappush(heap, item)
                             elif item > heap[0]:
@@ -3666,34 +3762,35 @@ class MemoryStore:
                         connection = self._decode_recall_connection(
                             cid, src, tgt, ctype, rmeta, ca, ua, cw,
                             meta_cache, conn_cache,
+                            readonly_metadata=readonly_metadata,
                         )
                         u_list.append(connection)
                         chunk_seen.add(connection.id)
                     if len(u_list) == limit:
                         remaining -= 1
 
-                if lo:
-                    lo_set = set(lo)
-                    values = ",".join("(?)" for _ in lo)
+                if admitted_lo:
+                    lo_set = set(admitted_lo)
+                    values = ",".join("(?)" for _ in admitted_lo)
                     sql_lo = f"""
                         WITH requested(id) AS (VALUES {values}),
                         source_rows AS (
                             SELECT {_RECALL_CONNECTION_COLUMNS}, {weight} AS checked_weight
                             FROM connections INDEXED BY idx_connections_source_type
                             WHERE source_id IN (SELECT id FROM requested)
-                            {extra_src} AND {semantic_sql}{adm_bulk}
+                            {extra_src} AND {semantic_sql}{adm_left}
                         ),
                         target_rows AS (
                             SELECT {_RECALL_CONNECTION_COLUMNS}, {weight} AS checked_weight
                             FROM connections INDEXED BY idx_connections_target_type
                             WHERE target_id IN (SELECT id FROM requested)
                             AND source_id NOT IN (SELECT id FROM requested)
-                            {extra_src} AND {semantic_sql}{adm_bulk}
+                            {extra_src} AND {semantic_sql}{adm_right}
                         )
                         SELECT * FROM source_rows UNION ALL SELECT * FROM target_rows
                         ORDER BY checked_weight DESC, created_at DESC
                     """
-                    cursor.execute(sql_lo, (*lo, *scopes, *scopes, *scopes, *scopes))
+                    cursor.execute(sql_lo, (*admitted_lo, *scopes, *scopes))
                     for (
                         cid, src, tgt, ctype, _rw, rmeta, ca, ua, cw,
                     ) in cursor:
@@ -3714,6 +3811,7 @@ class MemoryStore:
                         connection = self._decode_recall_connection(
                             cid, src, tgt, ctype, rmeta, ca, ua, cw,
                             meta_cache, conn_cache,
+                            readonly_metadata=readonly_metadata,
                         )
                         chunk_seen.add(connection.id)
                         if take_src:

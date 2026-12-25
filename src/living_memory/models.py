@@ -74,6 +74,60 @@ def duplicate_bearers(nodes: Sequence[Node]) -> Iterator[str | None]:
         yield bearer
 
 
+_DERIVATION_GROUP_RE = re.compile(r"[\s_/-]+")
+
+
+def node_materializer(level: str, provenance: Mapping[str, Any]) -> str | None:
+    """The recorded writer, distinct from incidental recall citations."""
+
+    if level not in ("concept", "schema"):
+        return None
+    strategy = provenance.get("strategy")
+    if strategy in ("procedural", "cross-scope-promotion"):
+        return strategy
+    if level == "concept" and (
+        strategy in ("token-jaccard", "embedding-cosine")
+        or (strategy is None and "cluster_key" in provenance)
+    ):
+        return "cluster"
+    return None
+
+
+def node_materializer_sources(
+    level: str, provenance: Mapping[str, Any], source_traces: list[str],
+) -> list[str]:
+    materializer = node_materializer(level, provenance)
+    if materializer == "cross-scope-promotion":
+        return string_list(provenance.get("source_concepts"))
+    return source_traces if materializer else []
+
+
+def node_derivation_identity(
+    level: str,
+    provenance: Mapping[str, Any],
+    context: Mapping[str, Any],
+    source_traces: list[str],
+) -> tuple[str, str, frozenset[str]] | None:
+    """Recorded writer, group and inputs; content and labels are not keys."""
+
+    materializer = node_materializer(level, provenance)
+    if materializer is None:
+        return None
+    sources = (
+        string_list(provenance.get("source_concepts"))
+        if materializer == "cross-scope-promotion"
+        else source_traces
+    )
+    if not sources:
+        return None
+    raw = (
+        context.get("procedure_key") or provenance.get("procedure_key")
+        or context.get("task_pattern") or context.get("procedure_id") or ""
+    )
+    group = _DERIVATION_GROUP_RE.sub(" ", str(raw)).strip().lower()
+    return materializer, group, frozenset(sources)
+
+
 @dataclass(slots=True)
 class Node:
     """Uniform memory node used for traces, concepts, and schemas."""
@@ -107,35 +161,19 @@ class Node:
     def materializer(self) -> str | None:
         """The recorded writer, distinct from incidental recall citations."""
 
-        if self.level not in ("concept", "schema"):
-            return None
-        strategy = self.provenance.get("strategy")
-        if strategy in ("procedural", "cross-scope-promotion"):
-            return strategy
-        if self.level == "concept" and (
-            strategy in ("token-jaccard", "embedding-cosine")
-            or (strategy is None and "cluster_key" in self.provenance)
-        ):
-            return "cluster"
-        return None
+        return node_materializer(self.level, self.provenance)
 
     @property
     def materializer_sources(self) -> list[str]:
-        if self.materializer == "cross-scope-promotion":
-            return string_list(self.provenance.get("source_concepts"))
-        return self.source_traces if self.materializer else []
+        return node_materializer_sources(self.level, self.provenance, self.source_traces)
 
     @property
     def derivation_identity(self) -> tuple[str, str, frozenset[str]] | None:
         """Recorded writer, group and inputs; content and labels are not keys."""
 
-        materializer = self.materializer
-        if materializer is None or not self.materializer_sources:
-            return None
-        raw = (self.context.get("procedure_key") or self.provenance.get("procedure_key")
-               or self.context.get("task_pattern") or self.context.get("procedure_id") or "")
-        group = re.sub(r"[\s_/-]+", " ", str(raw)).strip().lower()
-        return materializer, group, frozenset(self.materializer_sources)
+        return node_derivation_identity(
+            self.level, self.provenance, self.context, self.source_traces,
+        )
 
     @property
     def stats(self) -> dict[str, Any]:

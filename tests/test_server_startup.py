@@ -512,3 +512,175 @@ def test_http_subprocess_serves_health_and_initialize_before_warmup_finishes(
     assert "FastMCP" not in stderr_text or "╭" not in stderr_text, (
         f"FastMCP banner must be suppressed, got stderr:\n{stderr_text}"
     )
+
+
+def test_suppress_routine_access_log_filter_drops_2xx_and_keeps_errors() -> None:
+    flt = server_module._SuppressRoutineAccessLogFilter()
+
+    def make_record(status: int, *, level: int = logging.INFO) -> logging.LogRecord:
+        return logging.LogRecord(
+            name="uvicorn.access",
+            level=level,
+            pathname="uvicorn",
+            lineno=1,
+            msg='%s - "%s %s HTTP/%s" %d',
+            args=("127.0.0.1:1234", "POST", "/mcp", "1.1", status),
+            exc_info=None,
+        )
+
+    assert flt.filter(make_record(200)) is False
+    assert flt.filter(make_record(202)) is False
+    assert flt.filter(make_record(204)) is False
+    assert flt.filter(make_record(301)) is True
+    assert flt.filter(make_record(400)) is True
+    assert flt.filter(make_record(401)) is True
+    assert flt.filter(make_record(500)) is True
+    assert flt.filter(make_record(200, level=logging.WARNING)) is True
+    non_standard = logging.LogRecord(
+        name="uvicorn.access",
+        level=logging.INFO,
+        pathname="uvicorn",
+        lineno=1,
+        msg="unexpected access message",
+        args=(),
+        exc_info=None,
+    )
+    assert flt.filter(non_standard) is True
+
+
+def test_build_uvicorn_config_composes_access_log_with_tls() -> None:
+    default_cfg = server_module._build_uvicorn_config(None, None)
+    assert default_cfg["access_log"] is True
+    assert "log_config" in default_cfg
+    assert "suppress_routine_2xx" in default_cfg["log_config"]["filters"]
+    assert "ssl_certfile" not in default_cfg
+
+    tls_and_errors = server_module._build_uvicorn_config(
+        "/tmp/cert.pem", "/tmp/key.pem", access_log="errors"
+    )
+    assert tls_and_errors["ssl_certfile"] == "/tmp/cert.pem"
+    assert tls_and_errors["ssl_keyfile"] == "/tmp/key.pem"
+    assert tls_and_errors["access_log"] is True
+    assert "suppress_routine_2xx" in tls_and_errors["log_config"]["filters"]
+
+    tls_and_off = server_module._build_uvicorn_config(
+        "/tmp/cert.pem", "/tmp/key.pem", access_log="off"
+    )
+    assert tls_and_off == {
+        "ssl_certfile": "/tmp/cert.pem",
+        "ssl_keyfile": "/tmp/key.pem",
+        "access_log": False,
+    }
+
+    all_cfg = server_module._build_uvicorn_config(None, None, access_log="all")
+    assert all_cfg == {"access_log": True}
+
+    with pytest.raises(ValueError, match="Invalid access log mode"):
+        server_module._build_uvicorn_config(None, None, access_log="verbose")
+
+    with pytest.raises(ValueError, match="TLS needs both"):
+        server_module._build_uvicorn_config("/tmp/cert.pem", None, access_log="off")
+
+
+def test_main_access_log_cli_overrides_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[dict[str, Any]] = []
+    monkeypatch.setattr(server_module, "run_server", lambda **kw: seen.append(kw))
+    monkeypatch.setenv("LM_ACCESS_LOG", "off")
+
+    assert server_module.main([str(tmp_path / "m.sqlite3"), "--transport", "http"]) == 0
+    assert seen[-1]["access_log"] == "off"
+
+    assert (
+        server_module.main(
+            [str(tmp_path / "m.sqlite3"), "--transport", "http", "--access-log", "all"]
+        )
+        == 0
+    )
+    assert seen[-1]["access_log"] == "all"
+
+
+@pytest.mark.parametrize("mode", ["errors", "off", "all"])
+def test_live_http_access_log_modes_preserve_startup_and_control_2xx_noise(
+    tmp_path: Path, mode: str
+) -> None:
+    """Real uvicorn subprocess respects errors/off/all access-log modes."""
+
+    pytest.importorskip("fastmcp")
+    pytest.importorskip("uvicorn")
+
+    port = _free_port()
+    db_path = tmp_path / f"access-{mode}.sqlite3"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "src")
+    env["LIVING_MEMORY_EMBEDDING_BACKEND"] = "hash"
+    env["LM_AUTH_TOKEN"] = "access-log-test-token"
+    env.pop("LM_ACCESS_LOG", None)
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "living_memory.server",
+        "--db",
+        str(db_path),
+        "--transport",
+        "http",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+    ]
+    if mode != "errors":
+        cmd += ["--access-log", mode]
+
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    base_url = f"http://127.0.0.1:{port}"
+    try:
+        deadline = time.monotonic() + 15.0
+        ready = False
+        while time.monotonic() < deadline:
+            assert proc.poll() is None, f"server exited early: {proc.stderr.read()}"
+            try:
+                with urllib.request.urlopen(f"{base_url}/health", timeout=1.0) as resp:
+                    if resp.status == 200:
+                        ready = True
+                        break
+            except (urllib.error.URLError, ConnectionError, OSError):
+                time.sleep(0.05)
+        assert ready, "/health did not become ready"
+
+        # Trigger one routine 200 and one 401 unauthorized error.
+        with urllib.request.urlopen(f"{base_url}/health?probe=routine", timeout=2.0) as resp:
+            assert resp.status == 200
+        with pytest.raises(urllib.error.HTTPError) as err_info:
+            urllib.request.urlopen(f"{base_url}/admin/info", timeout=2.0)
+        assert err_info.value.code == 401
+        time.sleep(0.1)
+    finally:
+        proc.terminate()
+        try:
+            stdout_text, stderr_text = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            stdout_text, stderr_text = proc.communicate(timeout=5)
+
+    combined = stdout_text + "\n" + stderr_text
+    # Startup / lifecycle logs remain visible in every mode.
+    assert "Uvicorn running on" in combined or "Application startup complete" in combined
+
+    if mode == "errors":
+        assert "/health?probe=routine" not in combined
+        assert '"GET /admin/info HTTP/1.1" 401' in combined
+    elif mode == "off":
+        assert "/health?probe=routine" not in combined
+        assert '"GET /admin/info HTTP/1.1" 401' not in combined
+    else:
+        assert "/health?probe=routine" in combined
+        assert '"GET /admin/info HTTP/1.1" 401' in combined
