@@ -2,7 +2,6 @@
 
 import hashlib
 from contextlib import contextmanager
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -11,9 +10,9 @@ from living_memory.postsession.corpus import (
     assign_splits, probe, refs_from_index, split_for, write_index,
 )
 from living_memory.postsession.transcripts import (
-    IndexedTranscriptMismatch, TranscriptRef, load_transcript,
+    TranscriptRef, load_transcript,
 )
-from scripts import attest_eval, post_session_extract
+from scripts import post_session_extract
 
 
 def codex_line(text):
@@ -67,23 +66,6 @@ def test_extract_reads_the_indexed_version(indexed, change):
         assert entry.session_key in messages[0]
         if change in {"replace", "rewrite_and_grow"}:
             assert "SHA-256 mismatch" in messages[0]
-
-
-def test_attest_reader_checks_membership_before_open_and_checks_bytes(indexed):
-    path, entry, _ = indexed
-    corpus = attest_eval.SealedCorpus({}, "", "", "", {entry.session_key: entry},
-                                     {"train": frozenset([entry.session_key])}, {})
-    reader = attest_eval.TranscriptReader(corpus, "train")
-    path.write_bytes(codex_line(b"first") + codex_line(b"later"))
-    assert [t.text for t in reader.load(entry).turns] == ["first"]
-    path.write_bytes(codex_line(b"other"))
-    with pytest.raises(IndexedTranscriptMismatch):
-        reader.load(entry)
-    path.unlink()
-    with pytest.raises(attest_eval.EvalError, match="refusing to open"):
-        reader.load(replace(entry, session_key="unsealed"))
-    assert reader.opened == {"train": 2}
-    assert reader.refused == {"unsealed": 1}
 
 
 @pytest.mark.parametrize(("source", "original"), [

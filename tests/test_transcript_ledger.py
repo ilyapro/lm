@@ -20,10 +20,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 import json
-import os
 import sqlite3
-import subprocess
-import sys
 
 import pytest
 
@@ -50,7 +47,6 @@ from living_memory.transcript_ledger import (
     read_verdicts,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
 SCOPE = "project:ledger"
 AMBIENT = {"agent": "seeder", "task": "ledger-fixture", "session_id": "seed-session"}
 
@@ -304,59 +300,7 @@ def test_parse_verdict_rejects_out_of_shape_payloads() -> None:
 
 
 # ---------------------------------------------------------------------------
-# (d) The CLI end to end
-# ---------------------------------------------------------------------------
-
-
-def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
-    env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join(
-        [str(REPO_ROOT / "src"), env.get("PYTHONPATH", "")]
-    )
-    env["LIVING_MEMORY_EMBEDDING_BACKEND"] = "hash"
-    return subprocess.run(
-        [sys.executable, str(REPO_ROOT / "scripts" / "transcript_ledger_import.py"), *args],
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-
-
-def test_cli_import_replay_and_mismatch_exit_codes(tmp_path: Path) -> None:
-    db = tmp_path / "cli.sqlite3"
-    with MemoryStore(db):
-        pass
-    jsonl = _write_jsonl(tmp_path / "verdicts.jsonl", [_verdict(0), _verdict(1)])
-
-    dry = _run_cli("--db", str(db), "--verdicts", str(jsonl), "--dry-run")
-    assert dry.returncode == 0, dry.stderr
-    assert json.loads(dry.stdout)["inserted"] == 2
-    assert not _ledger_rows(db)
-
-    first = _run_cli("--db", str(db), "--verdicts", str(jsonl))
-    assert first.returncode == 0, first.stderr
-    assert json.loads(first.stdout)["inserted"] == 2
-
-    second = _run_cli("--db", str(db), "--verdicts", str(jsonl))
-    assert second.returncode == 0, second.stderr
-    report = json.loads(second.stdout)
-    assert (report["inserted"], report["replayed"], report["mismatched"]) == (0, 2, 0)
-    assert len(_ledger_rows(db)) == 2
-
-    mismatch = _write_jsonl(tmp_path / "regraded.jsonl", [_verdict(0, containment=0.01)])
-    third = _run_cli("--db", str(db), "--verdicts", str(mismatch))
-    assert third.returncode == 1
-    assert json.loads(third.stdout)["mismatched"] == 1
-
-    malformed = tmp_path / "broken.jsonl"
-    malformed.write_text('{"recall_event_id": "x"\n', encoding="utf-8")
-    fourth = _run_cli("--db", str(db), "--verdicts", str(malformed))
-    assert fourth.returncode == 2
-    assert "not valid JSON" in fourth.stderr
-
-
-# ---------------------------------------------------------------------------
-# (e) The live recall/remember path never touches the ledger
+# (d) The live recall/remember path never touches the ledger
 # ---------------------------------------------------------------------------
 
 

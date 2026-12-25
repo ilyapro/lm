@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Counterfactual consumption gate: replay recorded recalls against a re-inserted cohort.
 
-The retrospective metric (``scripts/trace_usage_linkage.py``) can only score
+The retrospective metric (:mod:`living_memory.postsession.usage_metric`) can only score
 memory that already lived through a stretch of recall traffic. This script
 scores a cohort the other way round: it freezes the database, removes the
 cohort from a disposable working copy, puts it back through the store's own

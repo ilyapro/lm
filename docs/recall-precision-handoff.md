@@ -132,11 +132,8 @@ alt runs a non-editable venv at `~/.local/share/lm-venv`. The repo is at
    Check that the installed `RECORD` lists `living_memory/score_gate.py`,
    `living_memory/hubs.py` and `living_memory/schema_dedup.py`.
 3. **Back up the DB on alt before the restart.** On 2026-09-29, `df -h ~`
-   showed 235 GB free (74%). Memory said ~99% earlier, so check again. If
-   space is short, back up to sfx instead, the way the harness streams it
-   (`python3 scripts/recall_precision_replay.py snapshot --host alt --ssh alt
-   --remote-db /home/user/.local/share/living-memory/global.sqlite3 --dir <dir on sfx>`).
-   Local form:
+   showed 235 GB free (74%). Memory said ~99% earlier, so check again. Local
+   backup form:
 
    ```
    mkdir -p ~/.local/share/living-memory/backups
@@ -163,9 +160,3 @@ write nothing to the DB. Hub state is an in-process cache. To roll back:
 
 The DB backup is only for an unrelated failure during the restart. The
 valves do not need it.
-
-## Re-measuring
-
-To re-measure on fresh data, take new snapshots and a new split with
-`scripts/recall_precision_replay.py` `snapshot`/`split`/`run`. The demotion
-census is `scripts/query_demotion_strength_census.py --db <snapshot> --since <holdout start>`.

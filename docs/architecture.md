@@ -313,8 +313,7 @@ feedback. Consumed events point back to the ingest trace through
 identity so feedback closure works for clients that send no explicit
 `agent`/`task`/`session_id`. Databases created before v4 are upgraded by an
 idempotent additive `ALTER TABLE ... ADD COLUMN` migration that preserves
-every row and feedback flag; `scripts/verify_live_db_migration.py` proves this
-against a backup-API copy of a live database. `memory_health` reports the
+every row and feedback flag. `memory_health` reports the
 windowed closure ratio per identity class (`explicit`, `transport_only`,
 `none`) under `feedback_closure`.
 

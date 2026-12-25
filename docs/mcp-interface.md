@@ -133,9 +133,7 @@ its own subsequent remembers — and never by another connection's — with no
 client-side changes. `memory_health.feedback_closure` (below) makes the
 closure rate observable. End-to-end behaviour over real TLS streamable-HTTP,
 stdio, and in-memory transports is pinned by
-`tests/test_transport_feedback_closure_e2e.py`, and
-`scripts/verify_live_db_migration.py` verifies the additive `recall_events`
-schema migration against a copy of a live database.
+`tests/test_transport_feedback_closure_e2e.py`.
 
 ## Optional decay outcome
 
@@ -723,9 +721,7 @@ python3 "$history_dir/scripts/ap_baseline.py" --help
 
 This extracts source only and does not run the sealed holdout. Its one-shot
 permission remains consumed; source availability grants no permission to
-repeat or tune that evaluation. The current `scripts/ap_baseline.py` retains
-baseline report/verification, ordinary delivery metrics and recorded-candidate
-ranking comparisons. It does not evaluate repeat gating.
+repeat or tune that evaluation.
 
 Existing `recall_events.fingerprint`/`gated` columns and `recall_fingerprints`
 rows remain untouched when a database is opened. New events do not populate

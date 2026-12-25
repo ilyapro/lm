@@ -105,7 +105,7 @@ Writes are no-ops without anchor tables.
 - **1.0 disables** demotion. The rows are still written, only the read has no
   effect. Values outside [0, 1] or unparsable values fall back to 0.5.
 - **Why not stronger (0.0–0.3).** Explicit marks are unvalidated. The
-  agreement check (`scripts/explicit_feedback_agreement.py`) has no live marks
+  agreement check has no live marks
   to score yet, and the grounded signal they are compared with is itself about
   one-third noise (LM 01M3H76JBHEZKJMBPWFVN70SB2). A wrong mark must stay
   cheap to recover from. At 0.5, one mark costs ×0.75 on the exact query and a
@@ -146,8 +146,7 @@ the range between 1 and `F` a match uses. They do not change which
 
 ### Census: sfx, 2026-09-29
 
-Script: `scripts/query_demotion_strength_census.py` (read-only: `mode=ro`, or
-`--snapshot` via the SQLite backup API). It is run on a backup-API copy of the
+Measured read-only on a backup-API copy of the
 sfx store, with data up to 2026-09-28T21:42Z. Events run from the first
 irrelevance row (2026-09-27T14:55Z). Applicable case, following the definition
 in LM 01M3MXJWTPZ2H2HJ3ZSPKZXGTE: event × node, where the node has a
@@ -180,19 +179,7 @@ strength. Candidates that meet the line: **fc080_mw1** (the mildest, median
 m 0.77), fc070, and fc075_mw1. These are strength numbers only. Whether a
 stronger demotion improves the delivered list (and what replaces the demoted
 node) is for the live-path replay measurement, which makes the final choice. alt was not
-censused here: its snapshot is taken by the replay harness sibling and stored
-on sfx. Run the same script on it with `--host alt` (the earlier measurement
-put 91% of alt cases above 0.9).
-
-Reproduce:
-
-```
-PYTHONPATH=src python3 scripts/query_demotion_strength_census.py \
-    --db ~/.local/share/living-memory/global.sqlite3 --snapshot "$TMPDIR/sfx.sqlite3" \
-    --host sfx --setting default: --setting fc080:full=0.80 --setting fc075:full=0.75 \
-    --setting fc070:full=0.70 --setting mw1:mw=1.0 --setting fc080_mw1:full=0.80,mw=1.0 \
-    --setting fc075_mw1:full=0.75,mw=1.0 --setting fc070_mw1:full=0.70,mw=1.0
-```
+censused here (the earlier measurement put 91% of alt cases above 0.9).
 
 ## Cancellation: confirmed usefulness cancels
 

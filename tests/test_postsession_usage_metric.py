@@ -1,4 +1,4 @@
-"""Tests for ``living_memory.postsession.usage_metric`` and its CLI.
+"""Tests for ``living_memory.postsession.usage_metric``.
 
 Every test runs against a fixture database built in ``tmp_path``. The live
 database at ``~/.local/share/living-memory/global.sqlite3`` is never opened
@@ -22,10 +22,8 @@ The properties under test are the ones the metric would be worthless without:
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
 import sqlite3
-import sys
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -44,7 +42,6 @@ from living_memory.postsession.usage_metric import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = REPO_ROOT / "src" / "living_memory" / "postsession" / "usage_metric.py"
-SCRIPT_PATH = REPO_ROOT / "scripts" / "trace_usage_linkage.py"
 
 WINDOW = "2026-07-01..2026-08-01"
 AS_OF = "2026-08-19T00:00:00Z"
@@ -606,65 +603,3 @@ def test_report_carries_no_node_content(fixture_db: Path) -> None:
     for secret in (SCHEMA_CONTENT, GROUNDING_TRACE, SILENT_TRACE):
         assert secret not in payload
     assert "n_schema" not in payload
-
-
-# ---------------------------------------------------------------------------
-# CLI contract
-# ---------------------------------------------------------------------------
-
-
-def _load_cli() -> Any:
-    spec = importlib.util.spec_from_file_location("trace_usage_linkage_cli", SCRIPT_PATH)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-def test_cli_writes_sorted_indented_json_with_the_contract_keys(
-    fixture_db: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    out = tmp_path / "report.json"
-    exit_code = _load_cli().main(
-        [
-            "--db",
-            str(fixture_db),
-            "--as-of",
-            AS_OF,
-            "--window",
-            WINDOW,
-            "--agent",
-            "ae",
-            "--context-key",
-            "source=extractor",
-            "--out",
-            str(out),
-        ]
-    )
-
-    assert exit_code == 0
-    text = out.read_text(encoding="utf-8")
-    report = json.loads(text)
-    assert text == json.dumps(report, indent=2, sort_keys=True) + "\n"
-
-    assert isinstance(report["cohorts"], list)
-    for cohort in report["cohorts"]:
-        for key in ("nodes", "consumed_later", "rate", "consumed_within_7d", "grounded"):
-            assert key in cohort
-    ids = [cohort["id"] for cohort in report["cohorts"]]
-    assert ids == ["all", "agent=ae", "context.source=extractor"]
-    assert report["meta"]["as_of"] == AS_OF
-    assert "wrote" in capsys.readouterr().out
-
-
-def test_cli_requires_a_pinned_as_of(fixture_db: Path) -> None:
-    with pytest.raises(SystemExit):
-        _load_cli().main(["--db", str(fixture_db), "--window", WINDOW])
-
-
-def test_cli_rejects_a_missing_database(tmp_path: Path) -> None:
-    with pytest.raises(SystemExit):
-        _load_cli().main(
-            ["--db", str(tmp_path / "nope.sqlite3"), "--as-of", AS_OF, "--window", WINDOW]
-        )
