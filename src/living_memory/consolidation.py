@@ -24,6 +24,7 @@ and stays validated as positive.
 
 from __future__ import annotations
 
+from array import array
 from collections import Counter
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, replace
@@ -1800,6 +1801,14 @@ def _stored_vector(node: Node) -> list[float] | None:
     return node.embedding
 
 
+def _float32_vector(vector: Sequence[float]) -> list[float]:
+    """Narrow freshly encoded vectors to float32 to match cached float32 reads bit-for-bit."""
+
+    narrowed = list(array("f", (float(v) for v in vector)))
+    encoder_id = getattr(vector, "encoder_id", None)
+    return EncodedVector(narrowed, encoder_id) if encoder_id is not None else narrowed
+
+
 def _trace_embeddings(
     store: MemoryStore,
     traces: Sequence[Node],
@@ -1824,8 +1833,13 @@ def _trace_embeddings(
                if node.embedding and _embedding_space(node) == encoder}
     missing = [node for node in traces if node.id not in vectors]
     for start in range(0, len(missing), _CACHE_READ_BATCH):
+        batch = missing[start:start + _CACHE_READ_BATCH]
         with step():
-            vectors.update(store.get_consolidation_embeddings(missing[start:start + _CACHE_READ_BATCH], encoder))
+            reused = store.get_single_chunk_embeddings(batch, encoder)
+            vectors.update(reused)
+            still_missing = [node for node in batch if node.id not in reused]
+            if still_missing:
+                vectors.update(store.get_consolidation_embeddings(still_missing, encoder))
 
     fresh = {}
     pending = [node for node in missing if node.id not in vectors]
@@ -1833,7 +1847,8 @@ def _trace_embeddings(
         for start in range(0, len(pending), _ENCODE_BATCH):
             batch = pending[start:start + _ENCODE_BATCH]
             encoded = embedder.embed_batch([node.content for node in batch])
-            for node, vector in zip(batch, encoded, strict=True):
+            for node, raw_vector in zip(batch, encoded, strict=True):
+                vector = _float32_vector(raw_vector)
                 vectors[node.id] = vector
                 fresh[node.id] = (node, vector)
         final = embedder.encoder_id()

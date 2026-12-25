@@ -63,6 +63,7 @@ WAL_JOURNAL_SIZE_LIMIT_BYTES = 16 * 1024 * 1024
 DEFAULT_SESSION_RETRIEVAL_WEIGHT_PRUNE_BATCH = 500
 DEFAULT_RECALL_TELEMETRY_PRUNE_BATCH = 500
 DEFAULT_DECAYED_CONNECTION_PURGE_BATCH = 500
+DEFAULT_CONSOLIDATION_EMBEDDING_COMPACT_BATCH = 200
 DEFAULT_INCREMENTAL_VACUUM_PAGES = 256
 AUTO_VACUUM_MODE_NAMES: dict[int, str] = {
     0: "none",
@@ -948,17 +949,13 @@ _RECALL_EXPLICIT_CREDIT_SCHEMA_SQL = f"""
 #: ``credit``; ``off`` writes nothing. Additive, created on every open, no
 #: foreign keys, no SCHEMA_VERSION bump — the ledger's rules. The one index
 #: supports inspection of accepted and dropped marks by recall event.
-#: Whole-content vectors the consolidation pass clusters traces by. Nodes no
-#: longer carry a vector column (``node_chunk_embeddings`` holds per-window
-#: vectors, and a multi-window node's whole-content vector is not any of its
-#: chunks), so without this table every pass re-encoded every active trace of
-#: the scope through the model — the pass's dominant cost, paid for the whole
-#: corpus each time. Rows are keyed by the content fingerprint and the encoder
-#: that produced them, so an edited node or a changed model is a miss, never a
-#: stale hit. Values are float64 (``array('d')``) so a cached vector is
-#: bit-identical to a fresh encode and clustering does not drift. Additive,
-#: created on every open, no foreign keys, no SCHEMA_VERSION bump — the
-#: ledger's rules.
+#: Whole-content vectors the consolidation pass clusters traces by. Multi-window
+#: nodes store per-window vectors in ``node_chunk_embeddings`` whose whole-text
+#: vector is not any single chunk, so this table caches whole-content vectors
+#: keyed by content fingerprint and encoder. Values are little-endian float32
+#: (``pack_chunk_embedding``); readers also accept legacy float64 blobs so
+#: existing stores stay compatible until compacted. Additive, created on every
+#: open, no foreign keys, no SCHEMA_VERSION bump.
 _CONSOLIDATION_EMBEDDING_SCHEMA_SQL = f"""
     CREATE TABLE IF NOT EXISTS {CONSOLIDATION_EMBEDDING_TABLE} (
         node_id TEXT PRIMARY KEY,
@@ -969,6 +966,77 @@ _CONSOLIDATION_EMBEDDING_SCHEMA_SQL = f"""
         created_at TEXT NOT NULL
     );
 """
+
+_NODES_FTS_EXTERNAL_CREATE_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE VIRTUAL TABLE nodes_fts USING fts5(
+        content,
+        task,
+        content = 'nodes',
+        content_rowid = 'rowid',
+        tokenize = 'unicode61'
+    )
+    """,
+    """
+    CREATE TRIGGER nodes_fts_insert
+    AFTER INSERT ON nodes
+    BEGIN
+        INSERT INTO nodes_fts(rowid, content, task)
+        VALUES (new.rowid, new.content, new.task);
+    END
+    """,
+    """
+    CREATE TRIGGER nodes_fts_delete
+    AFTER DELETE ON nodes
+    BEGIN
+        INSERT INTO nodes_fts(nodes_fts, rowid, content, task)
+        VALUES ('delete', old.rowid, old.content, old.task);
+    END
+    """,
+    """
+    CREATE TRIGGER nodes_fts_update
+    AFTER UPDATE OF content, task ON nodes
+    BEGIN
+        INSERT INTO nodes_fts(nodes_fts, rowid, content, task)
+        VALUES ('delete', old.rowid, old.content, old.task);
+        INSERT INTO nodes_fts(rowid, content, task)
+        VALUES (new.rowid, new.content, new.task);
+    END
+    """,
+    """
+    CREATE VIRTUAL TABLE nodes_fts_vocab
+    USING fts5vocab('nodes_fts', 'col')
+    """,
+)
+
+_CONSOLIDATION_EMBEDDING_LEGACY_ITEMSIZE = 8
+
+
+def _redundant_consolidation_chunk_exists_sql(alias: str = "ce") -> str:
+    """SQL predicate matching a consolidation row duplicated by a single full-content chunk."""
+
+    return f"""
+        EXISTS (
+            SELECT 1
+            FROM nodes n
+            JOIN {CHUNK_EMBEDDING_TABLE} c
+              ON c.node_id = {alias}.node_id
+             AND c.chunk_index = 0
+            WHERE n.id = {alias}.node_id
+              AND c.content_fingerprint = {alias}.content_fingerprint
+              AND c.encoder_id = {alias}.encoder
+              AND c.char_start = 0
+              AND c.char_end = length(n.content)
+              AND c.dimensions > 0
+              AND length(c.embedding) = c.dimensions * {CHUNK_EMBEDDING_ITEMSIZE}
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM {CHUNK_EMBEDDING_TABLE} c2
+                  WHERE c2.node_id = {alias}.node_id
+                    AND c2.chunk_index != 0
+              )
+        )
+    """
 
 _RECALL_FEEDBACK_MARKS_SCHEMA_SQL = f"""
     CREATE TABLE IF NOT EXISTS {RECALL_FEEDBACK_MARKS_TABLE} (
@@ -8182,6 +8250,175 @@ class MemoryStore:
                     counts["recall_events_deleted"] += int(cur.rowcount or 0)
         return counts
 
+    def nodes_fts_status(self) -> dict[str, Any]:
+        """Read-only inspection of ``nodes_fts`` schema, triggers, and counts."""
+
+        rows = self._conn.execute(
+            """
+            SELECT name, type, sql
+            FROM sqlite_master
+            WHERE name IN (
+                'nodes_fts',
+                'nodes_fts_content',
+                'nodes_fts_docsize',
+                'nodes_fts_vocab',
+                'nodes_fts_insert',
+                'nodes_fts_delete',
+                'nodes_fts_update'
+            )
+            """
+        ).fetchall()
+        objects = {str(r["name"]): (str(r["type"]), str(r["sql"] or "")) for r in rows}
+        node_count = int(self._conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0])
+        docsize_count: int | None = None
+        if "nodes_fts_docsize" in objects:
+            docsize_count = int(
+                self._conn.execute("SELECT COUNT(*) FROM nodes_fts_docsize").fetchone()[0]
+            )
+        if "nodes_fts" not in objects:
+            return {
+                "mode": "missing",
+                "needs_migration": True,
+                "has_content_shadow_table": False,
+                "columns": [],
+                "node_count": node_count,
+                "fts_docsize_count": docsize_count,
+                "fts_sql": None,
+                "vocab_sql": objects["nodes_fts_vocab"][1] if "nodes_fts_vocab" in objects else None,
+            }
+
+        columns = [
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(nodes_fts)").fetchall()
+        ]
+        fts_sql = objects["nodes_fts"][1]
+        vocab_sql = objects["nodes_fts_vocab"][1] if "nodes_fts_vocab" in objects else ""
+        insert_sql = objects["nodes_fts_insert"][1] if "nodes_fts_insert" in objects else ""
+        delete_sql = objects["nodes_fts_delete"][1] if "nodes_fts_delete" in objects else ""
+        update_sql = objects["nodes_fts_update"][1] if "nodes_fts_update" in objects else ""
+        has_content_shadow = "nodes_fts_content" in objects
+
+        def _compact_sql(text: str) -> str:
+            return " ".join(text.lower().split()).replace(" = ", "=")
+
+        fts_norm = _compact_sql(fts_sql)
+        vocab_norm = _compact_sql(vocab_sql)
+        delete_norm = _compact_sql(delete_sql)
+        update_norm = _compact_sql(update_sql)
+        is_external = (
+            not has_content_shadow
+            and columns == ["content", "task"]
+            and "content='nodes'" in fts_norm
+            and "content_rowid='rowid'" in fts_norm
+            and "tokenize='unicode61'" in fts_norm
+            and bool(insert_sql)
+            and "values ('delete'" in delete_norm.replace("values(", "values (")
+            and "values ('delete'" in update_norm.replace("values(", "values (")
+            and "fts5vocab('nodes_fts', 'col')" in vocab_norm.replace(",", ", ").replace("  ", " ")
+        )
+        return {
+            "mode": "external-content" if is_external else "legacy-content",
+            "needs_migration": not is_external,
+            "has_content_shadow_table": has_content_shadow,
+            "columns": columns,
+            "node_count": node_count,
+            "fts_docsize_count": docsize_count,
+            "fts_sql": fts_sql,
+            "vocab_sql": vocab_sql or None,
+        }
+
+    def _rebuild_nodes_fts_external_content(self) -> None:
+        """Drop and recreate ``nodes_fts`` as external-content FTS5 inside caller's txn."""
+
+        for statement in (
+            "DROP TRIGGER IF EXISTS nodes_fts_insert",
+            "DROP TRIGGER IF EXISTS nodes_fts_delete",
+            "DROP TRIGGER IF EXISTS nodes_fts_update",
+            "DROP TABLE IF EXISTS nodes_fts_vocab",
+            "DROP TABLE IF EXISTS nodes_fts",
+            *_NODES_FTS_EXTERNAL_CREATE_STATEMENTS,
+            "INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild')",
+            "INSERT INTO nodes_fts(nodes_fts) VALUES('integrity-check')",
+        ):
+            self._conn.execute(statement)
+
+    def migrate_nodes_fts_external_content(
+        self,
+        *,
+        vacuum_pages: int = DEFAULT_INCREMENTAL_VACUUM_PAGES,
+        max_vacuum_pages: int | None = None,
+    ) -> dict[str, Any]:
+        """Convert ``nodes_fts`` to external-content FTS5 and verify integrity.
+
+        Idempotent: when ``nodes_fts`` is already external-content, performs zero
+        writes. Otherwise atomically recreates ``nodes_fts``, ``nodes_fts_vocab``,
+        and triggers, runs ``rebuild`` and ``integrity-check``, and cooperatively
+        reclaims freed pages via ``incremental_vacuum`` when ``auto_vacuum = 2``.
+        """
+
+        if self._conn.in_transaction:
+            raise RuntimeError("cannot migrate nodes_fts inside an active transaction")
+        step_pages = int(vacuum_pages)
+        if step_pages < 1:
+            raise ValueError("vacuum_pages must be positive")
+        remaining = None if max_vacuum_pages is None else int(max_vacuum_pages)
+        if remaining is not None and remaining < 1:
+            raise ValueError("max_vacuum_pages must be positive")
+
+        before = self.nodes_fts_status()
+        if not before["needs_migration"]:
+            return {
+                "migrated": False,
+                "integrity_checked": False,
+                "before": before,
+                "after": before,
+                "vacuum": {
+                    "freed_pages": 0,
+                    "freed_bytes": 0,
+                    "batches": 0,
+                    "status": self.storage_vacuum_status(),
+                },
+            }
+
+        with self.transaction(immediate=True):
+            self._rebuild_nodes_fts_external_content()
+
+        freed_total = 0
+        vacuum_batches = 0
+        vac_status = self.storage_vacuum_status()
+        if vac_status["auto_vacuum"] == 2 and vac_status["freelist_count"] > 0:
+            while True:
+                chunk_pages = step_pages if remaining is None else min(step_pages, remaining)
+                if chunk_pages < 1:
+                    break
+                step = self.incremental_vacuum(pages=chunk_pages)
+                freed = int(step["freed_pages"])
+                if freed == 0:
+                    break
+                vacuum_batches += 1
+                freed_total += freed
+                if remaining is not None:
+                    remaining -= freed
+                    if remaining <= 0:
+                        break
+                if step["freelist_after"] <= 0:
+                    break
+            vac_status = self.storage_vacuum_status()
+
+        after = self.nodes_fts_status()
+        return {
+            "migrated": True,
+            "integrity_checked": True,
+            "before": before,
+            "after": after,
+            "vacuum": {
+                "freed_pages": freed_total,
+                "freed_bytes": freed_total * vac_status["page_size"],
+                "batches": vacuum_batches,
+                "status": vac_status,
+            },
+        }
+
     # ------------------------------------------------------------------
     # SQLite freelist & incremental vacuum
     # ------------------------------------------------------------------
@@ -9399,33 +9636,34 @@ class MemoryStore:
                 );
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(
-                    node_id UNINDEXED,
                     content,
                     task,
-                    level UNINDEXED,
-                    scope UNINDEXED,
+                    content = 'nodes',
+                    content_rowid = 'rowid',
                     tokenize = 'unicode61'
                 );
 
                 CREATE TRIGGER IF NOT EXISTS nodes_fts_insert
                 AFTER INSERT ON nodes
                 BEGIN
-                    INSERT INTO nodes_fts(rowid, node_id, content, task, level, scope)
-                    VALUES (new.rowid, new.id, new.content, new.task, new.level, new.scope);
+                    INSERT INTO nodes_fts(rowid, content, task)
+                    VALUES (new.rowid, new.content, new.task);
                 END;
 
                 CREATE TRIGGER IF NOT EXISTS nodes_fts_delete
                 AFTER DELETE ON nodes
                 BEGIN
-                    DELETE FROM nodes_fts WHERE rowid = old.rowid;
+                    INSERT INTO nodes_fts(nodes_fts, rowid, content, task)
+                    VALUES ('delete', old.rowid, old.content, old.task);
                 END;
 
                 CREATE TRIGGER IF NOT EXISTS nodes_fts_update
-                AFTER UPDATE OF content, task, level, scope ON nodes
+                AFTER UPDATE OF content, task ON nodes
                 BEGIN
-                    DELETE FROM nodes_fts WHERE rowid = old.rowid;
-                    INSERT INTO nodes_fts(rowid, node_id, content, task, level, scope)
-                    VALUES (new.rowid, new.id, new.content, new.task, new.level, new.scope);
+                    INSERT INTO nodes_fts(nodes_fts, rowid, content, task)
+                    VALUES ('delete', old.rowid, old.content, old.task);
+                    INSERT INTO nodes_fts(rowid, content, task)
+                    VALUES (new.rowid, new.content, new.task);
                 END;
 
                 -- Document-frequency reader over the index the triggers above
@@ -9757,8 +9995,10 @@ class MemoryStore:
     def _migrate_task_fts(self) -> None:
         """Rebuild the derived FTS index once when opening a pre-task database.
 
-        FTS5 cannot add a column in place. The nodes table remains the source
-        of truth, so this transaction changes no stored memory or node ids.
+        FTS5 cannot add a column in place. Existing post-task databases (whether
+        legacy content-storing or external-content) already have ``task`` and
+        return immediately with zero writes; pre-task databases upgrade directly
+        to external-content FTS5.
         """
 
         old_fts = self._conn.execute(
@@ -9771,37 +10011,8 @@ class MemoryStore:
         }
         if "task" in columns:
             return
-        self._conn.executescript(
-            """
-            BEGIN IMMEDIATE;
-            DROP TRIGGER IF EXISTS nodes_fts_insert;
-            DROP TRIGGER IF EXISTS nodes_fts_delete;
-            DROP TRIGGER IF EXISTS nodes_fts_update;
-            DROP TABLE IF EXISTS nodes_fts_vocab;
-            DROP TABLE nodes_fts;
-            CREATE VIRTUAL TABLE nodes_fts USING fts5(
-                node_id UNINDEXED, content, task, level UNINDEXED,
-                scope UNINDEXED, tokenize = 'unicode61'
-            );
-            INSERT INTO nodes_fts(rowid, node_id, content, task, level, scope)
-            SELECT rowid, id, content, task, level, scope FROM nodes;
-            CREATE TRIGGER nodes_fts_insert AFTER INSERT ON nodes BEGIN
-                INSERT INTO nodes_fts(rowid, node_id, content, task, level, scope)
-                VALUES (new.rowid, new.id, new.content, new.task, new.level, new.scope);
-            END;
-            CREATE TRIGGER nodes_fts_delete AFTER DELETE ON nodes BEGIN
-                DELETE FROM nodes_fts WHERE rowid = old.rowid;
-            END;
-            CREATE TRIGGER nodes_fts_update
-            AFTER UPDATE OF content, task, level, scope ON nodes BEGIN
-                DELETE FROM nodes_fts WHERE rowid = old.rowid;
-                INSERT INTO nodes_fts(rowid, node_id, content, task, level, scope)
-                VALUES (new.rowid, new.id, new.content, new.task, new.level, new.scope);
-            END;
-            CREATE VIRTUAL TABLE nodes_fts_vocab USING fts5vocab('nodes_fts', 'col');
-            COMMIT;
-            """
-        )
+        with self.transaction(immediate=True):
+            self._rebuild_nodes_fts_external_content()
 
     def _migrate_pre_v3_schema(self) -> None:
         """Add content_fingerprint to nodes for DBs created at schema_version <= 2."""
@@ -10225,15 +10436,71 @@ class MemoryStore:
             updates,
         )
 
+    def get_single_chunk_embeddings(
+        self, nodes: Sequence[Node], encoder: str
+    ) -> dict[str, list[float]]:
+        """Whole-content vectors directly reusable from single-chunk ``node_chunk_embeddings``.
+
+        A chunk is reused only when the invariant of exact text identity holds:
+        exactly one chunk (``chunk_index = 0``), matching ``content_fingerprint``
+        and ``encoder_id``, and full-content span ``char_start = 0`` ..
+        ``char_end = len(node.content)`` verified at chunk write time.
+        """
+
+        if not nodes or not self._chunk_table_present():
+            return {}
+        wanted = {
+            node.id: (_content_fingerprint(node.content), len(node.content))
+            for node in nodes
+        }
+        found: dict[str, list[float]] = {}
+        ids = list(wanted)
+        for start in range(0, len(ids), 500):
+            batch = ids[start : start + 500]
+            rows = self._conn.execute(
+                f"""
+                SELECT c.node_id, c.content_fingerprint, c.dimensions, c.embedding, c.char_end
+                FROM {CHUNK_EMBEDDING_TABLE} c
+                WHERE c.encoder_id = ?
+                  AND c.chunk_index = 0
+                  AND c.char_start = 0
+                  AND c.node_id IN ({",".join("?" * len(batch))})
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM {CHUNK_EMBEDDING_TABLE} c2
+                      WHERE c2.node_id = c.node_id
+                        AND c2.chunk_index != 0
+                  )
+                """,
+                (encoder, *batch),
+            ).fetchall()
+            for row in rows:
+                node_id = str(row["node_id"])
+                expected = wanted.get(node_id)
+                if expected is None:
+                    continue
+                expected_fp, expected_len = expected
+                if row["content_fingerprint"] != expected_fp or row["char_end"] != expected_len:
+                    continue
+                dims = int(row["dimensions"])
+                raw = bytes(row["embedding"])
+                if dims <= 0 or len(raw) != dims * CHUNK_EMBEDDING_ITEMSIZE:
+                    continue
+                found[node_id] = EncodedVector(unpack_chunk_embedding(raw, dims), encoder)
+        return found
+
     def get_consolidation_embeddings(
         self, nodes: Sequence[Node], encoder: str
     ) -> dict[str, list[float]]:
         """Cached whole-content vectors for ``nodes`` under ``encoder``.
 
         A row counts only when its fingerprint matches the node's current
-        content; anything else is a miss for the caller to encode.
+        content; anything else is a miss for the caller to encode. Reads both
+        float32 (current) and legacy float64 blobs transparently by byte length.
         """
 
+        if not nodes or not self._consolidation_embedding_table_present():
+            return {}
         wanted = {node.id: _content_fingerprint(node.content) for node in nodes}
         found: dict[str, list[float]] = {}
         ids = list(wanted)
@@ -10251,34 +10518,39 @@ class MemoryStore:
                 node_id = str(row["node_id"])
                 if row["content_fingerprint"] != wanted.get(node_id):
                     continue
-                values = array("d")
-                values.frombytes(bytes(row["embedding"]))
-                if sys.byteorder != "little":  # pragma: no cover - little-endian CI
-                    values.byteswap()
-                if len(values) == int(row["dimensions"]):
-                    found[node_id] = EncodedVector(values, encoder)
+                dims = int(row["dimensions"])
+                if dims <= 0:
+                    continue
+                raw = bytes(row["embedding"])
+                if len(raw) == dims * CHUNK_EMBEDDING_ITEMSIZE:
+                    found[node_id] = EncodedVector(unpack_chunk_embedding(raw, dims), encoder)
+                elif len(raw) == dims * _CONSOLIDATION_EMBEDDING_LEGACY_ITEMSIZE:
+                    values = array("d")
+                    values.frombytes(raw)
+                    if sys.byteorder != "little":  # pragma: no cover - little-endian CI
+                        values.byteswap()
+                    if len(values) == dims:
+                        found[node_id] = EncodedVector(values, encoder)
         return found
 
     def put_consolidation_embeddings(
         self, entries: Sequence[tuple[Node, Sequence[float]]], encoder: str
     ) -> None:
-        """Upsert whole-content vectors computed by a consolidation pass."""
+        """Upsert whole-content float32 vectors computed by a consolidation pass."""
 
         rows = []
         now = _utc_now()
         for node, vector in entries:
-            if not vector:
+            values = [float(value) for value in vector]
+            if not values:
                 continue
-            values = array("d", (float(value) for value in vector))
-            if sys.byteorder != "little":  # pragma: no cover - little-endian CI
-                values.byteswap()
             rows.append(
                 (
                     node.id,
                     _content_fingerprint(node.content),
                     encoder,
                     len(values),
-                    values.tobytes(),
+                    pack_chunk_embedding(values),
                     now,
                 )
             )
@@ -10299,6 +10571,209 @@ class MemoryStore:
                 """,
                 rows,
             )
+
+    def consolidation_embedding_compaction_summary(self) -> dict[str, int]:
+        """Read-only counts of redundant single-chunk and legacy float64 consolidation rows."""
+
+        if not self._consolidation_embedding_table_present():
+            return {
+                "total_rows": 0,
+                "redundant_single_chunk": 0,
+                "legacy_float64": 0,
+                "affected_count": 0,
+            }
+        total_rows = int(
+            self._conn.execute(f"SELECT COUNT(*) FROM {CONSOLIDATION_EMBEDDING_TABLE}").fetchone()[0]
+        )
+        if total_rows == 0:
+            return {
+                "total_rows": 0,
+                "redundant_single_chunk": 0,
+                "legacy_float64": 0,
+                "affected_count": 0,
+            }
+        if self._chunk_table_present():
+            redundant_pred = _redundant_consolidation_chunk_exists_sql("ce")
+            redundant = int(
+                self._conn.execute(
+                    f"""
+                    SELECT COUNT(*)
+                    FROM {CONSOLIDATION_EMBEDDING_TABLE} ce
+                    WHERE {redundant_pred}
+                    """
+                ).fetchone()[0]
+            )
+            legacy_f64 = int(
+                self._conn.execute(
+                    f"""
+                    SELECT COUNT(*)
+                    FROM {CONSOLIDATION_EMBEDDING_TABLE} ce
+                    WHERE ce.dimensions > 0
+                      AND length(ce.embedding) = ce.dimensions * {_CONSOLIDATION_EMBEDDING_LEGACY_ITEMSIZE}
+                      AND NOT {redundant_pred}
+                    """
+                ).fetchone()[0]
+            )
+        else:
+            redundant = 0
+            legacy_f64 = int(
+                self._conn.execute(
+                    f"""
+                    SELECT COUNT(*)
+                    FROM {CONSOLIDATION_EMBEDDING_TABLE} ce
+                    WHERE ce.dimensions > 0
+                      AND length(ce.embedding) = ce.dimensions * {_CONSOLIDATION_EMBEDDING_LEGACY_ITEMSIZE}
+                    """
+                ).fetchone()[0]
+            )
+        return {
+            "total_rows": total_rows,
+            "redundant_single_chunk": redundant,
+            "legacy_float64": legacy_f64,
+            "affected_count": redundant + legacy_f64,
+        }
+
+    def has_compactable_consolidation_embeddings(self) -> bool:
+        """Fast read-only probe: True iff any float64 or redundant single-chunk row exists."""
+
+        if not self._consolidation_embedding_table_present():
+            return False
+        if (
+            self._conn.execute(
+                f"""
+                SELECT 1
+                FROM {CONSOLIDATION_EMBEDDING_TABLE}
+                WHERE dimensions > 0
+                  AND length(embedding) = dimensions * {_CONSOLIDATION_EMBEDDING_LEGACY_ITEMSIZE}
+                LIMIT 1
+                """
+            ).fetchone()
+            is not None
+        ):
+            return True
+        if self._chunk_table_present():
+            redundant_pred = _redundant_consolidation_chunk_exists_sql("ce")
+            if (
+                self._conn.execute(
+                    f"""
+                    SELECT 1
+                    FROM {CONSOLIDATION_EMBEDDING_TABLE} ce
+                    WHERE {redundant_pred}
+                    LIMIT 1
+                    """
+                ).fetchone()
+                is not None
+            ):
+                return True
+        return False
+
+    def compact_consolidation_embeddings(
+        self,
+        *,
+        limit: int = DEFAULT_CONSOLIDATION_EMBEDDING_COMPACT_BATCH,
+    ) -> dict[str, int]:
+        """Compact one bounded batch of ``consolidation_embeddings`` rows.
+
+        Drops rows already duplicated by a single full-content float32 row in
+        ``node_chunk_embeddings`` and repacks legacy float64 blobs
+        (``dimensions * 8`` bytes) into little-endian float32 (``dimensions * 4``
+        bytes). Probes read-only first so an already-compact store performs zero
+        write I/O.
+        """
+
+        batch_limit = int(limit)
+        if batch_limit < 1:
+            raise ValueError("limit must be positive")
+        if not self._consolidation_embedding_table_present():
+            return {"deleted_redundant": 0, "repacked_float32": 0}
+
+        has_chunks = self._chunk_table_present()
+        redundant_ids: list[str] = []
+        if has_chunks:
+            redundant_pred = _redundant_consolidation_chunk_exists_sql("ce")
+            redundant_ids = [
+                str(row[0])
+                for row in self._conn.execute(
+                    f"""
+                    SELECT ce.node_id
+                    FROM {CONSOLIDATION_EMBEDDING_TABLE} ce
+                    WHERE {redundant_pred}
+                    LIMIT ?
+                    """,
+                    (batch_limit,),
+                ).fetchall()
+            ]
+
+        remaining = batch_limit - len(redundant_ids)
+        legacy_rows: list[tuple[str, int, bytes]] = []
+        if remaining > 0:
+            redundant_set = set(redundant_ids)
+            fetch_limit = remaining + len(redundant_set)
+            for row in self._conn.execute(
+                f"""
+                SELECT node_id, dimensions, embedding
+                FROM {CONSOLIDATION_EMBEDDING_TABLE}
+                WHERE dimensions > 0
+                  AND length(embedding) = dimensions * {_CONSOLIDATION_EMBEDDING_LEGACY_ITEMSIZE}
+                LIMIT ?
+                """,
+                (fetch_limit,),
+            ).fetchall():
+                node_id = str(row["node_id"])
+                if node_id in redundant_set:
+                    continue
+                legacy_rows.append((node_id, int(row["dimensions"]), bytes(row["embedding"])))
+                if len(legacy_rows) >= remaining:
+                    break
+
+        if not redundant_ids and not legacy_rows:
+            return {"deleted_redundant": 0, "repacked_float32": 0}
+
+        repack_updates: list[tuple[bytes, str, int, int]] = []
+        for node_id, dims, raw in legacy_rows:
+            expected_len = dims * _CONSOLIDATION_EMBEDDING_LEGACY_ITEMSIZE
+            if len(raw) != expected_len:
+                continue
+            values = array("d")
+            values.frombytes(raw)
+            if sys.byteorder != "little":  # pragma: no cover - little-endian CI
+                values.byteswap()
+            repack_updates.append((pack_chunk_embedding(values), node_id, dims, expected_len))
+
+        deleted_redundant = 0
+        repacked_float32 = 0
+        with self.transaction(immediate=True):
+            if redundant_ids:
+                redundant_pred = _redundant_consolidation_chunk_exists_sql(CONSOLIDATION_EMBEDDING_TABLE)
+                for start in range(0, len(redundant_ids), 500):
+                    batch = redundant_ids[start : start + 500]
+                    placeholders = ",".join("?" for _ in batch)
+                    cur = self._conn.execute(
+                        f"""
+                        DELETE FROM {CONSOLIDATION_EMBEDDING_TABLE}
+                        WHERE node_id IN ({placeholders})
+                          AND {redundant_pred}
+                        """,
+                        batch,
+                    )
+                    deleted_redundant += int(cur.rowcount or 0)
+            for packed, node_id, dims, expected_len in repack_updates:
+                cur = self._conn.execute(
+                    f"""
+                    UPDATE {CONSOLIDATION_EMBEDDING_TABLE}
+                    SET embedding = ?
+                    WHERE node_id = ?
+                      AND dimensions = ?
+                      AND length(embedding) = ?
+                    """,
+                    (packed, node_id, dims, expected_len),
+                )
+                repacked_float32 += int(cur.rowcount or 0)
+
+        return {
+            "deleted_redundant": deleted_redundant,
+            "repacked_float32": repacked_float32,
+        }
 
     def get_kv(self, key: str) -> str | None:
         """Read a server-wide kv entry, or None if unset."""

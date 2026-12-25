@@ -244,6 +244,15 @@ def test_retrieval_accepts_scalar_only_injected_encoder(tmp_path: Path) -> None:
         assert store._resolve_chunk_embedder()(TEXTS) == [encoder.embed(text) for text in TEXTS]
 
 
+def _assert_vectors_close(actual: dict[str, list[float]], expected: dict[str, list[float]]) -> None:
+    assert set(actual) == set(expected)
+    for node_id, exp in expected.items():
+        got = actual[node_id]
+        assert got == pytest.approx(exp, abs=1e-6)
+        if getattr(exp, "encoder_id", None) is not None and getattr(got, "encoder_id", None) is not None:
+            assert got.encoder_id == exp.encoder_id
+
+
 def test_consolidation_uses_existing_bounded_batches_and_cache(tmp_path: Path) -> None:
     encoder = BatchEncoder()
     model = model_with(encoder)
@@ -251,10 +260,10 @@ def test_consolidation_uses_existing_bounded_batches_and_cache(tmp_path: Path) -
         nodes = [store.append_trace(f"Synthetic trace {i}") for i in range(19)]
         expected = {node.id: model.embed(node.content) for node in nodes}
         encoder.calls.clear()
-        assert consolidation._trace_embeddings(store, nodes, model, nullcontext) == expected
+        _assert_vectors_close(consolidation._trace_embeddings(store, nodes, model, nullcontext), expected)
         assert encoder.calls == [[n.content for n in nodes[i:i + 8]] for i in (0, 8, 16)]
         encoder.calls.clear()
-        assert consolidation._trace_embeddings(store, nodes, model, nullcontext) == expected
+        _assert_vectors_close(consolidation._trace_embeddings(store, nodes, model, nullcontext), expected)
         assert encoder.calls == []
 
 
@@ -312,22 +321,22 @@ def test_consolidation_cache_keeps_vector_identity_across_preparation(tmp_path, 
         switched = transition in ("before_batch", "during_batch", "before_identity")
         if switched:
             expected = {node.id: hashed.embed(node.content) for node in nodes}
-        assert vectors == expected
+        _assert_vectors_close(vectors, expected)
         identity = hashed.encoder_id() if switched else initial_identity
         assert all(vector.encoder_id == identity for vector in vectors.values())
-        assert store.get_consolidation_embeddings(nodes, identity) == vectors
+        _assert_vectors_close(store.get_consolidation_embeddings(nodes, identity), vectors)
         if transition in ("stable", "scalar"):
             assert model.encoder_id() == initial_identity
             calls = list(backend.calls)
-            assert consolidation._trace_embeddings(store, nodes, model, lambda: guard) == vectors
+            _assert_vectors_close(consolidation._trace_embeddings(store, nodes, model, lambda: guard), vectors)
             assert backend.calls == calls
         else:
             assert model.encoder_id() == "hash:3"
             if transition == "before_write":
                 assert store.get_consolidation_embeddings(nodes, model.encoder_id()) == {}
             expected_hash = {node.id: hashed.embed(node.content) for node in nodes}
-            assert consolidation._trace_embeddings(store, nodes, model, lambda: guard) == expected_hash
-            assert store.get_consolidation_embeddings(nodes, model.encoder_id()) == expected_hash
+            _assert_vectors_close(consolidation._trace_embeddings(store, nodes, model, lambda: guard), expected_hash)
+            _assert_vectors_close(store.get_consolidation_embeddings(nodes, model.encoder_id()), expected_hash)
 
 
 def test_consolidation_cache_rejects_changed_content_after_encoding_gap(tmp_path, monkeypatch):
@@ -364,12 +373,12 @@ def test_consolidation_cache_rejects_changed_content_after_encoding_gap(tmp_path
             finally:
                 release.set()
             vectors = work.result(timeout=15)
-        assert store.get_consolidation_embeddings([source], identity) == vectors
+        _assert_vectors_close(store.get_consolidation_embeddings([source], identity), vectors)
         assert store.get_consolidation_embeddings([current], identity) == {}
         refreshed = consolidation._trace_embeddings(store, [current], model, lambda: guard)
-        assert refreshed == {current.id: model.embed(current.content)}
+        _assert_vectors_close(refreshed, {current.id: model.embed(current.content)})
         assert refreshed != vectors
-        assert store.get_consolidation_embeddings([current], identity) == refreshed
+        _assert_vectors_close(store.get_consolidation_embeddings([current], identity), refreshed)
         assert store.get_consolidation_embeddings([source], identity) == {}
 
 

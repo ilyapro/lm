@@ -441,7 +441,8 @@ def remove_cohort(store: MemoryStore, snapshots: Mapping[str, NodeSnapshot]) -> 
 
     Order is forced by ``PRAGMA foreign_keys = ON``: the referencing rows go
     first, the ``nodes`` row last. ``nodes_fts`` and its shadow tables
-    (``nodes_fts_config/content/data/docsize/idx``) need no explicit handling —
+    (``nodes_fts_config/data/docsize/idx`` and, on legacy stores, ``content``)
+    need no explicit handling —
     the schema's ``AFTER DELETE ON nodes`` trigger keeps them in step, which is
     exactly why the delete goes through the store's own connection rather than
     around it. Chunks go through :meth:`MemoryStore.delete_node_chunks` for the
@@ -718,12 +719,12 @@ def assert_database_coherent(
 ) -> dict[str, Any]:
     """Foreign keys, the FTS index and its shadow tables all agree.
 
-    ``nodes_fts`` is an ordinary (not external-content) FTS5 table kept in step
-    by triggers, so the two failure modes are a stale row whose ``rowid`` no
-    longer names a node, and a corrupt shadow table. The first is a join, the
-    second is FTS5's own ``integrity-check``, which walks
-    ``nodes_fts_config/content/data/docsize/idx`` and is issued as a write
-    statement — hence the separate writable connection.
+    Works for both external-content and legacy content-storing ``nodes_fts``
+    tables: ``nodes_fts_docsize`` records every indexed rowid in both layouts,
+    so orphan and row-count checks inspect ``nodes_fts_docsize`` against
+    ``nodes``, and FTS5's own ``integrity-check`` verifies all shadow tables
+    and content agreement (issued as a write statement on the separate writable
+    connection).
     """
 
     violations = foreign_key_violations(connection)
@@ -735,14 +736,14 @@ def assert_database_coherent(
         )
     orphans = int(
         connection.execute(
-            "SELECT count(*) FROM nodes_fts f LEFT JOIN nodes n ON n.rowid = f.rowid "
+            "SELECT count(*) FROM nodes_fts_docsize d LEFT JOIN nodes n ON n.rowid = d.id "
             "WHERE n.id IS NULL"
         ).fetchone()[0]
     )
     if orphans:
         raise CoherenceError(f"{stage}: {orphans} nodes_fts row(s) name no node")
     node_count = int(connection.execute("SELECT count(*) FROM nodes").fetchone()[0])
-    fts_count = int(connection.execute("SELECT count(*) FROM nodes_fts").fetchone()[0])
+    fts_count = int(connection.execute("SELECT count(*) FROM nodes_fts_docsize").fetchone()[0])
     if node_count != fts_count:
         raise CoherenceError(f"{stage}: nodes_fts holds {fts_count} rows for {node_count} nodes")
     stale_chunks = int(
@@ -779,9 +780,20 @@ def assert_database_coherent(
 def assert_cohort_absent(connection: sqlite3.Connection, node_ids: Sequence[str]) -> dict[str, Any]:
     """Nothing anywhere still points at the removed cohort."""
 
+    fts_columns = {
+        str(row[1]) for row in connection.execute("PRAGMA table_info(nodes_fts)").fetchall()
+    }
+    fts_query = (
+        "SELECT count(*) FROM nodes_fts WHERE node_id IN ({p})"
+        if "node_id" in fts_columns
+        else (
+            "SELECT count(*) FROM nodes_fts_docsize d "
+            "JOIN nodes n ON n.rowid = d.id WHERE n.id IN ({p})"
+        )
+    )
     checks = {
         "nodes": "SELECT count(*) FROM nodes WHERE id IN ({p})",
-        "nodes_fts": "SELECT count(*) FROM nodes_fts WHERE node_id IN ({p})",
+        "nodes_fts": fts_query,
         "node_chunk_embeddings": (
             f"SELECT count(*) FROM {CHUNK_EMBEDDING_TABLE} WHERE node_id IN ({{p}})"
         ),
@@ -803,6 +815,13 @@ def assert_cohort_absent(connection: sqlite3.Connection, node_ids: Sequence[str]
             placeholders = ",".join("?" * len(chunk))
             params = list(chunk) * template.count("{p}")
             total += int(connection.execute(template.format(p=placeholders), params).fetchone()[0])
+        if name == "nodes_fts" and "node_id" not in fts_columns:
+            total += int(
+                connection.execute(
+                    "SELECT count(*) FROM nodes_fts_docsize d "
+                    "LEFT JOIN nodes n ON n.rowid = d.id WHERE n.id IS NULL"
+                ).fetchone()[0]
+            )
         if total:
             raise CoherenceError(f"after remove: {total} surviving reference(s) in {name}")
         report[name] = 0

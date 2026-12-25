@@ -16,6 +16,7 @@ from living_memory.health_audit import open_read_only_store
 from living_memory.models import RetrievalPolicyFloors, RetrievalWeights
 from living_memory.scope import scope_family
 from living_memory.storage import (
+    DEFAULT_CONSOLIDATION_EMBEDDING_COMPACT_BATCH,
     DEFAULT_DECAYED_CONNECTION_PURGE_BATCH,
     DEFAULT_INCREMENTAL_VACUUM_PAGES,
     DEFAULT_RECALL_TELEMETRY_PRUNE_BATCH,
@@ -331,6 +332,137 @@ def prune_decayed_connections(
     }
 
 
+def compact_consolidation_embeddings(
+    store: MemoryStore,
+    *,
+    limit: int | None = None,
+    batch_size: int = DEFAULT_CONSOLIDATION_EMBEDDING_COMPACT_BATCH,
+    vacuum_pages: int = DEFAULT_INCREMENTAL_VACUUM_PAGES,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Audit or compact ``consolidation_embeddings`` (drop single-chunk duplicates, repack float64->float32).
+
+    Dry-run mode is the default and performs zero writes. Apply mode drains in
+    bounded batches using :meth:`MemoryStore.compact_consolidation_embeddings`
+    and reclaims freed pages cooperatively via ``incremental_vacuum`` when
+    ``auto_vacuum = 2``.
+    """
+
+    if not apply:
+        with store.read_snapshot():
+            summary = store.consolidation_embedding_compaction_summary()
+            vacuum_status = store.storage_vacuum_status()
+        return {
+            "mode": "dry-run",
+            "applied": False,
+            **summary,
+            "vacuum_status": vacuum_status,
+        }
+
+    step_limit = int(batch_size)
+    if step_limit < 1:
+        raise ValueError("batch_size must be positive")
+    remaining = None if limit is None else int(limit)
+    if remaining is not None and remaining < 1:
+        raise ValueError("limit must be positive")
+    vac_step_pages = int(vacuum_pages)
+    if vac_step_pages < 1:
+        raise ValueError("vacuum_pages must be positive")
+
+    deleted_redundant = 0
+    repacked_float32 = 0
+    batches = 0
+    while True:
+        chunk_limit = step_limit if remaining is None else min(step_limit, remaining)
+        if chunk_limit < 1:
+            break
+        step = store.compact_consolidation_embeddings(limit=chunk_limit)
+        step_total = step["deleted_redundant"] + step["repacked_float32"]
+        if step_total == 0:
+            break
+        batches += 1
+        deleted_redundant += step["deleted_redundant"]
+        repacked_float32 += step["repacked_float32"]
+        if remaining is not None:
+            remaining -= step_total
+            if remaining <= 0:
+                break
+        if step_total < chunk_limit:
+            break
+
+    vacuum_freed_pages = 0
+    vacuum_batches = 0
+    vac_status = store.storage_vacuum_status()
+    if (
+        (deleted_redundant > 0 or repacked_float32 > 0)
+        and vac_status["auto_vacuum"] == 2
+        and vac_status["freelist_count"] > 0
+    ):
+        while True:
+            vac_step = store.incremental_vacuum(pages=vac_step_pages)
+            freed = int(vac_step["freed_pages"])
+            if freed == 0:
+                break
+            vacuum_batches += 1
+            vacuum_freed_pages += freed
+            if vac_step["freelist_after"] <= 0:
+                break
+        vac_status = store.storage_vacuum_status()
+
+    return {
+        "mode": "apply",
+        "applied": True,
+        "deleted_redundant": deleted_redundant,
+        "repacked_float32": repacked_float32,
+        "affected_count": deleted_redundant + repacked_float32,
+        "batches": batches,
+        "vacuum": {
+            "freed_pages": vacuum_freed_pages,
+            "freed_bytes": vacuum_freed_pages * vac_status["page_size"],
+            "batches": vacuum_batches,
+            "status": vac_status,
+        },
+    }
+
+
+def migrate_nodes_fts_external_content(
+    store: MemoryStore,
+    *,
+    vacuum_pages: int = DEFAULT_INCREMENTAL_VACUUM_PAGES,
+    max_vacuum_pages: int | None = None,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Audit or migrate ``nodes_fts`` to external-content FTS5 (``content='nodes'``).
+
+    Dry-run mode is the default and performs zero writes. Apply mode atomically
+    recreates ``nodes_fts``, ``nodes_fts_vocab``, and triggers, runs ``rebuild``
+    and ``integrity-check``, and cooperatively reclaims freed pages via
+    ``incremental_vacuum`` when ``auto_vacuum = 2``.
+    """
+
+    if not apply:
+        with store.read_snapshot():
+            status = store.nodes_fts_status()
+            vacuum_status = store.storage_vacuum_status()
+        return {
+            "mode": "dry-run",
+            "applied": False,
+            "migrated": False,
+            "status": status,
+            "vacuum_status": vacuum_status,
+        }
+
+    result = store.migrate_nodes_fts_external_content(
+        vacuum_pages=vacuum_pages,
+        max_vacuum_pages=max_vacuum_pages,
+    )
+    return {
+        "mode": "apply",
+        "applied": True,
+        **result,
+    }
+
+
 def vacuum_database(
     store: MemoryStore,
     *,
@@ -433,6 +565,10 @@ def main(argv: list[str] | None = None) -> int:
         return _run_prune_recall_telemetry(args)
     if args.command == "prune-decayed-connections":
         return _run_prune_decayed_connections(args)
+    if args.command == "compact-consolidation-embeddings":
+        return _run_compact_consolidation_embeddings(args)
+    if args.command == "migrate-fts":
+        return _run_migrate_fts(args)
     if args.command == "vacuum":
         return _run_vacuum(args)
     parser.error("missing command")
@@ -529,6 +665,53 @@ def _run_prune_decayed_connections(args: Any) -> int:
         print(f"prune-decayed-connections: {exc}", file=sys.stderr)
         return 2
     payload = {"command": "prune-decayed-connections", **result}
+    print(json.dumps(payload, ensure_ascii=True, sort_keys=True, indent=2))
+    return 0
+
+
+def _run_compact_consolidation_embeddings(args: Any) -> int:
+    try:
+        config = _resolve_config(db_path=args.db or args.sqlite_file, config_path=args.config)
+        store = (
+            MemoryStore(config)
+            if args.apply
+            else open_read_only_store(config.db_path, config=config)
+        )
+        with store:
+            result = compact_consolidation_embeddings(
+                store,
+                limit=args.limit,
+                batch_size=args.batch_size,
+                vacuum_pages=args.vacuum_pages,
+                apply=args.apply,
+            )
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        print(f"compact-consolidation-embeddings: {exc}", file=sys.stderr)
+        return 2
+    payload = {"command": "compact-consolidation-embeddings", **result}
+    print(json.dumps(payload, ensure_ascii=True, sort_keys=True, indent=2))
+    return 0
+
+
+def _run_migrate_fts(args: Any) -> int:
+    try:
+        config = _resolve_config(db_path=args.db or args.sqlite_file, config_path=args.config)
+        store = (
+            MemoryStore(config)
+            if args.apply
+            else open_read_only_store(config.db_path, config=config)
+        )
+        with store:
+            result = migrate_nodes_fts_external_content(
+                store,
+                vacuum_pages=args.vacuum_pages,
+                max_vacuum_pages=args.max_vacuum_pages,
+                apply=args.apply,
+            )
+    except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        print(f"migrate-fts: {exc}", file=sys.stderr)
+        return 2
+    payload = {"command": "migrate-fts", **result}
     print(json.dumps(payload, ensure_ascii=True, sort_keys=True, indent=2))
     return 0
 
@@ -693,6 +876,69 @@ def _build_parser() -> ArgumentParser:
         "--apply",
         action="store_true",
         help="Delete eligible dead non-correction connections in bounded batches.",
+    )
+
+    compact_ce = subcommands.add_parser(
+        "compact-consolidation-embeddings",
+        help="Audit or compact consolidation_embeddings (drop redundant single-chunk rows, repack float64->float32).",
+    )
+    compact_ce.add_argument("sqlite_file", nargs="?", help="SQLite database file. Defaults to the configured path.")
+    compact_ce.add_argument("--db", dest="db", help="SQLite database file. Overrides the optional positional path.")
+    compact_ce.add_argument("--config", help="Optional TOML config path.")
+    compact_ce.add_argument("--limit", type=int, default=None, help="Optional maximum number of rows to affect.")
+    compact_ce.add_argument(
+        "--batch-size",
+        type=int,
+        default=DEFAULT_CONSOLIDATION_EMBEDDING_COMPACT_BATCH,
+        help="Maximum rows processed per write transaction batch.",
+    )
+    compact_ce.add_argument(
+        "--vacuum-pages",
+        type=int,
+        default=DEFAULT_INCREMENTAL_VACUUM_PAGES,
+        help="Maximum freelist pages reclaimed per incremental_vacuum step after compaction.",
+    )
+    compact_ce_mode = compact_ce.add_mutually_exclusive_group()
+    compact_ce_mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Audit an existing database read-only, without initialization or migration (default).",
+    )
+    compact_ce_mode.add_argument(
+        "--apply",
+        action="store_true",
+        help="Compact consolidation_embeddings in bounded batches and reclaim freelist pages.",
+    )
+
+    migrate_fts = subcommands.add_parser(
+        "migrate-fts",
+        help="Audit or migrate nodes_fts to external-content FTS5 (content='nodes', content_rowid='rowid').",
+    )
+    migrate_fts.add_argument("sqlite_file", nargs="?", help="SQLite database file. Defaults to the configured path.")
+    migrate_fts.add_argument("--db", dest="db", help="SQLite database file. Overrides the optional positional path.")
+    migrate_fts.add_argument("--config", help="Optional TOML config path.")
+    migrate_fts.add_argument(
+        "--vacuum-pages",
+        type=int,
+        default=DEFAULT_INCREMENTAL_VACUUM_PAGES,
+        help="Maximum freelist pages reclaimed per incremental_vacuum step after migration.",
+    )
+    migrate_fts.add_argument(
+        "--max-vacuum-pages",
+        type=int,
+        default=None,
+        help="Optional overall cap on freelist pages reclaimed after migration.",
+    )
+    migrate_fts_mode = migrate_fts.add_mutually_exclusive_group()
+    migrate_fts_mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Audit nodes_fts schema read-only, without writes or rebuild (default).",
+    )
+    migrate_fts_mode.add_argument(
+        "--apply",
+        action="store_true",
+        help="Atomically recreate nodes_fts as external-content FTS5, rebuild, verify integrity-check, and reclaim pages.",
     )
 
     vac = subcommands.add_parser(

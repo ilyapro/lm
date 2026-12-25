@@ -86,7 +86,6 @@ def test_context_defaults_stats_normalization_and_provenance_replacement(node_st
 
 @pytest.mark.parametrize("change", [
     {"content": "violet garden"}, {"context": {"task": "violet"}},
-    {"context": {"scope": "project:garden"}}, {"level": "schema"},
 ])
 def test_required_fts_failure_rolls_back_and_real_changes_remain_searchable(node_store, change):
     store, node = node_store
@@ -114,20 +113,41 @@ def test_required_fts_failure_rolls_back_and_real_changes_remain_searchable(node
     assert store.list_node_chunks(node.id) == chunks
     updated = store.update_node(node.id, **change)
     fts = store.connection.execute(
-        "SELECT content, task, level, scope FROM nodes_fts WHERE node_id = ?", (node.id,),
+        "SELECT f.content, f.task, n.level, n.scope "
+        "FROM nodes_fts f JOIN nodes n ON n.rowid = f.rowid WHERE n.id = ?",
+        (node.id,),
     ).fetchone()
     assert tuple(fts) == (updated.content, updated.task, updated.level, updated.scope)
-    query = "violet" if "content" in change or "task" in change.get("context", {}) else "cobalt"
-    matches = store.connection.execute(
-        "SELECT node_id FROM nodes_fts WHERE nodes_fts MATCH ? AND level = ? AND scope = ?",
-        (query, updated.level, updated.scope),
-    ).fetchall()
-    assert [row[0] for row in matches] == [node.id]
-    if query == "violet":
-        old_query = "cobalt" if "content" in change else "amber"
-        assert not store.connection.execute(
-            "SELECT node_id FROM nodes_fts WHERE nodes_fts MATCH ?", (old_query,),
-        ).fetchall()
+    matches = store.search_content("violet", level=updated.level, scope=updated.scope)
+    assert [hit.id for hit, _ in matches] == [node.id]
+    old_query = "cobalt" if "content" in change else "amber"
+    assert store.search_content(old_query) == []
+    store.connection.execute("INSERT INTO nodes_fts(nodes_fts) VALUES('integrity-check')")
+
+
+@pytest.mark.parametrize("change", [
+    {"context": {"scope": "project:garden"}}, {"level": "schema"},
+])
+def test_scope_and_level_updates_avoid_fts_rewrites_and_remain_searchable(node_store, change):
+    store, node = node_store
+    fts_writes = []
+
+    def observe_fts(action, table, column, db, trigger):
+        if trigger == "nodes_fts_update" and action in (
+            sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE,
+        ):
+            fts_writes.append(table)
+        return sqlite3.SQLITE_OK
+
+    store.connection.set_authorizer(observe_fts)
+    try:
+        updated = store.update_node(node.id, **change)
+    finally:
+        store.connection.set_authorizer(None)
+    assert fts_writes == []
+    matches = store.search_content("cobalt", level=updated.level, scope=updated.scope)
+    assert [hit.id for hit, _ in matches] == [node.id]
+    store.connection.execute("INSERT INTO nodes_fts(nodes_fts) VALUES('integrity-check')")
 
 
 def test_metadata_update_does_not_hide_corrupt_source(node_store):

@@ -328,6 +328,9 @@ def test_promotion_compares_reopened_concepts_across_encoders(tmp_path, monkeypa
     scopes = ["project:first", "project:second", "project:third"]
     ids = []
     with MemoryStore(path) as store:
+        store.set_chunk_embedder(
+            lambda texts: [EncodedVector(historical_vector, "fixture:historical") for _ in texts]
+        )
         for scope in scopes[:2]:
             store.create_node(level="trace", content=historical_text, context={"scope": scope},
                               embedding=EncodedVector(historical_vector, "fixture:historical"))

@@ -82,6 +82,37 @@ _TASK_FTS = {
     for name, sql in _LEGACY_FTS.items()
 }
 
+_EXTERNAL_FTS = {
+    "nodes_fts": _normalized(
+        """CREATE VIRTUAL TABLE nodes_fts USING fts5(
+            content, task, content = 'nodes', content_rowid = 'rowid',
+            tokenize = 'unicode61' )"""
+    ),
+    "nodes_fts_insert": _normalized(
+        """CREATE TRIGGER nodes_fts_insert
+            AFTER INSERT ON nodes BEGIN
+            INSERT INTO nodes_fts(rowid, content, task)
+            VALUES (new.rowid, new.content, new.task); END"""
+    ),
+    "nodes_fts_delete": _normalized(
+        """CREATE TRIGGER nodes_fts_delete
+            AFTER DELETE ON nodes BEGIN
+            INSERT INTO nodes_fts(nodes_fts, rowid, content, task)
+            VALUES ('delete', old.rowid, old.content, old.task); END"""
+    ),
+    "nodes_fts_update": _normalized(
+        """CREATE TRIGGER nodes_fts_update
+            AFTER UPDATE OF content, task ON nodes BEGIN
+            INSERT INTO nodes_fts(nodes_fts, rowid, content, task)
+            VALUES ('delete', old.rowid, old.content, old.task);
+            INSERT INTO nodes_fts(rowid, content, task)
+            VALUES (new.rowid, new.content, new.task); END"""
+    ),
+    "nodes_fts_vocab": _normalized(
+        "CREATE VIRTUAL TABLE nodes_fts_vocab USING fts5vocab('nodes_fts', 'col')"
+    ),
+}
+
 
 def schema_objects(db_path: Path) -> dict[str, str]:
     """Named SQLite objects with their verbatim DDL."""
@@ -157,28 +188,37 @@ def prepare_pre_ledger_schema(db_path: Path) -> dict[str, str]:
 
 
 def assert_schema_upgrade(before: dict[str, str], after: dict[str, str]) -> None:
-    """Opening must create every missing object and fully rebuild task FTS."""
+    """Opening must create every missing object and upgrade pre-task FTS to external-content."""
 
     assert_preserved_schema(before, after)
     assert set(after) - set(before) == ADDITIVE_OBJECTS
-    for name, sql in _TASK_FTS.items():
+    assert "nodes_fts_content" not in after
+    for name, sql in _EXTERNAL_FTS.items():
         assert _normalized(after[name]) == sql
 
 
 def assert_preserved_schema(before: dict[str, str], after: dict[str, str]) -> None:
-    """Preserve DDL except task FTS and retired recall_events indexes."""
+    """Preserve DDL except task/external FTS upgrades and retired recall_events indexes."""
 
     for name, sql in before.items():
         if name in RETIRED_RECALL_INDEXES:
             assert name not in after
             continue
+        if name == "nodes_fts_content" and name not in after:
+            # External-content FTS5 removes the shadow content table.
+            assert _normalized(after["nodes_fts"]) == _EXTERNAL_FTS["nodes_fts"]
+            continue
         assert name in after, f"{name} disappeared"
         if after[name] == sql:
             continue
-        assert name in _TASK_FTS, f"{name} DDL changed:\n{sql!r}\n->\n{after[name]!r}"
-        assert _normalized(sql) in {_normalized(_LEGACY_FTS[name]), _TASK_FTS[name]}, (
+        assert name in _EXTERNAL_FTS, f"{name} DDL changed:\n{sql!r}\n->\n{after[name]!r}"
+        assert _normalized(sql) in {
+            _normalized(_LEGACY_FTS[name]),
+            _TASK_FTS[name],
+            _EXTERNAL_FTS[name],
+        }, (
             f"{name} has an unrecognized pre-migration definition: {sql!r}"
         )
-        assert _normalized(after[name]) == _TASK_FTS[name], (
-            f"{name} differs from the task-index migration: {after[name]!r}"
+        assert _normalized(after[name]) == _EXTERNAL_FTS[name], (
+            f"{name} differs from the external-content FTS migration: {after[name]!r}"
         )

@@ -720,10 +720,29 @@ def test_reviving_soft_deleted_node_rebuilds_chunks_and_consolidation_cache(stor
     )
     assert any(hit.node.id == node.id for hit in hits)
 
-    # Consolidation lazily recomputes and caches the revived trace's vector.
+    # Consolidation reuses the revived single-chunk node's chunk vector directly
+    # without duplicating it in consolidation_embeddings, while a revived
+    # multi-chunk node lazily recomputes and caches its float32 vector.
     assert _consolidation_row_count(store, node.id) == 0
     memory_consolidate(store, scope="project:revive")
-    assert _consolidation_row_count(store, node.id) == 1
+    assert _consolidation_row_count(store, node.id) == 0
+
+    multi = store.create_node(
+        level="trace",
+        content=LONG_CONTENT,
+        embedding=[0.25] * 4,
+        context={"scope": "project:revive"},
+    )
+    store.put_consolidation_embeddings([(multi, [0.25, 0.25, 0.25, 0.25])], "hash:4")
+    store.soft_delete_node(multi.id, reason="operator-reversible-multi")
+    assert _consolidation_row_count(store, multi.id) == 0
+    with store.connection:
+        store.connection.execute(
+            "UPDATE nodes SET decayed = 0, decay_reason = NULL WHERE id = ?",
+            (multi.id,),
+        )
+    memory_consolidate(store, scope="project:revive")
+    assert _consolidation_row_count(store, multi.id) == 1
 
 
 def test_purge_decayed_embeddings_is_bounded_idempotent_and_zero_write_when_empty(

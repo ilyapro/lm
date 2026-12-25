@@ -96,6 +96,7 @@ from living_memory.feedback import (
 from living_memory.http_sessions import install_persistent_http_sessions
 from living_memory import storage as storage_module
 from living_memory.storage import (
+    DEFAULT_CONSOLIDATION_EMBEDDING_COMPACT_BATCH,
     DEFAULT_DECAYED_CONNECTION_PURGE_BATCH,
     DEFAULT_INCREMENTAL_VACUUM_PAGES,
     DEFAULT_RECALL_TELEMETRY_PRUNE_BATCH,
@@ -1211,6 +1212,7 @@ def _register_tools(
     _schedule_initial_session_weight_prune(store, runtime_lock, scheduler)
     _schedule_initial_decayed_embedding_purge(store, runtime_lock, scheduler)
     _schedule_initial_decayed_connection_purge(store, runtime_lock, scheduler)
+    _schedule_initial_consolidation_embedding_compaction(store, runtime_lock, scheduler)
     _schedule_initial_recall_telemetry_prune(store, runtime_lock, scheduler)
     _schedule_initial_incremental_vacuum(store, runtime_lock, scheduler)
     # Read once per server, like every description: the experiment switches
@@ -2451,6 +2453,10 @@ _BACKGROUND_DECAYED_EMBEDDING_PURGE_BATCH_LIMIT = DEFAULT_DECAYED_EMBEDDING_PURG
 _BACKGROUND_DECAYED_EMBEDDING_PURGE_HANDOFF_SECONDS = 0.01
 _BACKGROUND_DECAYED_CONNECTION_PURGE_BATCH_LIMIT = DEFAULT_DECAYED_CONNECTION_PURGE_BATCH
 _BACKGROUND_DECAYED_CONNECTION_PURGE_HANDOFF_SECONDS = 0.01
+_BACKGROUND_CONSOLIDATION_EMBEDDING_COMPACT_BATCH_LIMIT = (
+    DEFAULT_CONSOLIDATION_EMBEDDING_COMPACT_BATCH
+)
+_BACKGROUND_CONSOLIDATION_EMBEDDING_COMPACT_HANDOFF_SECONDS = 0.05
 _BACKGROUND_RECALL_TELEMETRY_PRUNE_BATCH_LIMIT = DEFAULT_RECALL_TELEMETRY_PRUNE_BATCH
 _BACKGROUND_RECALL_TELEMETRY_PRUNE_HANDOFF_SECONDS = 0.01
 _BACKGROUND_INCREMENTAL_VACUUM_PAGES = DEFAULT_INCREMENTAL_VACUUM_PAGES
@@ -2591,6 +2597,23 @@ def _schedule_initial_recall_telemetry_prune(
         scheduler.request_recall_telemetry_prune()
     else:
         scheduler.schedule_recall_telemetry_prune(delay_seconds=max(1.0, delay))
+
+
+def _schedule_initial_consolidation_embedding_compaction(
+    store: MemoryStore,
+    runtime_lock: Any,
+    scheduler: AutoConsolidationScheduler,
+) -> None:
+    try:
+        with runtime_lock:
+            has_work = store.has_compactable_consolidation_embeddings()
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "could not inspect initial consolidation embeddings", exc_info=True,
+        )
+        return
+    if has_work:
+        scheduler.request_consolidation_embedding_compaction()
 
 
 def _schedule_initial_incremental_vacuum(
@@ -2795,6 +2818,21 @@ def _build_auto_consolidation(
             return "more"
         return "done"
 
+    def compact_consolidation_embeddings() -> str:
+        batch_limit = _BACKGROUND_CONSOLIDATION_EMBEDDING_COMPACT_BATCH_LIMIT
+        should_vacuum = False
+        with runtime_lock:
+            step = store.compact_consolidation_embeddings(limit=batch_limit)
+            affected = step["deleted_redundant"] + step["repacked_float32"]
+            if affected > 0:
+                should_vacuum = store.has_reclaimable_freelist_pages(
+                    min_pages=_BACKGROUND_INCREMENTAL_VACUUM_MIN_FREELIST_PAGES,
+                )
+        _trigger_vacuum_if_due(should_vacuum)
+        if affected >= batch_limit:
+            return "more"
+        return "done"
+
     def prune_recall_telemetry() -> tuple[str, float | None]:
         ttl_days = _recall_telemetry_retention_days(store)
         if ttl_days <= 0.0:
@@ -2847,6 +2885,10 @@ def _build_auto_consolidation(
         decayed_embedding_handoff_seconds=_BACKGROUND_DECAYED_EMBEDDING_PURGE_HANDOFF_SECONDS,
         purge_decayed_connections=purge_decayed_connections,
         decayed_connection_handoff_seconds=_BACKGROUND_DECAYED_CONNECTION_PURGE_HANDOFF_SECONDS,
+        compact_consolidation_embeddings=compact_consolidation_embeddings,
+        consolidation_embedding_compact_handoff_seconds=(
+            _BACKGROUND_CONSOLIDATION_EMBEDDING_COMPACT_HANDOFF_SECONDS
+        ),
         prune_recall_telemetry=prune_recall_telemetry,
         recall_telemetry_handoff_seconds=_BACKGROUND_RECALL_TELEMETRY_PRUNE_HANDOFF_SECONDS,
         incremental_vacuum=incremental_vacuum,

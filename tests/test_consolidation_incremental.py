@@ -97,25 +97,67 @@ class _CountingEncoder(LocalEmbeddingModel):
 def test_second_pass_encodes_only_traces_written_since(tmp_path: Path) -> None:
     with MemoryStore(tmp_path / "memory.sqlite3") as store:
         for index in range(30):
-            store.append_trace(f"pier lamp inspection {index}", {"scope": SCOPE, "agent": "a"})
+            # Two paragraphs force multi-chunk indexing so whole-content vectors
+            # cannot be reused from a single chunk and must live in consolidation_embeddings.
+            store.append_trace(
+                f"pier lamp inspection {index}\n\nsecond paragraph {index}",
+                {"scope": SCOPE, "agent": "a"},
+            )
         traces = store.list_nodes(level="trace", scope=SCOPE, limit=1000)
-        # Nodes carry no whole-content vector: every one is a cache miss.
+        # Nodes carry no whole-content vector: every multi-chunk one is a cache miss.
         for trace in traces:
             trace.embedding = None
         encoder = _CountingEncoder()
         first = _trace_embeddings(store, traces, encoder, nullcontext)
         assert len(encoder.encoded) == 30
 
-        store.append_trace("pier lamp inspection late entry", {"scope": SCOPE, "agent": "a"})
+        store.append_trace(
+            "pier lamp inspection late entry\n\nsecond paragraph late",
+            {"scope": SCOPE, "agent": "a"},
+        )
         traces = store.list_nodes(level="trace", scope=SCOPE, limit=1000)
         for trace in traces:
             trace.embedding = None
         encoder.encoded.clear()
         second = _trace_embeddings(store, traces, encoder, nullcontext)
-        assert encoder.encoded == ["pier lamp inspection late entry"]
-        # A cached vector is the fresh encode, bit for bit.
+        assert encoder.encoded == ["pier lamp inspection late entry\n\nsecond paragraph late"]
+        # Cached vectors round-trip at float32 precision and stay bit-identical on reuse.
         for trace_id, vector in first.items():
-            assert second[trace_id] == vector
+            assert second[trace_id] == pytest.approx(vector, abs=1e-6)
+        encoder.encoded.clear()
+        third = _trace_embeddings(store, traces, encoder, nullcontext)
+        assert encoder.encoded == []
+        for trace_id in first:
+            assert third[trace_id] == second[trace_id]
+
+
+def test_single_chunk_traces_reuse_node_chunk_embeddings_without_duplicating(tmp_path: Path) -> None:
+    with MemoryStore(tmp_path / "memory.sqlite3") as store:
+        seed_encoder = LocalEmbeddingModel(backend="hash")
+        store.set_chunk_embedder(seed_encoder.embed_batch)
+        for index in range(10):
+            content = f"single chunk harbor check {index}"
+            store.create_node(
+                level="trace",
+                content=content,
+                embedding=seed_encoder.embed(content),
+                context={"scope": SCOPE, "agent": "a"},
+            )
+        traces = store.list_nodes(level="trace", scope=SCOPE, limit=1000)
+        for trace in traces:
+            trace.embedding = None
+        encoder = _CountingEncoder()
+        vectors = _trace_embeddings(store, traces, encoder, nullcontext)
+        assert encoder.encoded == []
+        assert len(vectors) == 10
+        for trace in traces:
+            assert vectors[trace.id] == pytest.approx(seed_encoder.embed(trace.content), abs=1e-6)
+            assert getattr(vectors[trace.id], "encoder_id", None) == encoder.encoder_id()
+        # No duplicate rows should have been written to consolidation_embeddings.
+        row_count = store.connection.execute(
+            "SELECT COUNT(*) FROM consolidation_embeddings"
+        ).fetchone()[0]
+        assert row_count == 0
 
 
 def test_cache_misses_on_a_different_encoder(tmp_path: Path) -> None:

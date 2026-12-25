@@ -353,6 +353,12 @@ class ReadOnlyAuditStore(MemoryStore):
     def purge_decayed_embeddings(self, *args: Any, **kwargs: Any) -> dict[str, int]:
         raise RuntimeError("health audit store is read-only")
 
+    def compact_consolidation_embeddings(self, *args: Any, **kwargs: Any) -> dict[str, int]:
+        raise RuntimeError("health audit store is read-only")
+
+    def migrate_nodes_fts_external_content(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("health audit store is read-only")
+
     def purge_decayed_connections(self, *args: Any, **kwargs: Any) -> int:
         raise RuntimeError("health audit store is read-only")
 

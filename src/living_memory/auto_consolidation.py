@@ -221,6 +221,8 @@ class AutoConsolidationScheduler:
         decayed_embedding_handoff_seconds: float = 0.01,
         purge_decayed_connections: Callable[[], _DrainResult] | None = None,
         decayed_connection_handoff_seconds: float = 0.01,
+        compact_consolidation_embeddings: Callable[[], _DrainResult] | None = None,
+        consolidation_embedding_compact_handoff_seconds: float = 0.05,
         prune_recall_telemetry: Callable[[], _DrainResult] | None = None,
         recall_telemetry_handoff_seconds: float = 0.01,
         incremental_vacuum: Callable[[], _DrainResult] | None = None,
@@ -269,6 +271,11 @@ class AutoConsolidationScheduler:
                 purge_decayed_connections,
                 "decayed connection purge",
                 handoff_seconds=decayed_connection_handoff_seconds,
+            ),
+            "consolidation_embeddings": _BackgroundDrainTask(
+                compact_consolidation_embeddings,
+                "consolidation embedding compaction",
+                handoff_seconds=consolidation_embedding_compact_handoff_seconds,
             ),
             "recall_telemetry": _BackgroundDrainTask(
                 prune_recall_telemetry,
@@ -451,6 +458,10 @@ class AutoConsolidationScheduler:
         """Wake the shared worker to purge dead non-correction connections of decayed nodes."""
         return self._activate_drain("decayed_connections")
 
+    def request_consolidation_embedding_compaction(self) -> bool:
+        """Wake the shared worker to compact legacy float64 / redundant consolidation vectors."""
+        return self._activate_drain("consolidation_embeddings")
+
     def request_recall_telemetry_prune(self) -> bool:
         """Wake the shared worker to prune/compact expired recall telemetry in batches."""
         return self._activate_drain("recall_telemetry")
@@ -487,6 +498,9 @@ class AutoConsolidationScheduler:
     def decayed_connection_purge_status(self) -> dict[str, Any]:
         return self._drain_status("decayed_connections")
 
+    def consolidation_embedding_compaction_status(self) -> dict[str, Any]:
+        return self._drain_status("consolidation_embeddings")
+
     def recall_telemetry_prune_status(self) -> dict[str, Any]:
         return self._drain_status("recall_telemetry")
 
@@ -513,6 +527,10 @@ class AutoConsolidationScheduler:
     def wait_decayed_connection_purge_idle(self, timeout: float | None = None) -> bool:
         """Block until background decayed-connection purging is quiescent."""
         return self._wait_until(self._drain_tasks["decayed_connections"].is_idle, timeout)
+
+    def wait_consolidation_embedding_compaction_idle(self, timeout: float | None = None) -> bool:
+        """Block until background consolidation-embedding compaction is quiescent."""
+        return self._wait_until(self._drain_tasks["consolidation_embeddings"].is_idle, timeout)
 
     def wait_recall_telemetry_prune_idle(self, timeout: float | None = None) -> bool:
         """Block until background recall-telemetry pruning is quiescent."""
