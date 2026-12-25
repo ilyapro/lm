@@ -1320,57 +1320,6 @@ def test_the_pool_look_writes_nothing(
     assert looks() == 2
 
 
-def test_the_extended_marker_is_a_curtailed_map_to_the_census(
-    store: MemoryStore, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The quality census files every pool-aware marker — the baseline after
-    the offers, the extension after a served run — under the curtailed
-    population and never under uncurtailed-without-clusters: it reads
-    ``curtailed``, which both carry, and ``pd`` is a key it never looks at.
-    Built through the real builder and persisted through the real writer, so
-    the census reads what production would persist.
-    """
-
-    import importlib.util
-    import sys
-
-    name = "recall_map_quality_census"
-    census = sys.modules.get(name)
-    if census is None:
-        path = Path(__file__).resolve().parents[1] / "scripts" / f"{name}.py"
-        spec = importlib.util.spec_from_file_location(name, path)
-        assert spec is not None and spec.loader is not None
-        census = importlib.util.module_from_spec(spec)
-        sys.modules[name] = census
-        spec.loader.exec_module(census)
-
-    monkeypatch.setenv(CURTAIL_DECAY_GATE_ENV, "1")
-    unread_deliveries(store, CURTAIL_STREAK)
-    pool = residual(store)
-    builder = RecallMapBuilder(store)
-    run = _skip_run(CURTAIL_STREAK)
-
-    served = [_served(store, builder, pool) for _ in range(run + 1)]
-    assert served[0].pool_digest is not None, "the baseline marker"
-    assert served[-1].pool_digest == served[0].pool_digest, "the extension"
-    assert all(built.curtailed for built in served)
-
-    counters = census.LoadCounters()
-    records = census.load_records(
-        store.connection,
-        as_of="2100-01-01T00:00:00Z",
-        salt=census.DEFAULT_LABEL_SALT,
-        counters=counters,
-    )
-    presence = census._cluster_presence(records)
-    assert counters.no_cluster_list == 0
-    assert presence["maps"] == CURTAIL_STREAK + len(served)
-    assert presence["curtailed"]["maps"] == len(served)
-    assert presence["curtailed"]["without_clusters"] == len(served)
-    assert presence["uncurtailed"]["maps"] == CURTAIL_STREAK
-    assert presence["uncurtailed"]["without_clusters"] == 0
-
-
 def test_a_consumption_during_the_skip_run_reopens_and_resets(
     store: MemoryStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:

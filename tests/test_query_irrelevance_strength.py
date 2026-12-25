@@ -1,26 +1,18 @@
-"""Demotion-strength valves and the strength census (goal recall-precision, P3).
+"""Demotion-strength valves (goal recall-precision, P3).
 
 * ``LM_QUERY_IRRELEVANCE_FULL_COSINE`` / ``LM_QUERY_IRRELEVANCE_MARK_WEIGHT``
   unset (or invalid): ``query_demotions`` returns exactly what the original
   formula ``1 - (1-F) * min(1, w) * (cos - 0.60) / 0.40`` gives.
 * Set: the curve steepens as documented; stored rows are never rewritten.
-* ``scripts/query_demotion_strength_census.py`` counts only (event x node)
-  cases with a row created before the event on a matched in-scope anchor,
-  and opens the store read-only.
 """
 
 from __future__ import annotations
 
-import importlib.util
-import json
-from pathlib import Path
 import random
 import sqlite3
-import sys
 from types import SimpleNamespace
 from typing import Any
 
-import numpy as np
 import pytest
 
 import living_memory.irrelevance as irrelevance
@@ -174,129 +166,3 @@ def test_helpers_defaults() -> None:
     assert effective_row_weight(0.7) == 0.7
     assert effective_row_weight(1.3) == 1.0
     assert effective_row_weight(0.5, 0.75) == 0.75
-
-
-# ---------------------------------------------------------------------------
-# Census script
-# ---------------------------------------------------------------------------
-
-
-def _load_census():
-    path = Path(__file__).resolve().parents[1] / "scripts" / "query_demotion_strength_census.py"
-    spec = importlib.util.spec_from_file_location("query_demotion_strength_census", path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-def _unit(values: list[float]) -> list[float]:
-    array = np.asarray(values, dtype=float)
-    return list(array / np.linalg.norm(array))
-
-
-def _vec_at(cos: float) -> list[float]:
-    """Unit vector with cosine ``cos`` to e1."""
-    return [cos, (1 - cos * cos) ** 0.5, 0.0]
-
-
-def _fixture_db(path: Path) -> None:
-    conn = sqlite3.connect(path)
-    conn.executescript(
-        """
-        CREATE TABLE query_anchors (id TEXT PRIMARY KEY, scope TEXT, query TEXT,
-            fingerprint TEXT, dimensions INTEGER, embedding BLOB, decayed INTEGER DEFAULT 0,
-            created_at TEXT);
-        CREATE TABLE recall_events (id TEXT PRIMARY KEY, query TEXT, scope TEXT,
-            resolved_scopes TEXT, results TEXT, created_at TEXT);
-        """
-    )
-    conn.execute(QUERY_IRRELEVANCE_SCHEMA_SQL)
-    anchors = [
-        ("A1", "project:x", [1.0, 0.0, 0.0], "2026-09-27T10:00:00Z"),
-        ("A2", "project:other", [1.0, 0.0, 0.0], "2026-09-27T10:00:00Z"),  # out of scope
-        ("A3", "project:x", [0.0, 0.0, 1.0], "2026-09-27T10:00:00Z"),  # orthogonal
-    ]
-    for anchor_id, scope, vec, created in anchors:
-        conn.execute(
-            "INSERT INTO query_anchors VALUES (?, ?, 'q', 'f', 3, ?, 0, ?)",
-            (anchor_id, scope, np.asarray(vec, dtype="<f4").tobytes(), created),
-        )
-    rows = [
-        # anchor, node, weight, marks, cancels, created, updated
-        ("A1", "n1", 0.5, 1, 0, "2026-09-27T11:00:00Z", "2026-09-27T11:00:00Z"),
-        ("A1", "n2", 1.0, 2, 0, "2026-09-27T11:00:00Z", "2026-09-27T13:00:00Z"),
-        ("A1", "late", 0.5, 1, 0, "2026-09-27T20:00:00Z", "2026-09-27T20:00:00Z"),
-        ("A1", "gone", 0.0, 1, 1, "2026-09-27T11:00:00Z", "2026-09-27T11:30:00Z"),
-        ("A2", "n3", 1.0, 2, 0, "2026-09-27T11:00:00Z", "2026-09-27T11:00:00Z"),
-        ("A3", "n4", 1.0, 2, 0, "2026-09-27T11:00:00Z", "2026-09-27T11:00:00Z"),
-    ]
-    for row in rows:
-        conn.execute(
-            "INSERT INTO query_irrelevance (anchor_id, node_id, weight, marks, cancels,"
-            " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            row,
-        )
-    events = [
-        ("E1", "q-close", '["project:x"]', "n1", "2026-09-27T12:00:00Z"),
-        ("E2", "q-far", '["project:x","global"]', "", "2026-09-27T14:00:00Z"),
-        ("E3", "q-below", '["project:x"]', "", "2026-09-27T14:00:00Z"),
-    ]
-    for event_id, query, scopes, delivered, created in events:
-        results = json.dumps([{"node_id": delivered}] if delivered else [])
-        conn.execute(
-            "INSERT INTO recall_events VALUES (?, ?, 'project:x', ?, ?, ?)",
-            (event_id, query, scopes, results, created),
-        )
-    conn.commit()
-    conn.close()
-
-
-EMBED = {"q-close": _vec_at(0.70), "q-far": _vec_at(0.95), "q-below": _vec_at(0.55)}
-
-
-def test_census_counts_only_applicable_cases(tmp_path: Path) -> None:
-    census = _load_census()
-    db = tmp_path / "store.sqlite3"
-    _fixture_db(db)
-    settings = [census.parse_setting("default:"), census.parse_setting("steep:full=0.70,mw=1.0")]
-    conn = census._connect_ro(db)
-    result = census.census(conn, settings, lambda texts: [EMBED[t] for t in texts])
-    # E1 (12:00, cos .70): n1 (w .5), n2 (still one mark: second at 13:00),
-    #   gone (cancelled at 11:30 -> not live). E2 (14:00, cos .95): n1, n2 (w 1).
-    # E3 below the floor; A2 out of scope; A3 orthogonal; "late" row after both.
-    assert result["applicable"] == 4
-    default = result["settings"]["default"]
-    one_close = 1 - 0.5 * 0.5 * 0.25
-    assert default["all"]["cases"] == 4
-    assert default["delivered"]["cases"] == 1
-    assert default["all"]["share_gt_0_9"] == pytest.approx(0.5)  # both E1 cases ~0.94
-    steep = result["settings"]["steep"]
-    assert steep["all"]["share_gt_0_9"] == 0.0
-    assert steep["all"]["share_le_0_75"] == 1.0
-    assert one_close > 0.9
-    # Read-only: the census connection cannot write.
-    with pytest.raises(sqlite3.OperationalError):
-        conn.execute("DELETE FROM query_irrelevance")
-    conn.close()
-
-
-def test_census_without_table_reports_nothing(tmp_path: Path) -> None:
-    census = _load_census()
-    db = tmp_path / "empty.sqlite3"
-    sqlite3.connect(db).close()
-    conn = census._connect_ro(db)
-    result = census.census(conn, [census.parse_setting("default:")], lambda t: [])
-    assert result["applicable"] == 0
-
-
-def test_parse_setting_rejects_bad_values() -> None:
-    census = _load_census()
-    assert census.parse_setting("default:") == census.Setting("default")
-    with pytest.raises(ValueError):
-        census.parse_setting("x:full=0.5")
-    with pytest.raises(ValueError):
-        census.parse_setting("x:mw=0")
-    with pytest.raises(ValueError):
-        census.parse_setting("x:bogus=1")

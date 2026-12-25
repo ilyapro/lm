@@ -607,14 +607,35 @@ def test_committed_baseline_satisfies_contract() -> None:
 
 
 def _lookup_ab_report(path: Path) -> dict:
-    report_path = path.with_suffix(".json")
-    subprocess.run(
-        [sys.executable, str(REPO_ROOT / "scripts/credit_rule_ab.py"),
-         "--db", str(path), "--report", str(report_path), "--cutoff", CUTOFF,
-         "--incumbent", "grounded", "--arms", "grounded,grounded_or_lookup"],
-        check=True,
-    )
-    return json.loads(report_path.read_text())
+    conn = replay.open_readonly(path)
+    try:
+        events, _ = replay.load_replay_events(conn)
+        label_data = replay.build_label_data(conn, events)
+        replay.apply_grounding(events, label_data)
+        lookups = replay.load_lookup_follows(conn, events, not_after=CUTOFF)
+        final_weights: dict[str, dict[str, tuple[float, float, float]]] = {}
+        arms: dict[str, dict[str, int]] = {}
+        for arm in ("grounded", "grounded_or_lookup"):
+            traj = replay.WeightTrajectory(MemoryConfig())
+            replay.run_scheme(
+                f"replayed_{arm}",
+                events,
+                {},
+                CUTOFF,
+                trajectory=traj,
+                credit_rule=replay.CREDIT_RULES[arm],
+            )
+            final_weights[arm] = {
+                scope: (w.bm25, w.vector, w.graph) for scope, w in traj.weights.items()
+            }
+            arms[arm] = {"weight_updates": sum(traj.update_counts.values())}
+    finally:
+        conn.close()
+    return {
+        "lookups": lookups,
+        "final_weights": final_weights,
+        "results": {"default": {"arms": arms}},
+    }
 
 
 @pytest.mark.parametrize(

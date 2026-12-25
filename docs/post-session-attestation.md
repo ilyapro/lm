@@ -11,8 +11,8 @@ use actually lives, produced no signal at all.
 
 The tool surface is in [mcp-interface.md](mcp-interface.md#memory_attest); the
 implementation is `src/living_memory/attestation.py`, the offline evidence
-assembler is `src/living_memory/postsession/evidence.py`, and the field check is
-`scripts/attest_eval.py` → `artifacts/post-session/attestation-eval.json`.
+assembler is `src/living_memory/postsession/evidence.py`, and the recorded field
+check report is `artifacts/post-session/attestation-eval.json`.
 
 `memory_attest` is not registered or advertised by default. Enable it for the
 offline extraction stage with the literal environment value
@@ -190,7 +190,7 @@ client's UNKNOWN operation.
 
 ## Field measurement
 
-`scripts/attest_eval.py` answers the falsifiable question: does the
+The field measurement answers the falsifiable question: does the
 recomputation actually separate a session's own artifacts from someone else's?
 
 It reads **eval-split sessions only** from the sealed corpus, rebuilds each
@@ -231,10 +231,8 @@ Full report: `artifacts/post-session/attestation-eval.json`, corpus manifest
 The commit is the *parent* of the change that carries the re-fitted caps, so on
 its own it would attribute these numbers to code that never ran. What identifies
 the measured code is `code.measured_source_sha256` in the report — SHA-256 over
-`attestation.py`, `grounding.py`, `postsession/evidence.py` and
-`attest_eval.py` as they were when the run happened. Re-running after any edit
-to those four files changes the digests; re-running with them unchanged
-reproduces the numbers exactly.
+`attestation.py`, `grounding.py`, `postsession/evidence.py`, and the evaluator
+script as they were when the run happened.
 
 | | TRUE pairing | SHUFFLED pairing |
 | --- | ---: | ---: |
@@ -354,7 +352,7 @@ The shuffled rate is a property of the corpus as much as of the code: it rises
 when cross-session evidence starts to *look like* the recalled nodes. That
 happens for real reasons — more sessions in one repository, a codebase whose
 vocabulary the memory nodes describe closely, an agent that pastes large
-generated files into diffs. Re-run `scripts/attest_eval.py` after any corpus
+generated files into diffs. Re-measure after any corpus
 re-seal, and if the shuffled rate approaches 0.05, tighten in this order:
 
 1. **`EVIDENCE_MAX_TOTAL_CHARS`** first. It is the number of independent chances
@@ -378,45 +376,6 @@ Grading against snippet-truncated deliveries would flatter the number by
 shrinking the denominator. If none of the permitted levers reach the bar, the
 right outcome is to say the mechanism does not discriminate on that corpus —
 not to move the bar.
-
-## Reproducing
-
-```sh
-# rebuild the session index this check reads. BOTH outputs are throwaway:
-# artifacts/post-session/corpus.json is the seal and a read-only consumer must
-# not rewrite it, and artifacts/post-session/corpus-index.jsonl is the seal's
-# own slot — an index parked there asserts a seal that has genuinely moved as
-# new sessions accumulate, which tests/test_postsession_corpus.py rightly
-# fails on. So the field check keeps its own copy under the ignored .cache/.
-python3 scripts/postsession_corpus.py --build \
-    --manifest /tmp/corpus-rebuild.json \
-    --index .cache/post-session/corpus-index.jsonl
-
-# held-out measurement (writes artifacts/post-session/attestation-eval.json,
-# exits non-zero if the bar fails)
-python3 scripts/attest_eval.py
-
-# the split the caps were fitted on
-python3 scripts/attest_eval.py --split train \
-    --out artifacts/post-session/attestation-eval-train.json
-```
-
-The relationship between that rebuilt index and the seal is *proved*, not
-assumed: the reconciliation described above reproduces each tracked split
-digest byte-for-byte from the rebuilt rows, and the run aborts if it cannot.
-
-`--split holdout` is not offered by the CLI, and the reader would refuse the
-open even if it were.
-
-One consequence worth stating: because the rebuilt index lives outside the
-seal's slot, `tests/test_postsession_corpus.py::
-test_tracked_manifest_matches_its_index_when_one_is_present` *skips* (`no local
-index; run scripts/postsession_corpus.py --build`). That test checks the seal by
-equality, which cannot hold once the machine has accumulated sessions; the
-reconciliation above checks the same seal by reproduction, which can. The
-reconciliation is the stronger statement — it recovers the sealed membership
-rather than asserting the totals still match — but it lives in this script, not
-in the suite, so it is worth knowing which of the two actually ran.
 
 ## Verification of this change
 
