@@ -223,6 +223,8 @@ class AutoConsolidationScheduler:
         decayed_connection_handoff_seconds: float = 0.01,
         prune_recall_telemetry: Callable[[], _DrainResult] | None = None,
         recall_telemetry_handoff_seconds: float = 0.01,
+        incremental_vacuum: Callable[[], _DrainResult] | None = None,
+        incremental_vacuum_handoff_seconds: float = 0.05,
     ) -> None:
         self._run_pass = run_pass
         self._load_pending = load_pending
@@ -273,6 +275,11 @@ class AutoConsolidationScheduler:
                 "recall telemetry prune",
                 handoff_seconds=recall_telemetry_handoff_seconds,
                 report_scheduled=True,
+            ),
+            "incremental_vacuum": _BackgroundDrainTask(
+                incremental_vacuum,
+                "incremental vacuum",
+                handoff_seconds=incremental_vacuum_handoff_seconds,
             ),
         }
         self._thread: threading.Thread | None = None
@@ -452,6 +459,10 @@ class AutoConsolidationScheduler:
         """Schedule a future background check for expired recall telemetry."""
         return self._activate_drain("recall_telemetry", delay_seconds)
 
+    def request_incremental_vacuum(self) -> bool:
+        """Wake the shared worker to reclaim freelist pages via incremental vacuum."""
+        return self._activate_drain("incremental_vacuum")
+
     # -- observation -----------------------------------------------------
 
     def status(self) -> dict[str, Any]:
@@ -479,6 +490,9 @@ class AutoConsolidationScheduler:
     def recall_telemetry_prune_status(self) -> dict[str, Any]:
         return self._drain_status("recall_telemetry")
 
+    def incremental_vacuum_status(self) -> dict[str, Any]:
+        return self._drain_status("incremental_vacuum")
+
     def last_result(self, scope: str) -> dict[str, Any] | None:
         with self._cond:
             entry = self._last.get(scope)
@@ -503,6 +517,10 @@ class AutoConsolidationScheduler:
     def wait_recall_telemetry_prune_idle(self, timeout: float | None = None) -> bool:
         """Block until background recall-telemetry pruning is quiescent."""
         return self._wait_until(self._drain_tasks["recall_telemetry"].is_idle, timeout)
+
+    def wait_incremental_vacuum_idle(self, timeout: float | None = None) -> bool:
+        """Block until background incremental vacuuming is quiescent."""
+        return self._wait_until(self._drain_tasks["incremental_vacuum"].is_idle, timeout)
 
     def wait_idle(self, timeout: float | None = None, *, include_retries: bool = False) -> bool:
         """Block until no pass runs and no request or snapshot awaits work.

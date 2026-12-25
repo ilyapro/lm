@@ -82,11 +82,9 @@ from living_memory.query_anchors import (
     AnchorMatch,
     match_anchors,
 )
-from living_memory.storage import MemoryStore
+from living_memory.storage import QUERY_IRRELEVANCE_TABLE, MemoryStore
 
 _LOG = logging.getLogger(__name__)
-
-QUERY_IRRELEVANCE_TABLE = "query_irrelevance"
 
 #: Additive DDL; see the module note for why no existing table fits.
 QUERY_IRRELEVANCE_SCHEMA_SQL = f"""

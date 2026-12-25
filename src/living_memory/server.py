@@ -96,6 +96,7 @@ from living_memory.http_sessions import install_persistent_http_sessions
 from living_memory import storage as storage_module
 from living_memory.storage import (
     DEFAULT_DECAYED_CONNECTION_PURGE_BATCH,
+    DEFAULT_INCREMENTAL_VACUUM_PAGES,
     DEFAULT_RECALL_TELEMETRY_PRUNE_BATCH,
     DEFAULT_SESSION_RETRIEVAL_WEIGHT_PRUNE_BATCH,
     MemoryStore,
@@ -1119,6 +1120,7 @@ def _register_tools(
     _schedule_initial_decayed_embedding_purge(store, runtime_lock, scheduler)
     _schedule_initial_decayed_connection_purge(store, runtime_lock, scheduler)
     _schedule_initial_recall_telemetry_prune(store, runtime_lock, scheduler)
+    _schedule_initial_incremental_vacuum(store, runtime_lock, scheduler)
     # Read once per server, like every description: the experiment switches
     # arms by restarting a sandbox server with LM_EXPLICIT_FEEDBACK_PROMPT.
     prompt_arm = _explicit_feedback_prompt_arm()
@@ -2359,6 +2361,9 @@ _BACKGROUND_DECAYED_CONNECTION_PURGE_BATCH_LIMIT = DEFAULT_DECAYED_CONNECTION_PU
 _BACKGROUND_DECAYED_CONNECTION_PURGE_HANDOFF_SECONDS = 0.01
 _BACKGROUND_RECALL_TELEMETRY_PRUNE_BATCH_LIMIT = DEFAULT_RECALL_TELEMETRY_PRUNE_BATCH
 _BACKGROUND_RECALL_TELEMETRY_PRUNE_HANDOFF_SECONDS = 0.01
+_BACKGROUND_INCREMENTAL_VACUUM_PAGES = DEFAULT_INCREMENTAL_VACUUM_PAGES
+_BACKGROUND_INCREMENTAL_VACUUM_MIN_FREELIST_PAGES = DEFAULT_INCREMENTAL_VACUUM_PAGES
+_BACKGROUND_INCREMENTAL_VACUUM_HANDOFF_SECONDS = 0.05
 
 
 def _has_decayed_embeddings(store: MemoryStore) -> bool:
@@ -2496,6 +2501,25 @@ def _schedule_initial_recall_telemetry_prune(
         scheduler.schedule_recall_telemetry_prune(delay_seconds=max(1.0, delay))
 
 
+def _schedule_initial_incremental_vacuum(
+    store: MemoryStore,
+    runtime_lock: Any,
+    scheduler: AutoConsolidationScheduler,
+) -> None:
+    try:
+        with runtime_lock:
+            reclaimable = store.has_reclaimable_freelist_pages(
+                min_pages=_BACKGROUND_INCREMENTAL_VACUUM_MIN_FREELIST_PAGES,
+            )
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "could not inspect initial freelist pages", exc_info=True,
+        )
+        return
+    if reclaimable:
+        scheduler.request_incremental_vacuum()
+
+
 def _session_retrieval_weight_ttl_days(store: MemoryStore) -> float:
     """Read ``LM_SESSION_RETRIEVAL_WEIGHT_TTL_DAYS`` (default from config; <= 0 disables)."""
 
@@ -2616,36 +2640,65 @@ def _build_auto_consolidation(
                 limit=batch_limit,
             )
 
+    scheduler_ref: list[AutoConsolidationScheduler] = []
+
+    def _trigger_vacuum_if_due(should_vacuum: bool) -> None:
+        if should_vacuum and scheduler_ref:
+            scheduler_ref[0].request_incremental_vacuum()
+
     def prune_session_weights() -> tuple[str, float | None]:
         ttl_days = _session_retrieval_weight_ttl_days(store)
         if ttl_days <= 0.0:
             return ("done", None)
+        should_vacuum = False
         with runtime_lock:
             deleted = store.prune_stale_session_retrieval_weights(
                 max_age_days=ttl_days,
                 limit=_BACKGROUND_SESSION_WEIGHT_PRUNE_BATCH_LIMIT,
             )
+            if deleted > 0:
+                should_vacuum = store.has_reclaimable_freelist_pages(
+                    min_pages=_BACKGROUND_INCREMENTAL_VACUUM_MIN_FREELIST_PAGES,
+                )
             if deleted >= _BACKGROUND_SESSION_WEIGHT_PRUNE_BATCH_LIMIT:
-                return ("more", None)
-            next_delay = store.next_session_retrieval_weight_prune_delay(
-                max_age_days=ttl_days,
-            )
+                more = True
+                next_delay = None
+            else:
+                more = False
+                next_delay = store.next_session_retrieval_weight_prune_delay(
+                    max_age_days=ttl_days,
+                )
+        _trigger_vacuum_if_due(should_vacuum)
+        if more:
+            return ("more", None)
         if next_delay is not None:
             return ("done", max(1.0, next_delay))
         return ("done", None)
 
     def purge_decayed_embeddings() -> str:
         batch_limit = _BACKGROUND_DECAYED_EMBEDDING_PURGE_BATCH_LIMIT
+        should_vacuum = False
         with runtime_lock:
             purged = store.purge_decayed_embeddings(limit=batch_limit)
+            if purged["chunks"] > 0 or purged["consolidation"] > 0:
+                should_vacuum = store.has_reclaimable_freelist_pages(
+                    min_pages=_BACKGROUND_INCREMENTAL_VACUUM_MIN_FREELIST_PAGES,
+                )
+        _trigger_vacuum_if_due(should_vacuum)
         if purged["chunks"] >= batch_limit or purged["consolidation"] >= batch_limit:
             return "more"
         return "done"
 
     def purge_decayed_connections() -> str:
         batch_limit = _BACKGROUND_DECAYED_CONNECTION_PURGE_BATCH_LIMIT
+        should_vacuum = False
         with runtime_lock:
             purged = store.purge_decayed_connections(limit=batch_limit)
+            if purged > 0:
+                should_vacuum = store.has_reclaimable_freelist_pages(
+                    min_pages=_BACKGROUND_INCREMENTAL_VACUUM_MIN_FREELIST_PAGES,
+                )
+        _trigger_vacuum_if_due(should_vacuum)
         if purged >= batch_limit:
             return "more"
         return "done"
@@ -2655,22 +2708,40 @@ def _build_auto_consolidation(
         if ttl_days <= 0.0:
             return ("done", None)
         batch_limit = _BACKGROUND_RECALL_TELEMETRY_PRUNE_BATCH_LIMIT
+        should_vacuum = False
+        more = False
         with runtime_lock:
             pruned = store.prune_recall_telemetry(
                 max_age_days=ttl_days,
                 limit=batch_limit,
             )
-            if any(value >= batch_limit for value in pruned.values()) or sum(pruned.values()) > 0:
-                next_delay = store.next_recall_telemetry_prune_delay(max_age_days=ttl_days)
-                if next_delay is not None and next_delay <= 0.0:
-                    return ("more", None)
-            else:
-                next_delay = store.next_recall_telemetry_prune_delay(max_age_days=ttl_days)
+            total_pruned = sum(pruned.values())
+            if total_pruned > 0:
+                should_vacuum = store.has_reclaimable_freelist_pages(
+                    min_pages=_BACKGROUND_INCREMENTAL_VACUUM_MIN_FREELIST_PAGES,
+                )
+            next_delay = store.next_recall_telemetry_prune_delay(max_age_days=ttl_days)
+            if (
+                (any(value >= batch_limit for value in pruned.values()) or total_pruned > 0)
+                and next_delay is not None
+                and next_delay <= 0.0
+            ):
+                more = True
+        _trigger_vacuum_if_due(should_vacuum)
+        if more:
+            return ("more", None)
         if next_delay is not None:
             return ("done", max(1.0, next_delay))
         return ("done", None)
 
-    return AutoConsolidationScheduler(
+    def incremental_vacuum() -> str:
+        with runtime_lock:
+            result = store.incremental_vacuum(pages=_BACKGROUND_INCREMENTAL_VACUUM_PAGES)
+        if result["freed_pages"] > 0 and result["freelist_after"] > 0:
+            return "more"
+        return "done"
+
+    scheduler = AutoConsolidationScheduler(
         run_pass,
         load_pending=load_pending,
         save_pending=save_pending,
@@ -2686,7 +2757,11 @@ def _build_auto_consolidation(
         decayed_connection_handoff_seconds=_BACKGROUND_DECAYED_CONNECTION_PURGE_HANDOFF_SECONDS,
         prune_recall_telemetry=prune_recall_telemetry,
         recall_telemetry_handoff_seconds=_BACKGROUND_RECALL_TELEMETRY_PRUNE_HANDOFF_SECONDS,
+        incremental_vacuum=incremental_vacuum,
+        incremental_vacuum_handoff_seconds=_BACKGROUND_INCREMENTAL_VACUUM_HANDOFF_SECONDS,
     )
+    scheduler_ref.append(scheduler)
+    return scheduler
 
 
 def _resolve_config(

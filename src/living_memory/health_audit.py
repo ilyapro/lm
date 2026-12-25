@@ -356,6 +356,12 @@ class ReadOnlyAuditStore(MemoryStore):
     def prune_recall_telemetry(self, *args: Any, **kwargs: Any) -> dict[str, int]:
         raise RuntimeError("health audit store is read-only")
 
+    def incremental_vacuum(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("health audit store is read-only")
+
+    def vacuum_store(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("health audit store is read-only")
+
     def drop_node_embedding_column(self, *args: Any, **kwargs: Any) -> bool:
         raise RuntimeError("health audit store is read-only")
 

@@ -511,6 +511,8 @@ def test_server_background_drains_expired_telemetry_and_decayed_connections(
     monkeypatch.setenv("LM_AUTO_CONSOLIDATE_POLICY", "off")
     monkeypatch.setenv("LM_DECAY_SWEEP_INTERVAL_SEC", "0")
     monkeypatch.setenv("LM_RECALL_TELEMETRY_RETENTION_DAYS", "14")
+    monkeypatch.setattr(server, "_BACKGROUND_INCREMENTAL_VACUUM_MIN_FREELIST_PAGES", 4)
+    monkeypatch.setattr(server, "_BACKGROUND_INCREMENTAL_VACUUM_PAGES", 4)
 
     db_path = tmp_path / "server.sqlite3"
     old = datetime.now(UTC) - timedelta(days=30)
@@ -571,3 +573,415 @@ def test_recall_telemetry_outcome_window_boundary_has_no_spin_loop(tmp_path: Pat
         assert pruned["recall_history_events"] == 1
         assert pruned["recall_events_deleted"] == 1
         assert store.get_recall_event(ev.id) is None
+
+
+def test_purge_dead_connections_removes_pure_implicit_recall_feedback_only(tmp_path: Path) -> None:
+    db_path = tmp_path / "implicit_dead.sqlite3"
+    with MemoryStore(db_path) as store:
+        a = store.append_trace("live alpha", {"scope": "project:lm"})
+        b = store.append_trace("live beta", {"scope": "project:lm"})
+        c = store.append_trace("live gamma", {"scope": "project:lm"})
+        d = store.append_trace("live delta", {"scope": "project:lm"})
+        dec = store.append_trace("decayed node", {"scope": "project:lm"})
+
+        # Pure non-semantic implicit_recall_feedback edges between live nodes -> deleted.
+        dead_pure_1 = store.create_connection(
+            a.id, b.id, "related", weight=0.4,
+            metadata={"basis": "implicit_recall_feedback", "rank": 0, "recall_event_id": "e1", "recall_query": "q"},
+        )
+        dead_pure_2 = store.create_connection(
+            b.id, c.id, "related", weight=0.5,
+            metadata={"basis": "implicit_recall_feedback"},
+        )
+        # JSON unicode escape for implicit_recall_feedback -> also deleted.
+        dead_escaped = store.create_connection(c.id, d.id, "related", weight=0.3)
+        with store.transaction():
+            store.connection.execute(
+                r"""UPDATE connections SET metadata = '{"basis":"implicit_recall_feed\u0062ack"}' WHERE id = ?""",
+                (dead_escaped.id,),
+            )
+        # Decayed-endpoint edge to verify disjoint batching across source/target/live-implicit.
+        dead_decayed = store.create_connection(dec.id, a.id, "related", weight=0.6)
+        store.soft_delete_node(dec.id, "expired")
+
+        # Edges that MUST be strictly preserved!
+        keep_content_ref = store.create_connection(
+            a.id, c.id, "related", weight=0.9,
+            metadata={"basis": "implicit_recall_feedback", "kind": "content_reference", "rule": "R6"},
+        )
+        keep_derived = store.create_connection(
+            a.id, d.id, "related", weight=0.6,
+            metadata={"basis": "implicit_recall_feedback", "kind": "derived_from"},
+        )
+        keep_dup = store.create_connection(
+            b.id, d.id, "related", weight=0.9,
+            metadata={"basis": "implicit_recall_feedback", "kind": "duplicate_content"},
+        )
+        keep_other_kind = store.create_connection(
+            c.id, a.id, "related", weight=0.5,
+            metadata={"basis": "implicit_recall_feedback", "kind": "custom_semantic"},
+        )
+        keep_with_rule = store.create_connection(
+            d.id, a.id, "related", weight=0.7,
+            metadata={"basis": "implicit_recall_feedback", "rule": "R4b", "files": ["storage.py"]},
+        )
+        keep_supersedes = store.create_connection(
+            b.id, a.id, "supersedes", weight=1.0,
+            metadata={"basis": "implicit_recall_feedback"},
+        )
+        keep_co_access = store.create_connection(
+            d.id, b.id, "related", weight=0.5,
+            metadata={"basis": "co_access"},
+        )
+        keep_malformed = store.create_connection(d.id, c.id, "related", weight=0.5)
+        with store.transaction():
+            store.connection.execute(
+                """UPDATE connections SET metadata = '{"basis":"implicit_recall_feedback"' WHERE id = ?""",
+                (keep_malformed.id,),
+            )
+
+        assert store.has_decayed_connections() is True
+        assert store.count_decayed_connections() == 4
+
+        applied = maintenance.prune_decayed_connections(store, batch_size=2, apply=True)
+        assert applied["affected_count"] == 4
+        assert applied["batches"] == 2
+
+        remaining = {
+            str(r[0]) for r in store.connection.execute("SELECT id FROM connections").fetchall()
+        }
+        for gone in (dead_pure_1, dead_pure_2, dead_escaped, dead_decayed):
+            assert gone.id not in remaining
+        for kept in (
+            keep_content_ref, keep_derived, keep_dup, keep_other_kind,
+            keep_with_rule, keep_supersedes, keep_co_access, keep_malformed,
+        ):
+            assert kept.id in remaining
+
+        assert store.has_decayed_connections() is False
+        assert store.count_decayed_connections() == 0
+        purged, stmts = _record_sql(store.connection, lambda: store.purge_decayed_connections())
+        assert purged == 0
+        assert not any(_is_write_sql(sql) for sql in stmts)
+
+
+def test_prune_recall_telemetry_cleans_orphan_child_tables_preserving_invariants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LM_HUB_SUPPRESSION_FACTOR", "0.35")
+    monkeypatch.setenv("LM_HUB_MIN_QUERIES", "2")
+    monkeypatch.setenv("LM_EXPLICIT_FEEDBACK_POLICY", "credit")
+
+    now = datetime(2026, 12, 25, 12, 0, 0, tzinfo=UTC)
+    old_1 = now - timedelta(days=30)
+    old_2 = now - timedelta(days=25)
+    old_3 = now - timedelta(days=20)
+    recent = now - timedelta(days=2)
+    db_path = tmp_path / "orphan_children.sqlite3"
+
+    from living_memory import irrelevance
+
+    with MemoryStore(db_path) as store:
+        live_lifted_used = store.append_trace("lifted by used mark", {"scope": "project:lm"})
+        live_lifted_exp = store.append_trace("lifted by explicit credit only", {"scope": "project:lm"})
+        live_lifted_g = store.append_trace("lifted by grounded credit only", {"scope": "project:lm"})
+        live_hub = store.append_trace("true hub node", {"scope": "project:lm"})
+        decayed_node = store.append_trace("decayed irrelevance target", {"scope": "project:lm"})
+
+        # Hub irrelevant marks (2 distinct queries per node).
+        ev_h1 = store.record_recall_event(query="q alpha", scope="project:lm")
+        ev_h2 = store.record_recall_event(query="q beta", scope="project:lm")
+        _backdate_recall_event(store, ev_h1.id, old_1)
+        _backdate_recall_event(store, ev_h2.id, old_1)
+        for nid in (live_lifted_used.id, live_lifted_exp.id, live_lifted_g.id, live_hub.id):
+            store.record_feedback_marks([
+                {
+                    "recall_event_id": ev_h1.id, "node_id": nid, "mark": "irrelevant",
+                    "accepted": True, "via_tool": "memory_recall", "source_id": "s1",
+                    "marked_at": _iso(old_1),
+                },
+                {
+                    "recall_event_id": ev_h2.id, "node_id": nid, "mark": "irrelevant",
+                    "accepted": True, "via_tool": "memory_recall", "source_id": "s2",
+                    "marked_at": _iso(old_1 + timedelta(minutes=1)),
+                },
+            ])
+
+        # Orphaned used marks for live_lifted_used (3 marks -> keep earliest, delete 2 redundant).
+        store.record_feedback_marks([
+            {
+                "recall_event_id": "gone-ev-1", "node_id": live_lifted_used.id, "mark": "used",
+                "accepted": True, "via_tool": "memory_recall", "source_id": "u1",
+                "marked_at": _iso(old_1 + timedelta(hours=1)),
+            },
+            {
+                "recall_event_id": "gone-ev-2", "node_id": live_lifted_used.id, "mark": "used",
+                "accepted": True, "via_tool": "memory_recall", "source_id": "u2",
+                "marked_at": _iso(old_2),
+            },
+            {
+                "recall_event_id": "gone-ev-3", "node_id": live_lifted_used.id, "mark": "used",
+                "accepted": True, "via_tool": "memory_recall", "source_id": "u3",
+                "marked_at": _iso(old_3),
+            },
+        ])
+        # Recent tail mark so MAX(id) stays above old marks.
+        ev_recent = store.record_recall_event(query="recent q", scope="project:lm")
+        _backdate_recall_event(store, ev_recent.id, recent)
+        store.record_feedback_marks([
+            {
+                "recall_event_id": ev_recent.id, "node_id": live_lifted_used.id, "mark": "used",
+                "accepted": True, "via_tool": "memory_recall", "source_id": "u4",
+                "marked_at": _iso(recent),
+            },
+        ])
+
+        # recall_explicit_credit:
+        # - live_lifted_used has an earlier used mark -> orphaned explicit credits all safe to delete.
+        # - live_lifted_exp has NO used mark -> older orphan deleted, LATEST orphan MUST be kept!
+        # - tail recent row preserves MAX(rowid).
+        store.claim_recall_credit("gone-ev-1", live_lifted_used.id, basis="explicit", source_id="m1", credited_at=old_2)
+        store.claim_recall_credit("gone-ev-2", live_lifted_used.id, basis="explicit", source_id="m2", credited_at=old_3)
+        store.claim_recall_credit("gone-ev-e1", live_lifted_exp.id, basis="explicit", source_id="me1", credited_at=old_2)
+        store.claim_recall_credit("gone-ev-e2", live_lifted_exp.id, basis="explicit", source_id="me2", credited_at=old_3)
+        store.claim_recall_credit(ev_recent.id, live_lifted_used.id, basis="explicit", source_id="mr", credited_at=recent)
+
+        # recall_credit_ledger:
+        # - orphaned lookup rows -> all safe to delete (except MAX(rowid)).
+        # - live_lifted_g has NO used mark -> older grounded deleted, LATEST grounded MUST be kept!
+        store.claim_recall_credit("gone-ev-l1", live_hub.id, basis="lookup", source_id="lk1", credited_at=old_2)
+        store.claim_recall_credit("gone-ev-g1", live_lifted_g.id, basis="grounded", source_id="tg1", credited_at=old_2)
+        store.claim_recall_credit("gone-ev-g2", live_lifted_g.id, basis="grounded", source_id="tg2", credited_at=old_3)
+        store.claim_recall_credit(ev_recent.id, live_hub.id, basis="lookup", source_id="lkr", credited_at=recent)
+
+        # recall_lookup_events:
+        # - earliest row MUST be kept (observability epoch MIN(occurred_at)).
+        # - expired row not in map_reads -> deleted.
+        # - expired row referenced by recall_map_reads -> MUST be kept!
+        # - recent row -> kept.
+        lk_epoch = store.record_lookup_event([live_hub.id], occurred_at=old_1)
+        lk_expired = store.record_lookup_event([live_hub.id], occurred_at=old_2)
+        lk_map_read = store.record_lookup_event([live_hub.id], occurred_at=old_3)
+        lk_recent = store.record_lookup_event([live_hub.id], occurred_at=recent)
+        with store.transaction():
+            store.connection.execute(
+                """
+                INSERT INTO recall_map_reads (lookup_id, node_id, event_id, scope, content_fingerprint)
+                VALUES (?, ?, ?, 'project:lm', 'fp')
+                """,
+                (lk_map_read, live_hub.id, ev_recent.id),
+            )
+
+        # query_irrelevance:
+        # - live anchor + live node + weight > 0 (even very old!) -> MUST be kept!
+        # - live anchor + decayed node -> deleted.
+        # - decayed anchor + live node -> deleted.
+        # - live anchor + live node + weight == 0 + old -> deleted.
+        # - live anchor + live node + weight == 0 + recent -> kept.
+        live_anchor = store.insert_query_anchor(
+            scope="project:lm", fingerprint="fp-live", query="live anchor q",
+            embedding=[1.0, 0.0, 0.0],
+        )
+        decayed_anchor = store.insert_query_anchor(
+            scope="project:lm", fingerprint="fp-dec", query="decayed anchor q",
+            embedding=[0.0, 1.0, 0.0],
+        )
+        store.decay_query_anchor(decayed_anchor.id, "expired")
+        store.soft_delete_node(decayed_node.id, "expired")
+
+        irrelevance.record_query_irrelevance(store, live_anchor.id, "gone-ev-1", [live_hub.id], now=_iso(old_1))
+        irrelevance.record_query_irrelevance(store, live_anchor.id, "gone-ev-1", [decayed_node.id], now=_iso(old_1))
+        irrelevance.record_query_irrelevance(store, decayed_anchor.id, "gone-ev-1", [live_hub.id], now=_iso(old_1))
+        irrelevance.record_query_irrelevance(store, live_anchor.id, "gone-ev-1", [live_lifted_used.id], now=_iso(old_1))
+        irrelevance.cancel_query_irrelevance(store, live_anchor.id, [live_lifted_used.id], now=_iso(old_2))
+        irrelevance.record_query_irrelevance(store, live_anchor.id, ev_recent.id, [live_lifted_exp.id], now=_iso(recent))
+        irrelevance.cancel_query_irrelevance(store, live_anchor.id, [live_lifted_exp.id], now=_iso(recent))
+
+        # Legacy recall_fingerprints with abort trigger: MUST NEVER be touched!
+        store.connection.executescript("""
+            CREATE TABLE recall_fingerprints (fingerprint TEXT PRIMARY KEY, updated_at TEXT NOT NULL);
+            INSERT INTO recall_fingerprints VALUES ('legacy-fp', '2026-01-01T00:00:00Z');
+            CREATE TRIGGER deny_fp_del BEFORE DELETE ON recall_fingerprints
+                BEGIN SELECT RAISE(ABORT, 'must not delete recall_fingerprints'); END;
+        """)
+
+        hubs_before = hubs.hub_ids(store.connection, min_queries=2)
+        demotions_before = hubs.hub_demotions(store)
+        epoch_before = store._first_recorded_lookup_at()
+        assert hubs_before == {live_hub.id: 2}
+        assert set(demotions_before) == {live_hub.id}
+
+        # Dry-run summary matches actual apply counts.
+        dry = maintenance.prune_recall_telemetry(store, max_age_days=14, now=now, apply=False)
+        assert dry["counts"]["recall_feedback_marks"] == 2
+        assert dry["counts"]["recall_explicit_credit"] == 3
+        assert dry["counts"]["recall_credit_ledger"] == 2
+        assert dry["counts"]["recall_lookup_events"] == 1
+        assert dry["counts"]["query_irrelevance"] == 3
+
+        applied = maintenance.prune_recall_telemetry(store, max_age_days=14, batch_size=2, now=now, apply=True)
+        assert applied["counts"]["recall_feedback_marks"] == 2
+        assert applied["counts"]["recall_explicit_credit"] == 3
+        assert applied["counts"]["recall_credit_ledger"] == 2
+        assert applied["counts"]["recall_lookup_events"] == 1
+        assert applied["counts"]["query_irrelevance"] == 3
+
+        # 100% invariant hub suppression verdicts & demotions & lookup observability epoch!
+        assert hubs.hub_ids(store.connection, min_queries=2) == hubs_before
+        assert hubs.hub_demotions(store) == demotions_before
+        assert store._first_recorded_lookup_at() == epoch_before
+
+        # Exact survivors in recall_lookup_events: epoch, map_read, recent (lk_expired deleted).
+        kept_lookups = {
+            r[0] for r in store.connection.execute("SELECT lookup_event_id FROM recall_lookup_events")
+        }
+        assert kept_lookups == {lk_epoch, lk_map_read, lk_recent}
+
+        # Exact survivors in query_irrelevance: old active live pair + recent cancelled pair.
+        kept_qi = {
+            (r[0], r[1]) for r in store.connection.execute("SELECT anchor_id, node_id FROM query_irrelevance")
+        }
+        assert kept_qi == {(live_anchor.id, live_hub.id), (live_anchor.id, live_lifted_exp.id)}
+
+        # Legacy recall_fingerprints completely untouched.
+        assert store.connection.execute("SELECT COUNT(*) FROM recall_fingerprints").fetchone()[0] == 1
+
+        # Zero spin loop and zero write I/O once clean.
+        second, stmts = _record_sql(
+            store.connection,
+            lambda: store.prune_recall_telemetry(max_age_days=14, now=now),
+        )
+        assert sum(second.values()) == 0
+        assert not any(_is_write_sql(sql) for sql in stmts)
+        delay = store.next_recall_telemetry_prune_delay(max_age_days=14, now=now)
+        assert delay is not None and delay > 10 * 86400
+
+
+def test_auto_vacuum_initialization_incremental_vacuum_and_cli(tmp_path: Path) -> None:
+    # 1. Brand-new database initializes with auto_vacuum = INCREMENTAL (2) and WAL.
+    fresh_path = tmp_path / "fresh.sqlite3"
+    with MemoryStore(fresh_path) as fresh:
+        status = fresh.storage_vacuum_status()
+        assert status["auto_vacuum"] == 2
+        assert status["auto_vacuum_mode"] == "incremental"
+        assert str(fresh.connection.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal"
+
+        # Populate enough rows to allocate multiple pages, then delete to create freelist pages.
+        ids = [
+            fresh.append_trace(f"payload {i} " + ("x" * 1800), {"scope": "project:lm"}).id
+            for i in range(60)
+        ]
+        with fresh.transaction():
+            for nid in ids[:45]:
+                fresh.connection.execute("DELETE FROM nodes WHERE id = ?", (nid,))
+        before = fresh.storage_vacuum_status()
+        assert before["freelist_count"] >= 10
+        assert fresh.has_reclaimable_freelist_pages() is True
+
+        # Bounded incremental_vacuum(4) frees 4 pages (not just 1!) per call.
+        step = fresh.incremental_vacuum(pages=4)
+        assert step["freed_pages"] == 4
+        assert step["freelist_after"] == before["freelist_count"] - 4
+
+        # Read-only audit store refuses vacuum mutations.
+        with open_read_only_store(fresh_path) as ro:
+            dry = maintenance.vacuum_database(ro, apply=False)
+            assert dry["mode"] == "dry-run"
+            assert dry["reclaimable_pages"] == step["freelist_after"]
+            assert dry["needs_full_vacuum_for_incremental"] is False
+            with pytest.raises(RuntimeError, match="read-only"):
+                ro.incremental_vacuum(pages=4)
+            with pytest.raises(RuntimeError, match="read-only"):
+                ro.vacuum_store()
+
+        # Drain remaining freelist via maintenance.vacuum_database(..., apply=True).
+        drained = maintenance.vacuum_database(fresh, full=False, pages=8, apply=True)
+        assert drained["applied"] is True
+        assert drained["after"]["freelist_count"] == 0
+        assert drained["freed_pages"] == step["freelist_after"]
+        assert fresh.has_reclaimable_freelist_pages() is False
+
+        # Clean store performs zero write I/O on incremental_vacuum().
+        noop, stmts = _record_sql(fresh.connection, lambda: fresh.incremental_vacuum(pages=8))
+        assert noop["freed_pages"] == 0
+        assert not any(_is_write_sql(sql) for sql in stmts)
+
+    # 2. Legacy auto_vacuum = 0 database: reopen keeps mode 0; CLI --full --apply migrates & compacts.
+    legacy_path = tmp_path / "legacy_av0.sqlite3"
+    raw_conn = sqlite3.connect(legacy_path)
+    raw_conn.execute("PRAGMA auto_vacuum = NONE")
+    raw_conn.execute("CREATE TABLE seed (id INTEGER PRIMARY KEY)")
+    raw_conn.commit()
+    raw_conn.close()
+
+    with MemoryStore(legacy_path) as legacy:
+        assert legacy.storage_vacuum_status()["auto_vacuum"] == 0
+        assert legacy.has_reclaimable_freelist_pages() is False
+        ids = [
+            legacy.append_trace(f"legacy {i} " + ("y" * 1800), {"scope": "project:lm"}).id
+            for i in range(40)
+        ]
+        with legacy.transaction():
+            for nid in ids[:30]:
+                legacy.connection.execute("DELETE FROM nodes WHERE id = ?", (nid,))
+        assert legacy.storage_vacuum_status()["freelist_count"] > 0
+        # Incremental vacuum is a safe no-op on auto_vacuum = 0.
+        assert legacy.incremental_vacuum(pages=16)["freed_pages"] == 0
+        with pytest.raises(ValueError, match="--full --apply"):
+            maintenance.vacuum_database(legacy, full=False, apply=True)
+
+    def run_cli(*args: str) -> dict:
+        proc = subprocess.run(
+            [sys.executable, "-m", "living_memory.maintenance", *args],
+            capture_output=True, text=True, check=True,
+        )
+        return json.loads(proc.stdout)
+
+    dry_cli = run_cli("vacuum", str(legacy_path))
+    assert dry_cli["mode"] == "dry-run"
+    assert dry_cli["needs_full_vacuum_for_incremental"] is True
+    assert dry_cli["status"]["auto_vacuum"] == 0
+
+    full_cli = run_cli("vacuum", str(legacy_path), "--full", "--apply")
+    assert full_cli["applied"] is True
+    assert full_cli["vacuum_mode"] == "full"
+    assert full_cli["after"]["auto_vacuum"] == 2
+    assert full_cli["after"]["freelist_count"] == 0
+    assert full_cli["freed_pages"] > 0
+
+
+def test_server_background_incremental_vacuum_reclaims_freelist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LIVING_MEMORY_EMBEDDING_BACKEND", "hash")
+    monkeypatch.setenv("LM_AUTO_CONSOLIDATE_POLICY", "off")
+    monkeypatch.setenv("LM_DECAY_SWEEP_INTERVAL_SEC", "0")
+    monkeypatch.setenv("LM_RECALL_TELEMETRY_RETENTION_DAYS", "14")
+    monkeypatch.setattr(server, "_BACKGROUND_INCREMENTAL_VACUUM_MIN_FREELIST_PAGES", 4)
+    monkeypatch.setattr(server, "_BACKGROUND_INCREMENTAL_VACUUM_PAGES", 4)
+
+    db_path = tmp_path / "server_vac.sqlite3"
+    old = datetime.now(UTC) - timedelta(days=30)
+    with MemoryStore(db_path) as store:
+        assert store.storage_vacuum_status()["auto_vacuum"] == 2
+        node = store.append_trace("anchor trace", {"scope": "project:lm"})
+        for i in range(40):
+            ev = store.record_recall_event(
+                query=f"expired query {i} " + ("z" * 1000),
+                scope="project:lm",
+                results=[{"node_id": node.id, "content": "w" * 500}],
+            )
+            _backdate_recall_event(store, ev.id, old)
+
+    mcp = server.create_mcp_server(db_path, mcp_factory=FakeMCP)
+    scheduler = mcp.auto_consolidation
+    try:
+        assert scheduler.wait_recall_telemetry_prune_idle(timeout=10.0)
+        assert scheduler.wait_incremental_vacuum_idle(timeout=10.0)
+        status = mcp.memory_store.storage_vacuum_status()
+        assert status["auto_vacuum"] == 2
+        assert status["freelist_count"] == 0
+        assert scheduler.incremental_vacuum_status()["batches_completed"] >= 1
+    finally:
+        scheduler.close()
+        mcp.memory_store.close()

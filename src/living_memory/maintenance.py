@@ -17,8 +17,10 @@ from living_memory.models import RetrievalPolicyFloors, RetrievalWeights
 from living_memory.scope import scope_family
 from living_memory.storage import (
     DEFAULT_DECAYED_CONNECTION_PURGE_BATCH,
+    DEFAULT_INCREMENTAL_VACUUM_PAGES,
     DEFAULT_RECALL_TELEMETRY_PRUNE_BATCH,
     DEFAULT_SESSION_RETRIEVAL_WEIGHT_PRUNE_BATCH,
+    RECALL_TELEMETRY_PRUNE_KEYS,
     MemoryStore,
     _weights_from_row,
 )
@@ -241,15 +243,7 @@ def prune_recall_telemetry(
     if remaining is not None and remaining < 1:
         raise ValueError("limit must be positive")
 
-    totals: dict[str, int] = {
-        "recall_delivery_history": 0,
-        "recall_history_result_nodes": 0,
-        "recall_history_events": 0,
-        "recall_map_observations": 0,
-        "recall_feedback_marks": 0,
-        "recall_events_compacted": 0,
-        "recall_events_deleted": 0,
-    }
+    totals: dict[str, int] = {key: 0 for key in RECALL_TELEMETRY_PRUNE_KEYS}
     batches = 0
     while True:
         chunk_limit = step_limit if remaining is None else min(step_limit, remaining)
@@ -337,6 +331,97 @@ def prune_decayed_connections(
     }
 
 
+def vacuum_database(
+    store: MemoryStore,
+    *,
+    full: bool = False,
+    pages: int = DEFAULT_INCREMENTAL_VACUUM_PAGES,
+    max_pages: int | None = None,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Audit or reclaim SQLite freelist pages via incremental or full VACUUM.
+
+    Dry-run mode is the default and performs zero writes. In incremental mode,
+    reclaims pages in bounded ``PRAGMA incremental_vacuum(pages)`` steps when
+    the database has ``auto_vacuum = 2`` (INCREMENTAL). In full mode (``full=True``),
+    switches ``auto_vacuum`` to ``INCREMENTAL`` and runs ``VACUUM`` for one-time
+    compaction and mode migration.
+    """
+
+    step_pages = int(pages)
+    if step_pages < 1:
+        raise ValueError("pages must be positive")
+    remaining = None if max_pages is None else int(max_pages)
+    if remaining is not None and remaining < 1:
+        raise ValueError("max_pages must be positive")
+
+    action = "full" if full else "incremental"
+    if not apply:
+        with store.read_snapshot():
+            status = store.storage_vacuum_status()
+        reclaimable_pages = (
+            status["freelist_count"]
+            if (full or status["auto_vacuum"] == 2)
+            else 0
+        )
+        return {
+            "mode": "dry-run",
+            "applied": False,
+            "vacuum_mode": action,
+            "status": status,
+            "reclaimable_pages": reclaimable_pages,
+            "reclaimable_bytes": reclaimable_pages * status["page_size"],
+            "needs_full_vacuum_for_incremental": status["auto_vacuum"] != 2,
+        }
+
+    if full:
+        result = store.vacuum_store(enable_incremental=True)
+        return {
+            "mode": "apply",
+            "applied": True,
+            "vacuum_mode": "full",
+            **result,
+        }
+
+    before = store.storage_vacuum_status()
+    if before["auto_vacuum"] != 2:
+        raise ValueError(
+            f"database auto_vacuum is {before['auto_vacuum_mode']} ({before['auto_vacuum']}); "
+            "run with --full --apply to enable INCREMENTAL and compact"
+        )
+
+    freed_total = 0
+    batches = 0
+    while True:
+        chunk_pages = step_pages if remaining is None else min(step_pages, remaining)
+        if chunk_pages < 1:
+            break
+        step = store.incremental_vacuum(pages=chunk_pages)
+        freed = int(step["freed_pages"])
+        if freed == 0:
+            break
+        batches += 1
+        freed_total += freed
+        if remaining is not None:
+            remaining -= freed
+            if remaining <= 0:
+                break
+        if step["freelist_after"] <= 0:
+            break
+
+    after = store.storage_vacuum_status()
+    return {
+        "mode": "apply",
+        "applied": True,
+        "vacuum_mode": "incremental",
+        "before": before,
+        "after": after,
+        "freed_pages": freed_total,
+        "freed_bytes": freed_total * after["page_size"],
+        "batches": batches,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -348,6 +433,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_prune_recall_telemetry(args)
     if args.command == "prune-decayed-connections":
         return _run_prune_decayed_connections(args)
+    if args.command == "vacuum":
+        return _run_vacuum(args)
     parser.error("missing command")
     return 2
 
@@ -442,6 +529,30 @@ def _run_prune_decayed_connections(args: Any) -> int:
         print(f"prune-decayed-connections: {exc}", file=sys.stderr)
         return 2
     payload = {"command": "prune-decayed-connections", **result}
+    print(json.dumps(payload, ensure_ascii=True, sort_keys=True, indent=2))
+    return 0
+
+
+def _run_vacuum(args: Any) -> int:
+    try:
+        config = _resolve_config(db_path=args.db or args.sqlite_file, config_path=args.config)
+        store = (
+            MemoryStore(config)
+            if args.apply
+            else open_read_only_store(config.db_path, config=config)
+        )
+        with store:
+            result = vacuum_database(
+                store,
+                full=bool(args.full),
+                pages=args.pages,
+                max_pages=args.max_pages,
+                apply=args.apply,
+            )
+    except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        print(f"vacuum: {exc}", file=sys.stderr)
+        return 2
+    payload = {"command": "vacuum", **result}
     print(json.dumps(payload, ensure_ascii=True, sort_keys=True, indent=2))
     return 0
 
@@ -582,6 +693,48 @@ def _build_parser() -> ArgumentParser:
         "--apply",
         action="store_true",
         help="Delete eligible dead non-correction connections in bounded batches.",
+    )
+
+    vac = subcommands.add_parser(
+        "vacuum",
+        help="Audit or reclaim SQLite freelist pages via incremental vacuum or one-time full VACUUM.",
+    )
+    vac.add_argument("sqlite_file", nargs="?", help="SQLite database file. Defaults to the configured path.")
+    vac.add_argument("--db", dest="db", help="SQLite database file. Overrides the optional positional path.")
+    vac.add_argument("--config", help="Optional TOML config path.")
+    vac_kind = vac.add_mutually_exclusive_group()
+    vac_kind.add_argument(
+        "--incremental",
+        action="store_true",
+        help="Reclaim freelist pages cooperatively via PRAGMA incremental_vacuum(N) (default).",
+    )
+    vac_kind.add_argument(
+        "--full",
+        action="store_true",
+        help="Switch auto_vacuum to INCREMENTAL and run VACUUM for one-time compaction.",
+    )
+    vac.add_argument(
+        "--pages",
+        type=int,
+        default=DEFAULT_INCREMENTAL_VACUUM_PAGES,
+        help="Maximum freelist pages reclaimed per incremental_vacuum step.",
+    )
+    vac.add_argument(
+        "--max-pages",
+        type=int,
+        default=None,
+        help="Optional overall cap on freelist pages reclaimed in incremental mode.",
+    )
+    vac_mode = vac.add_mutually_exclusive_group()
+    vac_mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Audit freelist and auto_vacuum state read-only without writes (default).",
+    )
+    vac_mode.add_argument(
+        "--apply",
+        action="store_true",
+        help="Execute incremental_vacuum steps or one-time INCREMENTAL + VACUUM.",
     )
     return parser
 
