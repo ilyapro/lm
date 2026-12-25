@@ -7078,7 +7078,7 @@ class MemoryStore:
 
     def _resolve_recall_telemetry_cutoff(
         self, max_age_days: float | None, now: datetime | None,
-    ) -> tuple[float, datetime, str, str] | None:
+    ) -> tuple[float, datetime, str, str, str] | None:
         ttl = (
             self.config.recall_telemetry_retention_days
             if max_age_days is None
@@ -7096,8 +7096,11 @@ class MemoryStore:
         cutoff_dt = current - timedelta(days=ttl)
         cutoff_iso = cutoff_dt.isoformat(timespec="seconds").replace("+00:00", "Z")
         cutoff_hist = _normalize_recall_history_instant(cutoff_dt)
-        assert cutoff_hist is not None
-        return ttl, current, cutoff_iso, cutoff_hist
+        cutoff_hist_event = _normalize_recall_history_instant(
+            cutoff_dt - timedelta(hours=RECALL_DELIVERY_HISTORY_HORIZON_HOURS)
+        )
+        assert cutoff_hist is not None and cutoff_hist_event is not None
+        return ttl, current, cutoff_iso, cutoff_hist, cutoff_hist_event
 
     def _protected_recall_event_clauses(self, present: set[str], alias: str = "e") -> list[str]:
         """Predicates excluding recall events that must stay intact."""
@@ -7177,7 +7180,7 @@ class MemoryStore:
                 "counts": counts,
                 "total_affected": 0,
             }
-        ttl, _, cutoff_iso, cutoff_hist = resolved
+        ttl, _, cutoff_iso, cutoff_hist, cutoff_hist_event = resolved
         present = self._present_tables(
             "recall_events",
             RECALL_DELIVERY_HISTORY_TABLE,
@@ -7197,7 +7200,7 @@ class MemoryStore:
         if RECALL_HISTORY_EVENT_TABLE in present:
             counts["recall_history_events"] = int(self._conn.execute(
                 f"SELECT COUNT(*) FROM {RECALL_HISTORY_EVENT_TABLE} WHERE occurred_at < ?",
-                (cutoff_hist,),
+                (cutoff_hist_event,),
             ).fetchone()[0])
             if RECALL_HISTORY_RESULT_TABLE in present:
                 counts["recall_history_result_nodes"] = int(self._conn.execute(
@@ -7206,7 +7209,7 @@ class MemoryStore:
                     JOIN {RECALL_HISTORY_EVENT_TABLE} h ON h.recall_event_id = r.recall_event_id
                     WHERE h.occurred_at < ?
                     """,
-                    (cutoff_hist,),
+                    (cutoff_hist_event,),
                 ).fetchone()[0])
         if "recall_map_observations" in present and "recall_events" in present:
             where, params = self._expired_map_observation_where(present, cutoff_iso, cutoff_hist)
@@ -7232,9 +7235,20 @@ class MemoryStore:
                 *protected,
             ]
             base_where = " AND ".join(base_clauses)
+            no_pending_hist = (
+                f"AND NOT EXISTS (SELECT 1 FROM {RECALL_HISTORY_EVENT_TABLE} h "
+                f"WHERE h.recall_event_id = e.id AND h.occurred_at >= ?)"
+                if RECALL_HISTORY_EVENT_TABLE in present
+                else ""
+            )
+            del_params = (
+                (cutoff_iso, cutoff_iso, cutoff_hist_event)
+                if RECALL_HISTORY_EVENT_TABLE in present
+                else (cutoff_iso, cutoff_iso)
+            )
             counts["recall_events_deleted"] = int(self._conn.execute(
-                f"SELECT COUNT(*) FROM recall_events e WHERE {base_where} AND NOT ({hub_ref})",
-                (cutoff_iso, cutoff_iso),
+                f"SELECT COUNT(*) FROM recall_events e WHERE {base_where} AND NOT ({hub_ref}) {no_pending_hist}",
+                del_params,
             ).fetchone()[0])
             counts["recall_events_compacted"] = int(self._conn.execute(
                 f"""
@@ -7262,7 +7276,7 @@ class MemoryStore:
         resolved = self._resolve_recall_telemetry_cutoff(max_age_days, now)
         if resolved is None:
             return None
-        ttl, current, cutoff_iso, cutoff_hist = resolved
+        ttl, current, cutoff_iso, cutoff_hist, cutoff_hist_event = resolved
         present = self._present_tables(
             "recall_events",
             RECALL_DELIVERY_HISTORY_TABLE,
@@ -7275,7 +7289,7 @@ class MemoryStore:
         )
         if RECALL_HISTORY_EVENT_TABLE in present and self._conn.execute(
             f"SELECT 1 FROM {RECALL_HISTORY_EVENT_TABLE} WHERE occurred_at < ? LIMIT 1",
-            (cutoff_hist,),
+            (cutoff_hist_event,),
         ).fetchone() is not None:
             return 0.0
         if RECALL_DELIVERY_HISTORY_TABLE in present and self._conn.execute(
@@ -7300,6 +7314,18 @@ class MemoryStore:
             (cutoff_iso,),
         ).fetchone() is not None:
             return 0.0
+        delays: list[float] = []
+        if RECALL_HISTORY_EVENT_TABLE in present:
+            hrow = self._conn.execute(
+                f"SELECT MIN(occurred_at) FROM {RECALL_HISTORY_EVENT_TABLE} WHERE occurred_at >= ?",
+                (cutoff_hist_event,),
+            ).fetchone()
+            earliest_h = parse_timestamp(hrow[0]) if hrow is not None and hrow[0] else None
+            if earliest_h is not None:
+                due_at = earliest_h + timedelta(
+                    days=ttl, hours=RECALL_DELIVERY_HISTORY_HORIZON_HOURS,
+                )
+                delays.append(max(0.0, (due_at - current).total_seconds()))
         if "recall_events" in present:
             protected = self._protected_recall_event_clauses(present, "e")
             hub_ref = self._hub_referenced_event_sql(present, "e")
@@ -7308,11 +7334,20 @@ class MemoryStore:
                 "(e.feedback_applied_at IS NULL OR e.feedback_applied_at < ?)",
                 *protected,
             ])
+            no_hist = (
+                f"AND NOT EXISTS (SELECT 1 FROM {RECALL_HISTORY_EVENT_TABLE} h "
+                f"WHERE h.recall_event_id = e.id)"
+                if RECALL_HISTORY_EVENT_TABLE in present
+                else ""
+            )
             if self._conn.execute(
                 f"""
                 SELECT 1 FROM recall_events e
                 WHERE {base_where}
-                  AND (NOT ({hub_ref}) OR ({_UNCOMPACTED_RECALL_EVENT_SQL}))
+                  AND (
+                      (NOT ({hub_ref}) {no_hist})
+                      OR (({hub_ref}) AND ({_UNCOMPACTED_RECALL_EVENT_SQL}))
+                  )
                 LIMIT 1
                 """,
                 (cutoff_iso, cutoff_iso),
@@ -7324,9 +7359,8 @@ class MemoryStore:
             ).fetchone()
             earliest = parse_timestamp(row[0]) if row is not None and row[0] else None
             if earliest is not None:
-                delay = (earliest + timedelta(days=ttl) - current).total_seconds()
-                return max(0.0, delay)
-        return None
+                delays.append(max(0.0, (earliest + timedelta(days=ttl) - current).total_seconds()))
+        return min(delays) if delays else None
 
     def prune_recall_telemetry(
         self,
@@ -7357,7 +7391,7 @@ class MemoryStore:
         resolved = self._resolve_recall_telemetry_cutoff(max_age_days, now)
         if resolved is None:
             return counts
-        _, _, cutoff_iso, cutoff_hist = resolved
+        _, _, cutoff_iso, cutoff_hist, cutoff_hist_event = resolved
         present = self._present_tables(
             "recall_events",
             RECALL_DELIVERY_HISTORY_TABLE,
@@ -7378,7 +7412,7 @@ class MemoryStore:
                 for row in self._conn.execute(
                     f"SELECT recall_event_id FROM {RECALL_HISTORY_EVENT_TABLE} "
                     f"WHERE occurred_at < ? LIMIT ?",
-                    (cutoff_hist, batch_limit),
+                    (cutoff_hist_event, batch_limit),
                 ).fetchall()
             ]
         delivery_only_event_ids: list[str] = []
@@ -7506,7 +7540,7 @@ class MemoryStore:
                           )
                           {no_deliv}
                         """,
-                        (*batch, cutoff_hist),
+                        (*batch, cutoff_hist_event),
                     )
                     counts["recall_history_result_nodes"] += int(cur.rowcount or 0)
             if history_event_ids and RECALL_HISTORY_EVENT_TABLE in present:
@@ -7531,7 +7565,7 @@ class MemoryStore:
                         WHERE recall_event_id IN ({ph}) AND occurred_at < ?
                           {no_deliv} {no_res}
                         """,
-                        (*batch, cutoff_hist),
+                        (*batch, cutoff_hist_event),
                     )
                     counts["recall_history_events"] += int(cur.rowcount or 0)
 

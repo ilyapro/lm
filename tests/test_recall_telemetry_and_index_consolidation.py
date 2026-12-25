@@ -534,3 +534,40 @@ def test_server_background_drains_expired_telemetry_and_decayed_connections(
     finally:
         scheduler.close()
         mcp.memory_store.close()
+
+
+def test_recall_telemetry_outcome_window_boundary_has_no_spin_loop(tmp_path: Path) -> None:
+    """An event in (cutoff - 24h, cutoff) waits until outcome_end expires without spinning."""
+
+    now = datetime(2026, 12, 25, 12, 0, 0, tzinfo=UTC)
+    boundary_event_time = now - timedelta(days=14, hours=2)  # outcome_end is now - 13d22h
+    with MemoryStore(tmp_path / "boundary.sqlite3") as store:
+        node = store.append_trace("boundary node", {"scope": "project:lm"})
+        ev = store.record_recall_event(
+            query="boundary query",
+            scope="project:lm",
+            results=[
+                {"node_id": f"n{i}"} for i in range(4)
+            ] + [{"node_id": node.id}],
+        )
+        _backdate_recall_event(store, ev.id, boundary_event_time)
+
+        # Drain any map observation from the boundary event first, then check steady state.
+        store.prune_recall_telemetry(max_age_days=14, now=now)
+        second, stmts = _record_sql(
+            store.connection,
+            lambda: store.prune_recall_telemetry(max_age_days=14, now=now),
+        )
+        assert sum(second.values()) == 0
+        assert not any(_is_write_sql(sql) for sql in stmts)
+
+        delay = store.next_recall_telemetry_prune_delay(max_age_days=14, now=now)
+        assert delay is not None and 21 * 3600 < delay <= 22 * 3600 + 60
+
+        # Once outcome_end passes cutoff (23h later), delay becomes 0 and rows delete cleanly.
+        later = now + timedelta(hours=23)
+        assert store.next_recall_telemetry_prune_delay(max_age_days=14, now=later) == 0.0
+        pruned = store.prune_recall_telemetry(max_age_days=14, now=later)
+        assert pruned["recall_history_events"] == 1
+        assert pruned["recall_events_deleted"] == 1
+        assert store.get_recall_event(ev.id) is None
