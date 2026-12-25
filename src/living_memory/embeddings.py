@@ -1294,12 +1294,20 @@ def _try_load_direct_bert_encoder(model_source: str) -> _DirectSafetensorsBertEn
         return None
     layer_norm_eps = float(cfg.get("layer_norm_eps", 1e-12))
 
+    _TRANSFORMER_MODULE_TYPES = {
+        "sentence_transformers.models.Transformer",
+        "sentence_transformers.base.modules.transformer.Transformer",
+    }
+    _POOLING_MODULE_TYPES = {
+        "sentence_transformers.models.Pooling",
+        "sentence_transformers.sentence_transformer.modules.pooling.Pooling",
+    }
     if (
         not isinstance(modules, list)
         or len(modules) != 2
-        or modules[0].get("type") != "sentence_transformers.models.Transformer"
+        or modules[0].get("type") not in _TRANSFORMER_MODULE_TYPES
         or modules[0].get("path") != ""
-        or modules[1].get("type") != "sentence_transformers.models.Pooling"
+        or modules[1].get("type") not in _POOLING_MODULE_TYPES
     ):
         return None
     pool_cfg_file = root / str(modules[1].get("path") or "") / "config.json"
@@ -1309,23 +1317,27 @@ def _try_load_direct_bert_encoder(model_source: str) -> _DirectSafetensorsBertEn
         pool_cfg = json.loads(pool_cfg_file.read_text(encoding="utf-8"))
     except Exception:
         return None
-    if (
-        not isinstance(pool_cfg, dict)
-        or not pool_cfg.get("pooling_mode_mean_tokens")
-        or any(
-            pool_cfg.get(k)
-            for k in (
-                "pooling_mode_cls_token",
-                "pooling_mode_max_tokens",
-                "pooling_mode_mean_sqrt_len_tokens",
-                "pooling_mode_weightedmean_tokens",
-                "pooling_mode_lasttoken",
-            )
+    if not isinstance(pool_cfg, dict):
+        return None
+    is_mean_v5 = pool_cfg.get("pooling_mode") == "mean"
+    is_mean_legacy = bool(pool_cfg.get("pooling_mode_mean_tokens")) and not any(
+        pool_cfg.get(k)
+        for k in (
+            "pooling_mode_cls_token",
+            "pooling_mode_max_tokens",
+            "pooling_mode_mean_sqrt_len_tokens",
+            "pooling_mode_weightedmean_tokens",
+            "pooling_mode_lasttoken",
         )
-    ):
+    )
+    if not (is_mean_v5 or is_mean_legacy):
         return None
 
-    max_seq_length = 128
+    tokenizer = _load_shared_tokenizer(tokenizer_file)
+    if not isinstance(tokenizer, _CompactUnigramTokenizer):
+        return None
+
+    max_seq_length = tokenizer.max_length
     sb_cfg_file = root / "sentence_bert_config.json"
     if sb_cfg_file.is_file():
         try:
@@ -1337,10 +1349,6 @@ def _try_load_direct_bert_encoder(model_source: str) -> _DirectSafetensorsBertEn
                     max_seq_length = int(sb_cfg["max_seq_length"])
         except Exception:
             return None
-
-    tokenizer = _load_shared_tokenizer(tokenizer_file)
-    if not isinstance(tokenizer, _CompactUnigramTokenizer):
-        return None
 
     configure_default_cpu_thread_env()
     try:

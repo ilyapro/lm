@@ -119,6 +119,37 @@ def test_direct_bert_encoder_shares_compact_tokenizer_without_importing_transfor
     assert completed.returncode == 0, completed.stderr or completed.stdout
 
 
+def test_direct_bert_encoder_supports_st_v5_module_and_pooling_schema(tmp_path: Path) -> None:
+    model_dir = _local_model_dir()
+    if model_dir is None:
+        pytest.skip("local MiniLM snapshot not installed")
+
+    # Symlink weights/tokenizer/config from local snapshot, but write ST v5 modules & pooling schema.
+    v5_dir = tmp_path / "minilm-v5"
+    v5_dir.mkdir()
+    (v5_dir / "1_Pooling").mkdir()
+    for name in ("config.json", "model.safetensors", "tokenizer.json"):
+        (v5_dir / name).symlink_to((model_dir / name).resolve())
+    (v5_dir / "modules.json").write_text(json.dumps([
+        {"idx": 0, "name": "0", "path": "", "type": "sentence_transformers.base.modules.transformer.Transformer"},
+        {"idx": 1, "name": "1", "path": "1_Pooling", "type": "sentence_transformers.sentence_transformer.modules.pooling.Pooling"},
+    ]), encoding="utf-8")
+    (v5_dir / "1_Pooling" / "config.json").write_text(json.dumps({
+        "embedding_dimension": 384,
+        "pooling_mode": "mean",
+        "include_prompt": True,
+    }), encoding="utf-8")
+    (v5_dir / "sentence_bert_config.json").write_text(json.dumps({
+        "transformer_task": "feature-extraction",
+    }), encoding="utf-8")
+
+    enc = _try_load_direct_bert_encoder(str(v5_dir))
+    assert isinstance(enc, _DirectSafetensorsBertEncoder)
+    assert enc.get_embedding_dimension() == 384
+    vec = enc.encode("hello v5 pooling schema")
+    assert len(vec) == 384
+
+
 def test_direct_bert_encoder_defers_to_monkeypatched_sentence_transformers(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
