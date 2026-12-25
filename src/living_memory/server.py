@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from argparse import ArgumentParser
 from collections import deque
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -27,6 +27,11 @@ import sys
 import time as _time
 
 from pydantic import Field
+
+from living_memory.embeddings import _HASH_BACKENDS, configure_default_cpu_thread_env
+
+# Ensure BLAS/OpenMP defaults are seeded strictly before any module imports numpy.
+configure_default_cpu_thread_env()
 
 from living_memory.auto_consolidation import (
     PENDING_KV_KEY as AUTO_CONSOLIDATION_PENDING_KV_KEY,
@@ -82,7 +87,6 @@ from living_memory import retrieval as retrieval_module
 from living_memory.retrieval import MemoryRecallService, RecallResult
 from living_memory.scope import ScopePlan, normalize_scope, resolve_scope
 from living_memory.score_gate import QueryRelevance
-from living_memory.embeddings import _HASH_BACKENDS
 from living_memory.feedback import (
     ExplicitMark,
     apply_explicit_marks,
@@ -109,6 +113,60 @@ from living_memory.validity import correction_references, read_validity
 _BOOT_ID = uuid4().hex
 _STARTED_AT = datetime.now(timezone.utc)
 _RESTART_PENDING = False
+
+DEFAULT_ANYIO_THREAD_LIMIT = 8
+_ANYIO_THREAD_LIMIT_ENV_VAR = "LM_ANYIO_THREAD_LIMIT"
+
+
+def _resolve_anyio_thread_limit() -> int:
+    """Resolve the bounded anyio worker-thread cap for HTTP/MCP sync handlers."""
+
+    raw = os.environ.get(_ANYIO_THREAD_LIMIT_ENV_VAR)
+    if raw is None or not raw.strip():
+        return DEFAULT_ANYIO_THREAD_LIMIT
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        logging.getLogger(__name__).warning(
+            "ignoring invalid %s=%r; using default %d",
+            _ANYIO_THREAD_LIMIT_ENV_VAR,
+            raw,
+            DEFAULT_ANYIO_THREAD_LIMIT,
+        )
+        return DEFAULT_ANYIO_THREAD_LIMIT
+    if value < 1:
+        logging.getLogger(__name__).warning(
+            "ignoring non-positive %s=%r; using default %d",
+            _ANYIO_THREAD_LIMIT_ENV_VAR,
+            raw,
+            DEFAULT_ANYIO_THREAD_LIMIT,
+        )
+        return DEFAULT_ANYIO_THREAD_LIMIT
+    return value
+
+
+@asynccontextmanager
+async def _server_lifespan(_mcp: Any) -> AsyncIterator[dict[str, Any]]:
+    """Bound the event loop's default anyio thread limiter while the server runs."""
+
+    limiter: Any = None
+    previous_tokens: float | None = None
+    try:
+        import anyio
+
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        previous_tokens = limiter.total_tokens
+        limiter.total_tokens = _resolve_anyio_thread_limit()
+    except Exception:
+        limiter = None
+    try:
+        yield {}
+    finally:
+        if limiter is not None and previous_tokens is not None:
+            try:
+                limiter.total_tokens = previous_tokens
+            except Exception:
+                pass
 
 
 def _loaded_code_identity(
@@ -318,11 +376,14 @@ def create_mcp_server(
     # the env value only seeds the very first boot before any rotation.
     token_value = (store.get_kv(_AUTH_TOKEN_KV_KEY) or auth_token or "").strip()
     auth_provider = None
-    # Only wire auth on the real FastMCP — custom test factories don't accept it.
-    if token_value and mcp_factory is None:
-        auth_provider = _build_static_token_auth(token_value)
-        if auth_provider is not None:
-            factory_kwargs["auth"] = auth_provider
+    # Only wire auth and runtime lifespan on the real FastMCP — custom test
+    # factories don't accept them.
+    if mcp_factory is None:
+        factory_kwargs["lifespan"] = _server_lifespan
+        if token_value:
+            auth_provider = _build_static_token_auth(token_value)
+            if auth_provider is not None:
+                factory_kwargs["auth"] = auth_provider
     mcp = mcp_cls(name, **factory_kwargs)
     auth_state = _AuthTokenState(token_value, auth_provider)
     runtime_lock = RLock()

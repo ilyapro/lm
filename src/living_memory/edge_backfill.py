@@ -340,15 +340,15 @@ def _insert_edge(store: MemoryStore, edge: BackfillEdge) -> None:
 
 
 def _type_counts(store: MemoryStore) -> dict[str, int]:
-    counts = {
-        edge_type: int(
+    counts: dict[str, int] = {}
+    for edge_type in ALL_TYPES:
+        partial_hint = " AND type != 'related'" if edge_type != "related" else ""
+        counts[edge_type] = int(
             store.connection.execute(
-                f"SELECT COUNT(*) FROM connections WHERE type = ? AND {current_relation_sql()}",
-                (edge_type,)
+                f"SELECT COUNT(*) FROM connections WHERE type = ?{partial_hint} AND {current_relation_sql()}",
+                (edge_type,),
             ).fetchone()[0]
         )
-        for edge_type in ALL_TYPES
-    }
     counts["total"] = sum(counts.values())
     return counts
 
@@ -360,7 +360,7 @@ def _share_counts(store: MemoryStore) -> dict[str, Any]:
     strict = int(
         store.connection.execute(
             f"SELECT COUNT(*) FROM connections WHERE type IN ({_placeholders(STRICT_TYPES)}) "
-            f"AND {current_relation_sql()}",
+            f"AND type != 'related' AND {current_relation_sql()}",
             STRICT_TYPES,
         ).fetchone()[0]
     )

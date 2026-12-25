@@ -15,26 +15,39 @@ import pytest
 from living_memory import embeddings
 from living_memory.embeddings import (
     DEFAULT_EMBEDDING_CPU_THREADS,
+    DEFAULT_EMBEDDING_INTEROP_THREADS,
     LocalEmbeddingModel,
     _configure_embedding_cpu_threads,
     _model_embedding_dimension,
+    configure_default_cpu_thread_env,
 )
 
 
 _THREAD_ENV_VARS = (
     "LIVING_MEMORY_EMBEDDING_THREADS",
+    "LIVING_MEMORY_EMBEDDING_INTEROP_THREADS",
     "OMP_NUM_THREADS",
     "MKL_NUM_THREADS",
     "TORCH_NUM_THREADS",
+    "TORCH_NUM_INTEROP_THREADS",
     "OPENBLAS_NUM_THREADS",
     "TOKENIZERS_PARALLELISM",
 )
 
 
 class _FakeTorch:
-    def __init__(self, initial_threads: int) -> None:
+    def __init__(
+        self,
+        initial_threads: int,
+        initial_interop_threads: int = 16,
+        *,
+        interop_locked: bool = False,
+    ) -> None:
         self.threads = initial_threads
+        self.interop_threads = initial_interop_threads
+        self.interop_locked = interop_locked
         self.set_calls: list[int] = []
+        self.interop_set_calls: list[int] = []
 
     def get_num_threads(self) -> int:
         return self.threads
@@ -43,13 +56,21 @@ class _FakeTorch:
         self.set_calls.append(count)
         self.threads = count
 
-    def set_num_interop_threads(self, _count: int) -> None:
-        raise AssertionError("set_num_interop_threads must never be called")
+    def get_num_interop_threads(self) -> int:
+        return self.interop_threads
+
+    def set_num_interop_threads(self, count: int) -> None:
+        self.interop_set_calls.append(count)
+        if self.interop_locked:
+            raise RuntimeError("cannot set number of interop threads after parallel work has started")
+        self.interop_threads = count
+        self.interop_locked = True
 
 
 def _clear_thread_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in _THREAD_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(embeddings, "_APPLIED_DEFAULT_THREAD_ENV", {})
 
 
 def _install_fake_model_loader(
@@ -124,21 +145,126 @@ def test_default_bounds_torch_threads_before_model_load(
     assert len(vector) == 4
     assert fake_torch.set_calls == [DEFAULT_EMBEDDING_CPU_THREADS]
     assert fake_torch.get_num_threads() == DEFAULT_EMBEDDING_CPU_THREADS
+    assert fake_torch.interop_set_calls == [DEFAULT_EMBEDDING_INTEROP_THREADS]
+    assert fake_torch.get_num_interop_threads() == DEFAULT_EMBEDDING_INTEROP_THREADS
     assert observed == [(DEFAULT_EMBEDDING_CPU_THREADS, "false")]
     assert os.environ.get("TOKENIZERS_PARALLELISM") == "false"
+    assert os.environ.get("OPENBLAS_NUM_THREADS") == str(DEFAULT_EMBEDDING_CPU_THREADS)
+    assert os.environ.get("OMP_NUM_THREADS") == str(DEFAULT_EMBEDDING_CPU_THREADS)
+    assert os.environ.get("MKL_NUM_THREADS") == str(DEFAULT_EMBEDDING_CPU_THREADS)
 
 
 def test_default_does_not_raise_single_thread_host_above_current(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _clear_thread_env(monkeypatch)
-    fake_torch = _FakeTorch(initial_threads=1)
+    fake_torch = _FakeTorch(initial_threads=1, initial_interop_threads=1)
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
 
     _configure_embedding_cpu_threads()
 
     assert fake_torch.set_calls == []
     assert fake_torch.get_num_threads() == 1
+    assert fake_torch.interop_set_calls == []
+    assert fake_torch.get_num_interop_threads() == 1
+
+
+def test_interop_threads_capped_even_when_omp_set_and_tolerates_runtime_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_thread_env(monkeypatch)
+    monkeypatch.setenv("OMP_NUM_THREADS", "2")
+    fake_torch = _FakeTorch(initial_threads=2, initial_interop_threads=16)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    # First call bounds interop threads to 1 even though OMP_NUM_THREADS=2 is operator-managed.
+    _configure_embedding_cpu_threads()
+    assert fake_torch.set_calls == []
+    assert fake_torch.interop_set_calls == [DEFAULT_EMBEDDING_INTEROP_THREADS]
+    assert fake_torch.get_num_interop_threads() == DEFAULT_EMBEDDING_INTEROP_THREADS
+
+    # Second call is a no-op because interop threads are already at target.
+    _configure_embedding_cpu_threads()
+    assert fake_torch.interop_set_calls == [DEFAULT_EMBEDDING_INTEROP_THREADS]
+
+    # When PyTorch already started parallel work, RuntimeError is swallowed cleanly.
+    locked_torch = _FakeTorch(initial_threads=2, initial_interop_threads=16, interop_locked=True)
+    monkeypatch.setitem(sys.modules, "torch", locked_torch)
+    _configure_embedding_cpu_threads()
+    assert locked_torch.interop_set_calls == [DEFAULT_EMBEDDING_INTEROP_THREADS]
+    assert locked_torch.get_num_interop_threads() == 16
+
+
+@pytest.mark.parametrize(
+    "env_var",
+    ("LIVING_MEMORY_EMBEDDING_INTEROP_THREADS", "TORCH_NUM_INTEROP_THREADS"),
+)
+def test_explicit_interop_thread_override_is_respected(
+    monkeypatch: pytest.MonkeyPatch,
+    env_var: str,
+) -> None:
+    _clear_thread_env(monkeypatch)
+    monkeypatch.setenv(env_var, "3")
+    fake_torch = _FakeTorch(initial_threads=8, initial_interop_threads=16)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    _configure_embedding_cpu_threads()
+
+    assert fake_torch.interop_set_calls == [3]
+    assert fake_torch.get_num_interop_threads() == 3
+
+
+def test_configure_default_cpu_thread_env_seeds_defaults_and_respects_operator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_thread_env(monkeypatch)
+    assert configure_default_cpu_thread_env() == DEFAULT_EMBEDDING_CPU_THREADS
+    for var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+        assert os.environ.get(var) == str(DEFAULT_EMBEDDING_CPU_THREADS)
+
+    # Operator env var prevents seeding defaults.
+    _clear_thread_env(monkeypatch)
+    monkeypatch.setenv("OMP_NUM_THREADS", "6")
+    assert configure_default_cpu_thread_env() is None
+    assert os.environ.get("OMP_NUM_THREADS") == "6"
+    assert "OPENBLAS_NUM_THREADS" not in os.environ
+    assert "MKL_NUM_THREADS" not in os.environ
+
+
+def test_early_import_bounds_openblas_threads_before_numpy() -> None:
+    """Importing living_memory before numpy must keep OpenBLAS worker threads bounded."""
+
+    env = dict(os.environ)
+    for name in _THREAD_ENV_VARS:
+        env.pop(name, None)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "src")
+
+    code = (
+        "import os, sys\n"
+        "def _threads():\n"
+        "    if sys.platform != 'linux':\n"
+        "        return None\n"
+        "    for line in open('/proc/self/status'):\n"
+        "        if line.startswith('Threads:'):\n"
+        "            return int(line.split()[1])\n"
+        "    return None\n"
+        "import living_memory.server\n"
+        "import numpy as np\n"
+        "assert os.environ.get('OPENBLAS_NUM_THREADS') == '2'\n"
+        "assert os.environ.get('OMP_NUM_THREADS') == '2'\n"
+        "assert os.environ.get('MKL_NUM_THREADS') == '2'\n"
+        "t = _threads()\n"
+        "if t is not None:\n"
+        "    assert t <= 4, f'expected bounded threads after living_memory.server + numpy import, got {t}'\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr or completed.stdout
 
 
 @pytest.mark.parametrize(
@@ -334,6 +460,7 @@ def test_real_local_model_bounds_torch_threads_without_future_warning() -> None:
         "import os, sys, warnings\n"
         "from living_memory.embeddings import (\n"
         "    DEFAULT_EMBEDDING_CPU_THREADS,\n"
+        "    DEFAULT_EMBEDDING_INTEROP_THREADS,\n"
         "    LocalEmbeddingModel,\n"
         "    _resolve_local_model_source,\n"
         "    _sentence_transformers_installed,\n"
@@ -349,6 +476,7 @@ def test_real_local_model_bounds_torch_threads_without_future_warning() -> None:
         "import torch\n"
         "assert len(vec) == 384\n"
         "assert torch.get_num_threads() <= DEFAULT_EMBEDDING_CPU_THREADS, torch.get_num_threads()\n"
+        "assert torch.get_num_interop_threads() <= DEFAULT_EMBEDDING_INTEROP_THREADS, torch.get_num_interop_threads()\n"
         "assert os.environ.get('TOKENIZERS_PARALLELISM') == 'false'\n"
         "future_warnings = [w for w in caught if issubclass(w.category, FutureWarning)]\n"
         "assert not future_warnings, [str(w.message) for w in future_warnings]\n"

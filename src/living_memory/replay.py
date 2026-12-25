@@ -893,7 +893,11 @@ def load_live_weights(connection: sqlite3.Connection) -> dict[str, RetrievalWeig
 def load_supersedes_pairs(connection: sqlite3.Connection) -> list[tuple[str, str]]:
     # Metadata-less snapshots cannot identify a historical producer.
     columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(connections)")}
-    predicate = correction_sql() if "metadata" in columns else "type = 'supersedes'"
+    predicate = (
+        f"type != 'related' AND {correction_sql()}"
+        if "metadata" in columns
+        else "type = 'supersedes' AND type != 'related'"
+    )
     rows = connection.execute(f"SELECT source_id, target_id FROM connections WHERE {predicate}")
     return [(str(row["source_id"]), str(row["target_id"])) for row in rows]
 

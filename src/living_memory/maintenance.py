@@ -463,6 +463,43 @@ def migrate_nodes_fts_external_content(
     }
 
 
+def migrate_connections_type_index(
+    store: MemoryStore,
+    *,
+    vacuum_pages: int = DEFAULT_INCREMENTAL_VACUUM_PAGES,
+    max_vacuum_pages: int | None = None,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Audit or migrate ``idx_connections_type`` to a partial index (``WHERE type != 'related'``).
+
+    Dry-run mode is the default and performs zero writes. Apply mode atomically
+    replaces ``idx_connections_type`` with the partial index and cooperatively
+    reclaims freed pages via ``incremental_vacuum`` when ``auto_vacuum = 2``.
+    """
+
+    if not apply:
+        with store.read_snapshot():
+            status = store.connections_index_status()
+            vacuum_status = store.storage_vacuum_status()
+        return {
+            "mode": "dry-run",
+            "applied": False,
+            "migrated": False,
+            "status": status,
+            "vacuum_status": vacuum_status,
+        }
+
+    result = store.migrate_connections_type_index(
+        vacuum_pages=vacuum_pages,
+        max_vacuum_pages=max_vacuum_pages,
+    )
+    return {
+        "mode": "apply",
+        "applied": True,
+        **result,
+    }
+
+
 def vacuum_database(
     store: MemoryStore,
     *,
@@ -569,6 +606,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_compact_consolidation_embeddings(args)
     if args.command == "migrate-fts":
         return _run_migrate_fts(args)
+    if args.command == "migrate-connections-index":
+        return _run_migrate_connections_index(args)
     if args.command == "vacuum":
         return _run_vacuum(args)
     parser.error("missing command")
@@ -712,6 +751,29 @@ def _run_migrate_fts(args: Any) -> int:
         print(f"migrate-fts: {exc}", file=sys.stderr)
         return 2
     payload = {"command": "migrate-fts", **result}
+    print(json.dumps(payload, ensure_ascii=True, sort_keys=True, indent=2))
+    return 0
+
+
+def _run_migrate_connections_index(args: Any) -> int:
+    try:
+        config = _resolve_config(db_path=args.db or args.sqlite_file, config_path=args.config)
+        store = (
+            MemoryStore(config)
+            if args.apply
+            else open_read_only_store(config.db_path, config=config)
+        )
+        with store:
+            result = migrate_connections_type_index(
+                store,
+                vacuum_pages=args.vacuum_pages,
+                max_vacuum_pages=args.max_vacuum_pages,
+                apply=args.apply,
+            )
+    except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        print(f"migrate-connections-index: {exc}", file=sys.stderr)
+        return 2
+    payload = {"command": "migrate-connections-index", **result}
     print(json.dumps(payload, ensure_ascii=True, sort_keys=True, indent=2))
     return 0
 
@@ -939,6 +1001,41 @@ def _build_parser() -> ArgumentParser:
         "--apply",
         action="store_true",
         help="Atomically recreate nodes_fts as external-content FTS5, rebuild, verify integrity-check, and reclaim pages.",
+    )
+
+    migrate_conn_idx = subcommands.add_parser(
+        "migrate-connections-index",
+        help="Audit or migrate idx_connections_type to a partial index (WHERE type != 'related').",
+    )
+    migrate_conn_idx.add_argument(
+        "sqlite_file", nargs="?", help="SQLite database file. Defaults to the configured path."
+    )
+    migrate_conn_idx.add_argument(
+        "--db", dest="db", help="SQLite database file. Overrides the optional positional path."
+    )
+    migrate_conn_idx.add_argument("--config", help="Optional TOML config path.")
+    migrate_conn_idx.add_argument(
+        "--vacuum-pages",
+        type=int,
+        default=DEFAULT_INCREMENTAL_VACUUM_PAGES,
+        help="Maximum freelist pages reclaimed per incremental_vacuum step after migration.",
+    )
+    migrate_conn_idx.add_argument(
+        "--max-vacuum-pages",
+        type=int,
+        default=None,
+        help="Optional overall cap on freelist pages reclaimed after migration.",
+    )
+    migrate_conn_idx_mode = migrate_conn_idx.add_mutually_exclusive_group()
+    migrate_conn_idx_mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Audit idx_connections_type read-only, without writes or rebuild (default).",
+    )
+    migrate_conn_idx_mode.add_argument(
+        "--apply",
+        action="store_true",
+        help="Atomically replace idx_connections_type with a partial index and reclaim freed pages.",
     )
 
     vac = subcommands.add_parser(

@@ -392,7 +392,7 @@ def soft_delete_superseded(store: MemoryStore, *, scope: str | None = None) -> l
 
 
 def _iter_superseded(store: MemoryStore, *, scope: str | None = None) -> Iterator[Node]:
-    clauses = [correction_sql("c"), "target.decayed = 0"]
+    clauses = ["c.type != 'related'", correction_sql("c"), "target.decayed = 0"]
     params: list[str] = []
     if scope is not None:
         clauses.append("target.scope = ?")

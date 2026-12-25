@@ -684,3 +684,47 @@ def test_live_http_access_log_modes_preserve_startup_and_control_2xx_noise(
     else:
         assert "/health?probe=routine" in combined
         assert '"GET /admin/info HTTP/1.1" 401' in combined
+
+
+def test_server_lifespan_bounds_anyio_thread_limiter_and_restores_on_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """FastMCP server lifespan caps anyio's default thread limiter and restores it on shutdown."""
+
+    anyio = pytest.importorskip("anyio")
+    pytest.importorskip("fastmcp")
+    import asyncio
+
+    monkeypatch.setenv("LIVING_MEMORY_EMBEDDING_BACKEND", "hash")
+    monkeypatch.delenv("LM_ANYIO_THREAD_LIMIT", raising=False)
+
+    async def exercise(expected_limit: int) -> tuple[float, float, float, list[int]]:
+        mcp = create_mcp_server(tmp_path / f"limiter-{expected_limit}.sqlite3")
+        before = anyio.to_thread.current_default_thread_limiter().total_tokens
+        async with mcp._lifespan_manager():
+            during = anyio.to_thread.current_default_thread_limiter().total_tokens
+            # Concurrent sync tasks exceeding the limiter still complete cleanly.
+            results = await asyncio.gather(
+                *[anyio.to_thread.run_sync(lambda idx=i: idx * 2) for i in range(expected_limit + 4)]
+            )
+        after = anyio.to_thread.current_default_thread_limiter().total_tokens
+        mcp.memory_store.close()
+        return before, during, after, list(results)
+
+    before, during, after, results = asyncio.run(exercise(server_module.DEFAULT_ANYIO_THREAD_LIMIT))
+    assert during == server_module.DEFAULT_ANYIO_THREAD_LIMIT
+    assert after == before
+    assert results == [i * 2 for i in range(server_module.DEFAULT_ANYIO_THREAD_LIMIT + 4)]
+
+    # Explicit LM_ANYIO_THREAD_LIMIT override is respected.
+    monkeypatch.setenv("LM_ANYIO_THREAD_LIMIT", "4")
+    before_ov, during_ov, after_ov, results_ov = asyncio.run(exercise(4))
+    assert during_ov == 4
+    assert after_ov == before_ov
+    assert results_ov == [i * 2 for i in range(8)]
+
+    # Invalid value warns and falls back to DEFAULT_ANYIO_THREAD_LIMIT.
+    monkeypatch.setenv("LM_ANYIO_THREAD_LIMIT", "0")
+    with caplog.at_level(logging.WARNING, logger="living_memory.server"):
+        assert server_module._resolve_anyio_thread_limit() == server_module.DEFAULT_ANYIO_THREAD_LIMIT
+    assert any("LM_ANYIO_THREAD_LIMIT" in rec.getMessage() for rec in caplog.records)

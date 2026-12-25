@@ -21,12 +21,22 @@ from typing import Any
 DEFAULT_EMBEDDING_MODEL = "paraphrase-multilingual-MiniLM-L12-v2"
 EMBEDDING_DIMENSIONS = 384
 DEFAULT_EMBEDDING_CPU_THREADS = 2
+DEFAULT_EMBEDDING_INTEROP_THREADS = 1
 _EMBEDDING_THREADS_ENV_VAR = "LIVING_MEMORY_EMBEDDING_THREADS"
+_EMBEDDING_INTEROP_THREADS_ENV_VARS = (
+    "LIVING_MEMORY_EMBEDDING_INTEROP_THREADS",
+    "TORCH_NUM_INTEROP_THREADS",
+)
 _OPERATOR_THREAD_ENV_VARS = (
     "OMP_NUM_THREADS",
     "MKL_NUM_THREADS",
     "TORCH_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
+)
+_DEFAULT_THREAD_ENV_VARS = (
+    "OPENBLAS_NUM_THREADS",
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
 )
 
 _LOG = logging.getLogger(__name__)
@@ -784,6 +794,7 @@ def _parse_positive_thread_count(raw: str) -> int | None:
 _MALLOC_TRIM_FN: Any = None
 _MALLOC_TRIM_INITIALIZED = False
 _BLAS_THREADS_CONFIGURED = False
+_APPLIED_DEFAULT_THREAD_ENV: dict[str, str] = {}
 
 
 def trim_process_heap() -> None:
@@ -810,6 +821,14 @@ def trim_process_heap() -> None:
             pass
 
 
+def _has_operator_thread_env() -> bool:
+    for name in _OPERATOR_THREAD_ENV_VARS:
+        value = (os.environ.get(name) or "").strip()
+        if value and _APPLIED_DEFAULT_THREAD_ENV.get(name) != value:
+            return True
+    return False
+
+
 def _resolve_cpu_thread_policy(*, warn_invalid: bool = True) -> tuple[int | None, bool]:
     """Return ``(explicit_threads, operator_managed)`` for CPU thread bounding."""
 
@@ -824,9 +843,75 @@ def _resolve_cpu_thread_policy(*, warn_invalid: bool = True) -> tuple[int | None
                 _EMBEDDING_THREADS_ENV_VAR,
                 raw_override,
             )
-    if any((os.environ.get(name) or "").strip() for name in _OPERATOR_THREAD_ENV_VARS):
+    if _has_operator_thread_env():
         return None, True
     return None, False
+
+
+def configure_default_cpu_thread_env() -> int | None:
+    """Seed BLAS/OpenMP thread-count env defaults before importing NumPy or PyTorch.
+
+    OpenBLAS spawns ``nproc`` worker pthreads at ``import numpy`` time if
+    ``OPENBLAS_NUM_THREADS`` / ``OMP_NUM_THREADS`` are unset; later runtime calls
+    such as ``threadpoolctl`` only lower active concurrency without reaping those
+    pthreads. Setting defaults here before NumPy/PyTorch load avoids both the
+    excess threads and per-thread glibc malloc arenas, while leaving any explicit
+    operator thread variables untouched.
+    """
+
+    explicit, operator_managed = _resolve_cpu_thread_policy(warn_invalid=False)
+    if operator_managed:
+        return None
+    target = explicit if explicit is not None else DEFAULT_EMBEDDING_CPU_THREADS
+    target_str = str(target)
+    for name in _DEFAULT_THREAD_ENV_VARS:
+        if not (os.environ.get(name) or "").strip():
+            os.environ[name] = target_str
+            _APPLIED_DEFAULT_THREAD_ENV[name] = target_str
+    return target
+
+
+def _resolve_interop_thread_override(*, warn_invalid: bool = True) -> int | None:
+    for env_var in _EMBEDDING_INTEROP_THREADS_ENV_VARS:
+        raw = os.environ.get(env_var)
+        if raw is None or not raw.strip():
+            continue
+        requested = _parse_positive_thread_count(raw.strip())
+        if requested is not None:
+            return requested
+        if warn_invalid:
+            _LOG.warning(
+                "ignoring invalid %s=%r; applying default inter-op thread bound (%d)",
+                env_var,
+                raw,
+                DEFAULT_EMBEDDING_INTEROP_THREADS,
+            )
+        return None
+    return None
+
+
+def _configure_torch_interop_threads(torch: Any, *, warn_invalid: bool = True) -> None:
+    """Bound PyTorch inter-op parallelism (which ignores OMP_NUM_THREADS)."""
+
+    set_interop = getattr(torch, "set_num_interop_threads", None)
+    if not callable(set_interop):
+        return
+    get_interop = getattr(torch, "get_num_interop_threads", None)
+    current = int(get_interop()) if callable(get_interop) else None
+    requested = _resolve_interop_thread_override(warn_invalid=warn_invalid)
+    if requested is not None:
+        target = requested
+    elif current is not None:
+        target = min(current, DEFAULT_EMBEDDING_INTEROP_THREADS)
+    else:
+        target = DEFAULT_EMBEDDING_INTEROP_THREADS
+    if target > 0 and (current is None or target != current):
+        try:
+            set_interop(target)
+        except RuntimeError:
+            # PyTorch forbids changing inter-op threads once already configured
+            # or after parallel work has started; treat as a benign no-op.
+            pass
 
 
 def _configure_blas_cpu_threads(
@@ -866,15 +951,17 @@ def _configure_blas_cpu_threads(
 
 
 def _configure_embedding_cpu_threads() -> None:
-    """Bound PyTorch and BLAS intra-op CPU threads before loading a local encoder.
+    """Bound PyTorch intra-op/inter-op and BLAS CPU threads before loading a local encoder.
 
     Respects explicit ``LIVING_MEMORY_EMBEDDING_THREADS`` or operator OpenMP/BLAS
-    thread variables; otherwise caps defaults to ``DEFAULT_EMBEDDING_CPU_THREADS``
-    to avoid spin-barrier convoying on small MiniLM and vector matmuls under
-    concurrent workloads.
+    thread variables for intra-op threads and ``LIVING_MEMORY_EMBEDDING_INTEROP_THREADS`` /
+    ``TORCH_NUM_INTEROP_THREADS`` for PyTorch inter-op threads; otherwise caps
+    defaults to ``DEFAULT_EMBEDDING_CPU_THREADS`` (2) and
+    ``DEFAULT_EMBEDDING_INTEROP_THREADS`` (1).
     """
 
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+    configure_default_cpu_thread_env()
 
     torch = sys.modules.get("torch")
     if torch is None:
@@ -885,6 +972,8 @@ def _configure_embedding_cpu_threads() -> None:
         except ImportError:
             return
         torch = imported_torch
+
+    _configure_torch_interop_threads(torch, warn_invalid=True)
 
     requested, operator_managed = _resolve_cpu_thread_policy(warn_invalid=True)
     if requested is not None:

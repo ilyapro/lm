@@ -3098,6 +3098,8 @@ class MemoryStore:
             self._validate_connection_type(relation_type)
             clauses.append("type = ?")
             params.append(relation_type)
+            if relation_type != "related":
+                clauses.append("type != 'related'")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = self._conn.execute(
             f"SELECT *, {checked_weight_sql()} AS checked_weight FROM connections {where} ORDER BY checked_weight DESC, created_at DESC",
@@ -8383,12 +8385,34 @@ class MemoryStore:
         with self.transaction(immediate=True):
             self._rebuild_nodes_fts_external_content()
 
+        vacuum = self._reclaim_freelist_pages(
+            vacuum_pages=step_pages,
+            max_vacuum_pages=remaining,
+        )
+        after = self.nodes_fts_status()
+        return {
+            "migrated": True,
+            "integrity_checked": True,
+            "before": before,
+            "after": after,
+            "vacuum": vacuum,
+        }
+
+    def _reclaim_freelist_pages(
+        self,
+        *,
+        vacuum_pages: int,
+        max_vacuum_pages: int | None,
+    ) -> dict[str, Any]:
+        """Cooperatively reclaim freelist pages via incremental_vacuum when enabled."""
+
         freed_total = 0
         vacuum_batches = 0
+        remaining = max_vacuum_pages
         vac_status = self.storage_vacuum_status()
         if vac_status["auto_vacuum"] == 2 and vac_status["freelist_count"] > 0:
             while True:
-                chunk_pages = step_pages if remaining is None else min(step_pages, remaining)
+                chunk_pages = vacuum_pages if remaining is None else min(vacuum_pages, remaining)
                 if chunk_pages < 1:
                     break
                 step = self.incremental_vacuum(pages=chunk_pages)
@@ -8404,19 +8428,121 @@ class MemoryStore:
                 if step["freelist_after"] <= 0:
                     break
             vac_status = self.storage_vacuum_status()
+        return {
+            "freed_pages": freed_total,
+            "freed_bytes": freed_total * vac_status["page_size"],
+            "batches": vacuum_batches,
+            "status": vac_status,
+        }
 
-        after = self.nodes_fts_status()
+    def connections_index_status(self) -> dict[str, Any]:
+        """Read-only inspection of ``idx_connections_type`` schema and row distribution."""
+
+        row = self._conn.execute(
+            """
+            SELECT sql
+            FROM sqlite_master
+            WHERE type = 'index' AND tbl_name = 'connections' AND name = 'idx_connections_type'
+            """
+        ).fetchone()
+        index_sql = str(row["sql"]) if row is not None and row["sql"] is not None else None
+        counts_row = self._conn.execute(
+            """
+            SELECT COUNT(*) AS total,
+                   SUM(CASE WHEN type = 'related' THEN 1 ELSE 0 END) AS related_count
+            FROM connections
+            """
+        ).fetchone()
+        total = int(counts_row["total"] or 0) if counts_row is not None else 0
+        related = int(counts_row["related_count"] or 0) if counts_row is not None else 0
+        non_related = total - related
+
+        if index_sql is None:
+            mode = "missing"
+        else:
+            norm = " ".join(index_sql.lower().split())
+            norm_compact = (
+                norm.replace(" != ", "!=")
+                .replace(" <> ", "<>")
+                .replace(", ", ",")
+            )
+            has_expected_cols = "(type,source_id,target_id)" in norm_compact
+            is_partial = (
+                has_expected_cols
+                and " where " in f" {norm} "
+                and ("type!='related'" in norm_compact or "type<>'related'" in norm_compact)
+            )
+            mode = "partial" if is_partial else "legacy-full"
+
+        return {
+            "index_name": "idx_connections_type",
+            "mode": mode,
+            "needs_migration": mode != "partial",
+            "index_sql": index_sql,
+            "total_connections": total,
+            "related_connections": related,
+            "non_related_connections": non_related,
+        }
+
+    def migrate_connections_type_index(
+        self,
+        *,
+        vacuum_pages: int = DEFAULT_INCREMENTAL_VACUUM_PAGES,
+        max_vacuum_pages: int | None = None,
+    ) -> dict[str, Any]:
+        """Convert ``idx_connections_type`` to a partial index excluding ``type = 'related'``.
+
+        Idempotent: when ``idx_connections_type`` is already partial, performs zero
+        writes. Otherwise atomically drops and recreates ``idx_connections_type``
+        with ``WHERE type != 'related'`` and cooperatively reclaims freed pages via
+        ``incremental_vacuum`` when ``auto_vacuum = 2``.
+        """
+
+        if self._conn.in_transaction:
+            raise RuntimeError(
+                "cannot migrate idx_connections_type inside an active transaction"
+            )
+        step_pages = int(vacuum_pages)
+        if step_pages < 1:
+            raise ValueError("vacuum_pages must be positive")
+        remaining = None if max_vacuum_pages is None else int(max_vacuum_pages)
+        if remaining is not None and remaining < 1:
+            raise ValueError("max_vacuum_pages must be positive")
+
+        before = self.connections_index_status()
+        if not before["needs_migration"]:
+            return {
+                "migrated": False,
+                "before": before,
+                "after": before,
+                "vacuum": {
+                    "freed_pages": 0,
+                    "freed_bytes": 0,
+                    "batches": 0,
+                    "status": self.storage_vacuum_status(),
+                },
+            }
+
+        with self.transaction(immediate=True):
+            self._conn.execute("DROP INDEX IF EXISTS idx_connections_type")
+            self._conn.execute(
+                """
+                CREATE INDEX idx_connections_type
+                    ON connections(type, source_id, target_id)
+                    WHERE type != 'related'
+                """
+            )
+
+        vacuum = self._reclaim_freelist_pages(
+            vacuum_pages=step_pages,
+            max_vacuum_pages=remaining,
+        )
+        after = self.connections_index_status()
         return {
             "migrated": True,
-            "integrity_checked": True,
             "before": before,
             "after": after,
-            "vacuum": {
-                "freed_pages": freed_total,
-                "freed_bytes": freed_total * vac_status["page_size"],
-                "batches": vacuum_batches,
-                "status": vac_status,
-            },
+            "vacuum": vacuum,
         }
 
     # ------------------------------------------------------------------
@@ -9839,9 +9965,13 @@ class MemoryStore:
                 CREATE INDEX IF NOT EXISTS idx_connections_target_weight
                     ON connections(target_id, weight DESC, created_at DESC);
 
-                -- Covering index for type-wide graph readers.
+                -- Partial covering index for non-'related' type-wide graph
+                -- readers (supersedes, contradicts, caused, requires). Skipping
+                -- the dominant 'related' rows saves ~98% of index pages while
+                -- letting type-wide 'related' scans run sequentially.
                 CREATE INDEX IF NOT EXISTS idx_connections_type
-                    ON connections(type, source_id, target_id);
+                    ON connections(type, source_id, target_id)
+                    WHERE type != 'related';
 
                 -- Write-path typed-edge derivation (edge_derivation.py):
                 -- bounded candidate lookups on memory_remember. The commit

@@ -12,6 +12,7 @@ from urllib.parse import quote
 import sqlite3
 import time
 
+from living_memory.embeddings import trim_process_heap
 from living_memory.relations import register_file_evidence
 from living_memory.config import MemoryConfig
 from living_memory.models import Node, RecallEvent, RetrievalWeights
@@ -226,6 +227,8 @@ def hot_recall_latency(
     samples_ms = [run_once() for _ in range(sample_count)]
     recall_service.last_residual = []
     recall_service.last_query_relevance = None
+    del recall_service
+    trim_process_heap()
     return {
         "query": query,
         "scope": scope or "all",
@@ -357,6 +360,9 @@ class ReadOnlyAuditStore(MemoryStore):
         raise RuntimeError("health audit store is read-only")
 
     def migrate_nodes_fts_external_content(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("health audit store is read-only")
+
+    def migrate_connections_type_index(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         raise RuntimeError("health audit store is read-only")
 
     def purge_decayed_connections(self, *args: Any, **kwargs: Any) -> int:

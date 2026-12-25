@@ -19,8 +19,17 @@ if _DEPS_DIR.exists():
     if _deps not in sys.path:
         sys.path.insert(0, _deps)
 
+from living_memory.embeddings import (
+    LocalEmbeddingModel,
+    configure_default_cpu_thread_env,
+    cosine_similarity,
+)
+
+# Seed BLAS/OpenMP thread defaults strictly before importing retrieval/numpy so
+# OpenBLAS never spawns nproc worker pthreads at shared-library load time.
+configure_default_cpu_thread_env()
+
 from living_memory.config import MemoryConfig, RetrievalWeightConfig, load_config
-from living_memory.embeddings import LocalEmbeddingModel, cosine_similarity
 from living_memory.feedback import (
     FeedbackService,
     ImplicitRecallFeedback,
