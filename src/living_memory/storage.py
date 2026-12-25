@@ -2629,6 +2629,12 @@ class MemoryStore:
         if row is None:
             raise RuntimeError("node insert returned no row")
         new_id = str(row["id"])
+        if pre_meta_rev is not None:
+            post_meta_rev = self._read_active_node_meta_revision()
+            if post_meta_rev == pre_meta_rev + 1:
+                self._stage_active_meta_delta(
+                    ("insert", pre_meta_rev, post_meta_rev, int(row["rowid"]), new_id, scope, confidence, usefulness_score)
+                )
 
         # A supplied vector makes content searchable now. Only content_vector
         # can supply a single chunk; representatives require content encoding.
@@ -2638,13 +2644,7 @@ class MemoryStore:
         elif vector:
             self._write_node_chunks(new_id, content, fingerprint, content_vector)
 
-        retired = self._retire_exact_copy_peers(candidate)
-        if pre_meta_rev is not None and not retired:
-            post_meta_rev = self._read_active_node_meta_revision()
-            if post_meta_rev == pre_meta_rev + 1:
-                self._stage_active_meta_delta(
-                    ("insert", pre_meta_rev, post_meta_rev, int(row["rowid"]), new_id, scope, confidence, usefulness_score)
-                )
+        self._retire_exact_copy_peers(candidate)
         return _node_from_row(row)
 
     def append_trace(
