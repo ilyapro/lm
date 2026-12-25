@@ -1820,7 +1820,7 @@ class MemoryStore:
     """
 
     _owns_read_snapshot = False
-    _snapshot_cache_state: tuple[int, int] | None = None
+    _snapshot_cache_state: tuple[int, int, int] | None = None
     _anchor_delta_frames: list[list[AnchorCorpusDelta]] | None = None
     _anchor_delta_ring: deque[AnchorCorpusDelta] | None = None
     _connection_weight_indexes_cache: tuple[int, bool] | None = None
@@ -1923,12 +1923,10 @@ class MemoryStore:
             return
         with self.transaction():
             self._owns_read_snapshot = True
-            self._snapshot_cache_state = None
             try:
                 yield
             finally:
                 self._chunk_columns_snapshot = None
-                self._snapshot_cache_state = None
                 self._owns_read_snapshot = False
 
     @contextmanager
@@ -2574,9 +2572,10 @@ class MemoryStore:
         if not self.cacheable_read:
             return None
         tc = self._conn.total_changes
+        snap_serial = getattr(self, "_savepoint_serial", 0)
         if self._owns_read_snapshot and self._snapshot_cache_state is not None:
-            if self._snapshot_cache_state[1] == tc:
-                return self._snapshot_cache_state
+            if self._snapshot_cache_state[0] == snap_serial and self._snapshot_cache_state[2] == tc:
+                return (self._snapshot_cache_state[1], tc)
         cursor = self._conn.cursor()
         cursor.row_factory = None
         try:
@@ -2593,7 +2592,7 @@ class MemoryStore:
                 or self._schema_dedup_cache_state == state
             ):
                 if self._owns_read_snapshot:
-                    self._snapshot_cache_state = state
+                    self._snapshot_cache_state = (snap_serial, data_version, tc)
                 return state
             # Read-only WAL snapshots without a shared -shm file advance data_version on
             # every statement; skip caching there rather than rebuilding on every query.
@@ -2601,7 +2600,7 @@ class MemoryStore:
                 self._clear_read_caches()
                 return None
             if self._owns_read_snapshot:
-                self._snapshot_cache_state = state
+                self._snapshot_cache_state = (snap_serial, data_version, tc)
             return state
         finally:
             cursor.close()
@@ -2864,7 +2863,7 @@ class MemoryStore:
             return
         new_state = (dv, self._conn.total_changes)
         if self._owns_read_snapshot:
-            self._snapshot_cache_state = new_state
+            self._snapshot_cache_state = (getattr(self, "_savepoint_serial", 0), dv, new_state[1])
         if meta is not None and self._active_node_meta is meta:
             self._active_node_meta_state = new_state
         if sup is not None and self._supersedes_index is sup:
