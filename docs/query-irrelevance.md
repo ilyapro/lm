@@ -179,8 +179,7 @@ the share above 0.9 under the 30% line (P3). Combining it with
 strength. Candidates that meet the line: **fc080_mw1** (the mildest, median
 m 0.77), fc070, and fc075_mw1. These are strength numbers only. Whether a
 stronger demotion improves the delivered list (and what replaces the demoted
-node) is for the live-path replay of the measurement sibling
-(`artifacts/recall-precision/`), which makes the final choice. alt was not
+node) is for the live-path replay measurement, which makes the final choice. alt was not
 censused here: its snapshot is taken by the replay harness sibling and stored
 on sfx. Run the same script on it with `--host alt` (the earlier measurement
 put 91% of alt cases above 0.9).

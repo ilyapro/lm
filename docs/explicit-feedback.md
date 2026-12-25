@@ -312,5 +312,4 @@ is configuration drift. See `docs/deployment.md` for its invocation.
 The two new tables and the index are created by the first open after a
 restart. That is an additive migration, which makes it an operator decision.
 No existing DDL string changes, and `schema_version` stays 8. Rollback is
-the old code: the new tables are ignored. The AE contract assessment is in
-`artifacts/explicit-feedback/core/ae-contract-check.md`.
+the old code: the new tables are ignored.

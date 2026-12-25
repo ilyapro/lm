@@ -304,14 +304,11 @@ replace global consumption assumptions; bootstrap needs no map-history read.
 The usefulness floor and corpus ranking are independent of current-work
 curtailment.
 
-Relevant evidence and tools:
+Relevant measurement tools:
 
-| Artifact or tool | Purpose |
+| Tool | Purpose |
 | --- | --- |
-| `artifacts/recall-map/prereg.json` | Sealed consumption, organic-baseline and positional measurement protocol |
-| `artifacts/recall-map/baseline.json` | Measurements tied to their recorded `as_of` and plan hash |
 | `scripts/recall_map_effect.py` | Read-only aggregate measurement with mandatory `--as-of` and privacy checks |
-| `artifacts/recall-map/latency-before-after.json` | Recorded latency measurements and their configuration |
 | `scripts/recall_map_latency_bench.py` | Snapshot replay for map-stage latency |
 
 The effect protocol separates query-anchor labels because a later matching
