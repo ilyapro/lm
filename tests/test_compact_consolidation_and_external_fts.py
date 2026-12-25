@@ -264,6 +264,7 @@ def test_compact_consolidation_embeddings_cli_and_readonly_safety(
     assert applied["repacked_float32"] == 5
     assert applied["affected_count"] == 6
     assert applied["batches"] >= 3
+    assert applied["vacuum"]["freed_pages"] >= 3
 
     # Verify DB state: single-chunk row deleted, multi-chunk rows repacked to float32, vectors preserved.
     with MemoryStore(db_path) as store:

@@ -10705,16 +10705,17 @@ class MemoryStore:
             ]
 
         remaining = batch_limit - len(redundant_ids)
-        legacy_rows: list[tuple[str, int, bytes]] = []
+        legacy_ids: list[str] = []
         if remaining > 0:
             redundant_set = set(redundant_ids)
             fetch_limit = remaining + len(redundant_set)
             for row in self._conn.execute(
                 f"""
-                SELECT node_id, dimensions, embedding
+                SELECT node_id
                 FROM {CONSOLIDATION_EMBEDDING_TABLE}
                 WHERE dimensions > 0
                   AND length(embedding) = dimensions * {_CONSOLIDATION_EMBEDDING_LEGACY_ITEMSIZE}
+                ORDER BY rowid
                 LIMIT ?
                 """,
                 (fetch_limit,),
@@ -10722,23 +10723,12 @@ class MemoryStore:
                 node_id = str(row["node_id"])
                 if node_id in redundant_set:
                     continue
-                legacy_rows.append((node_id, int(row["dimensions"]), bytes(row["embedding"])))
-                if len(legacy_rows) >= remaining:
+                legacy_ids.append(node_id)
+                if len(legacy_ids) >= remaining:
                     break
 
-        if not redundant_ids and not legacy_rows:
+        if not redundant_ids and not legacy_ids:
             return {"deleted_redundant": 0, "repacked_float32": 0}
-
-        repack_updates: list[tuple[bytes, str, int, int]] = []
-        for node_id, dims, raw in legacy_rows:
-            expected_len = dims * _CONSOLIDATION_EMBEDDING_LEGACY_ITEMSIZE
-            if len(raw) != expected_len:
-                continue
-            values = array("d")
-            values.frombytes(raw)
-            if sys.byteorder != "little":  # pragma: no cover - little-endian CI
-                values.byteswap()
-            repack_updates.append((pack_chunk_embedding(values), node_id, dims, expected_len))
 
         deleted_redundant = 0
         repacked_float32 = 0
@@ -10757,18 +10747,67 @@ class MemoryStore:
                         batch,
                     )
                     deleted_redundant += int(cur.rowcount or 0)
-            for packed, node_id, dims, expected_len in repack_updates:
-                cur = self._conn.execute(
-                    f"""
-                    UPDATE {CONSOLIDATION_EMBEDDING_TABLE}
-                    SET embedding = ?
-                    WHERE node_id = ?
-                      AND dimensions = ?
-                      AND length(embedding) = ?
-                    """,
-                    (packed, node_id, dims, expected_len),
-                )
-                repacked_float32 += int(cur.rowcount or 0)
+            if legacy_ids:
+                # Repack via atomic DELETE + INSERT in rowid order rather than
+                # in-place UPDATE: shrinking 3072 B cells to 1536 B in place
+                # leaves 1 row per 4 KB B-tree leaf page (0 pages freed), whereas
+                # DELETE + INSERT packs 2 rows/page and releases ~50% of leaf
+                # pages immediately to the freelist for incremental_vacuum.
+                for start in range(0, len(legacy_ids), 500):
+                    batch = legacy_ids[start : start + 500]
+                    placeholders = ",".join("?" for _ in batch)
+                    current_rows = self._conn.execute(
+                        f"""
+                        SELECT node_id, content_fingerprint, encoder, dimensions, embedding, created_at
+                        FROM {CONSOLIDATION_EMBEDDING_TABLE}
+                        WHERE node_id IN ({placeholders})
+                          AND dimensions > 0
+                          AND length(embedding) = dimensions * {_CONSOLIDATION_EMBEDDING_LEGACY_ITEMSIZE}
+                        ORDER BY rowid
+                        """,
+                        batch,
+                    ).fetchall()
+                    if not current_rows:
+                        continue
+                    repacked_rows: list[tuple[str, str, str, int, bytes, str]] = []
+                    repack_ids: list[str] = []
+                    for row in current_rows:
+                        dims = int(row["dimensions"])
+                        raw = bytes(row["embedding"])
+                        if len(raw) != dims * _CONSOLIDATION_EMBEDDING_LEGACY_ITEMSIZE:
+                            continue
+                        values = array("d")
+                        values.frombytes(raw)
+                        if sys.byteorder != "little":  # pragma: no cover - little-endian CI
+                            values.byteswap()
+                        node_id = str(row["node_id"])
+                        repack_ids.append(node_id)
+                        repacked_rows.append(
+                            (
+                                node_id,
+                                str(row["content_fingerprint"]),
+                                str(row["encoder"]),
+                                dims,
+                                pack_chunk_embedding(values),
+                                str(row["created_at"]),
+                            )
+                        )
+                    if not repacked_rows:
+                        continue
+                    del_placeholders = ",".join("?" for _ in repack_ids)
+                    self._conn.execute(
+                        f"DELETE FROM {CONSOLIDATION_EMBEDDING_TABLE} WHERE node_id IN ({del_placeholders})",
+                        repack_ids,
+                    )
+                    self._conn.executemany(
+                        f"""
+                        INSERT INTO {CONSOLIDATION_EMBEDDING_TABLE}
+                            (node_id, content_fingerprint, encoder, dimensions, embedding, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        repacked_rows,
+                    )
+                    repacked_float32 += len(repacked_rows)
 
         return {
             "deleted_redundant": deleted_redundant,
