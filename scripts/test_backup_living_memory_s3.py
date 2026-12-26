@@ -72,10 +72,10 @@ class RawConnection:
         assert "Authorization" in headers
         parsed = urlsplit(uri)
         params = parse_qs(parsed.query, keep_blank_values=True)
-        operation = "head" if method == "HEAD" else next(iter(params))
-        assert method == ("HEAD" if operation == "head" else "GET")
+        operation = next(iter(params))
+        assert method == "GET"
         assert not body
-        assert operation in {"versioning", "acl", "policy", "head", "location"}
+        assert operation in {"versioning", "acl", "policy", "location"}
         path = unquote(parsed.path).rstrip("/")
         # Redirects can switch virtual-host requests to path-style routing.
         bucket_path = "/lm-private-backup-sfx"
@@ -97,9 +97,6 @@ class RawConnection:
             if target in self.fake.public:
                 grants.append(("foreign-id", "foreign", "READ"))
             self.response = raw_acl(grants)
-        elif operation == "head":
-            payload = self.fake.objects[target]
-            self.response = RawResponse(headers={"content-length": str(len(payload)), "etag": f'"{hashlib.md5(payload).hexdigest()}"'})
         elif operation == "location":
             self.response = RawResponse(data=f'<LocationConstraint xmlns="{NAMESPACE}">fixture-1</LocationConstraint>'.encode())
 
@@ -295,9 +292,10 @@ def test_success_command(backup):
         if operation == "del" and args == [STAGING]:
             assert backup.status()["result"] == "verified"
             assert backup.status()["last_success"]
-            assert backup.old in backup.objects.values()
         if (backup.state / "status.json").exists():
             assert backup.status().get("cleanup") != "complete"
+        assert not (operation == "info" and args[0] == FINAL and backup.objects[FINAL] == backup.old)
+        assert not (operation == "get" and args[0] == FINAL and backup.objects[FINAL] == backup.old)
 
     backup.hook = committed_before_cleanup
     assert backup.invoke() == 0
@@ -307,22 +305,14 @@ def test_success_command(backup):
     assert backup.status()["result"] == "verified"
     assert backup.status()["cleanup"] == "complete"
     assert backup.status()["transaction"] is None
-    # One initial admission read, one cleanup read; never a consumer post-success query.
     assert sum(op == "multipart" for op, _ in backup.calls) == 2
     assert sum(op == "get" and args[0] == FINAL for op, args in backup.calls) == 1
     assert sum(op == "put" for op, _ in backup.calls) == 1
+    assert sum(op == "cp" for op, _ in backup.calls) == 1
     assert (backup.state / "status.json").stat().st_mode & 0o077 == 0
-    # Bucket: versioning/ACL/policy. Content comparison: two HEADs. Every
-    # download verification still gets its own ACL/policy; no display reads.
-    assert Counter(op for op, _ in backup.raw_calls) == {
-        "versioning": 1, "acl": 6, "policy": 6, "head": 2,
-    }
-    safety = next(target for op, target in backup.raw_calls if "/.previous-" in target)
     assert Counter(backup.raw_calls) == {
-        ("versioning", BUCKET): 1, ("acl", BUCKET): 1, ("policy", BUCKET): 6,
-        ("acl", FINAL): 2, ("head", FINAL): 1,
-        ("acl", safety): 2, ("head", safety): 1,
-        ("acl", STAGING): 1,
+        ("versioning", BUCKET): 1, ("acl", BUCKET): 1, ("policy", BUCKET): 3,
+        ("acl", FINAL): 1, ("acl", STAGING): 1,
     }
 
 
@@ -338,7 +328,6 @@ def test_late_multipart_timeout_keeps_verified_result(backup):
     assert status["result"] == "verified"
     assert status["last_success"]
     assert status["cleanup"] == "unverified"
-    assert backup.old in backup.objects.values()
 
 
 @pytest.mark.parametrize("operation", ["info", "ls", "multipart", "get"])
@@ -458,14 +447,12 @@ def test_error_before_replacement_preserves_old_bytes(backup):
 
 
 @pytest.mark.parametrize("failure", ["corrupt", "timeout", "acl"])
-def test_final_verification_failure_restores_previous(backup, failure):
+def test_final_verification_failure_retries_staging_without_reading_old(backup, failure):
     previous = seed_success(backup)
     failed = False
 
     def fail_new_final(operation, args):
         nonlocal failed
-        if failed and operation == "cp" and args[-1] == FINAL:
-            backup.public.discard(FINAL)
         if (failure == "timeout" and operation == "get" and args[0] == FINAL
                 and backup.objects[FINAL] != backup.old):
             failed = True
@@ -481,57 +468,28 @@ def test_final_verification_failure_restores_previous(backup, failure):
     backup.hook = fail_new_final
     assert backup.invoke() == 1
     assert failed
-    assert backup.objects == {FINAL: backup.old}
+    assert STAGING in backup.objects
     status = backup.status()
-    assert status["rollback"] == "verified"
     assert status["result"] == "failed"
+    assert status["transaction"]["phase"] == "replaced"
     assert status["last_success"] == previous["last_success"]
     assert status["sha256"] == previous["sha256"]
     assert "FAKE SECRET" not in json.dumps(status)
-    assert sum(op == "cp" and args[-1] == FINAL for op, args in backup.calls) == 2
-
-
-@pytest.mark.parametrize("failure", ["mutation_timeout", "verification"])
-def test_rollback_failure_retains_safety_and_blocks_restart(backup, failure):
-    restoring = False
-
-    def fail_restore(operation, args):
-        nonlocal restoring
-        if operation == "get" and args[0] == FINAL:
-            if restoring:
-                Path(args[1]).write_bytes(b"bad restored download")
-                return subprocess.CompletedProcess([], 0, "", "")
-            backup.objects[FINAL] = b"bad new FINAL"
-        if operation == "cp" and args[-1] == FINAL and args[0] != STAGING:
-            restoring = True
-            if failure == "mutation_timeout":
-                raise subprocess.TimeoutExpired("fake restore", 120)
-
-    backup.hook = fail_restore
-    assert backup.invoke() == (3 if failure == "mutation_timeout" else 1)
-    status = backup.status()
-    safety = status["transaction"]["safety"]
-    assert backup.objects[safety] == backup.old
-    assert STAGING in backup.objects
-    assert status["rollback"] == ("unknown" if failure == "mutation_timeout" else "failed")
     assert not any(op == "del" for op, _ in backup.calls)
-    saved = dict(backup.objects)
-    calls = list(backup.calls)
-    assert backup.invoke() == 3
-    assert backup.objects == saved
-    assert all(op in {"info", "ls", "multipart", "get"} for op, _ in backup.calls[len(calls):])
-    assert backup.status()["recovery_error"]
+    backup.public.discard(FINAL)
+    backup.hook = lambda *args: None
+    assert backup.invoke() == 0
+    backup.fresh_bytes()
+    assert set(backup.objects) == {FINAL}
 
 
-@pytest.mark.parametrize("operation", ["safety", "upload", "replace"])
+@pytest.mark.parametrize("operation", ["upload", "replace"])
 @pytest.mark.parametrize("applied", [False, True])
 def test_unknown_mutations_are_reconciled_before_continuing(backup, operation, applied):
     def lost_response(verb, args):
-        matched = ((operation == "safety" and verb == "cp" and args[0] == FINAL)
-                   or (operation == "upload" and verb == "put")
+        matched = ((operation == "upload" and verb == "put")
                    or (operation == "replace" and verb == "cp" and args[0] == STAGING))
         if matched:
-            # Durable intent exists before even a lost response can apply the effect.
             assert backup.status()["transaction"]["pending"]["operation"] == verb
             if applied:
                 backup.objects[args[-1]] = Path(args[0]).read_bytes() if verb == "put" else backup.objects[args[0]]
@@ -539,10 +497,7 @@ def test_unknown_mutations_are_reconciled_before_continuing(backup, operation, a
 
     backup.hook = lost_response
     assert backup.invoke() == 3
-    safety = backup.status()["transaction"]["safety"]
     assert backup.status()["result"] == "unknown"
-    if operation != "safety" or applied:
-        assert backup.objects[safety] == backup.old
     backup.hook = lambda *args: None
     backup.calls.clear()
     assert backup.invoke() == 0
@@ -551,20 +506,14 @@ def test_unknown_mutations_are_reconciled_before_continuing(backup, operation, a
     assert backup.status()["transaction"] is None
     mutations = [op for op, _ in backup.calls if op in {"put", "cp", "del", "abortmp"}]
     assert backup.calls[0][0] == "info"
-    assert "get" in [op for op, _ in backup.calls[:next(
-        i for i, (op, _) in enumerate(backup.calls) if op in mutations)]]
-    if operation == "replace" or (operation == "upload" and applied):
-        assert "put" not in mutations
-    else:
-        assert mutations.count("put") == 1
-    if operation == "replace" and applied:
-        assert "cp" not in mutations
+    assert "get" in [op for op, _ in backup.calls]
+    assert mutations.count("put") == (0 if operation == "replace" or applied else 1)
+    assert mutations.count("cp") == 1
 
 
-@pytest.mark.parametrize("target", ["staging", "safety"])
-def test_unknown_cleanup_preserves_success_and_does_not_repeat_delete(backup, target):
+def test_unknown_cleanup_preserves_success_and_does_not_repeat_delete(backup):
     def delete_then_timeout(operation, args):
-        if operation == "del" and (args[0] == STAGING) == (target == "staging"):
+        if operation == "del" and args[0] == STAGING:
             backup.objects.pop(args[0])
             raise subprocess.TimeoutExpired("fake delete", 120)
 
@@ -575,13 +524,10 @@ def test_unknown_cleanup_preserves_success_and_does_not_repeat_delete(backup, ta
     assert status["result"] == "verified"
     assert status["cleanup"] == "unknown"
     assert status["last_error"] is None
-    if target == "staging":
-        assert backup.objects[status["transaction"]["safety"]] == backup.old
     backup.hook = lambda *args: None
     backup.calls.clear()
     assert backup.invoke() == 0
-    deleted = STAGING if target == "staging" else status["transaction"]["safety"]
-    assert not any(op == "del" and args[0] == deleted for op, args in backup.calls)
+    assert not any(op == "del" and args[0] == STAGING for op, args in backup.calls)
     assert not any(op in {"put", "cp", "get"} for op, _ in backup.calls)
     assert set(backup.objects) == {FINAL}
     assert backup.status()["last_success"] == status["last_success"]
@@ -602,7 +548,7 @@ def interrupted_upload(backup, *, complete=False):
     backup.calls.clear()
 
 
-@pytest.mark.parametrize("mode", ["replacement", "recovery", "rollback"])
+@pytest.mark.parametrize("mode", ["replacement", "recovery"])
 def test_only_active_payloads_remain_between_transfers(backup, tmp_path, mode):
     previous = tmp_path / "previous.sqlite3"
     for path in (backup.database, previous):
@@ -616,50 +562,11 @@ def test_only_active_payloads_remain_between_transfers(backup, tmp_path, mode):
         if operation not in {"get", "put", "cp", "del"}:
             return
         files = [p.name for p in backup.state.glob("*-*/*") if p.is_file()]
-        needs_upload = (operation == "put" or (operation == "cp" and args[0] == FINAL)
-                        or (operation == "get" and Path(args[-1]).name == "previous.sqlite3.gz"))
-        assert files == (["snapshot.sqlite3.gz"] if needs_upload else [])
-        if mode == "rollback" and operation == "get" and Path(args[-1]).name == "final.sqlite3.gz":
-            Path(args[-1]).write_bytes(b"damaged download")
-            return subprocess.CompletedProcess([], 0, "", "")
+        assert files == (["snapshot.sqlite3.gz"] if operation == "put" else [])
 
     backup.hook = inspect
-    if mode == "rollback":
-        assert backup.invoke() == 1
-        assert backup.objects == {FINAL: backup.old}
-        assert backup.status()["rollback"] == "verified"
-    else:
-        assert backup.invoke() == 0
-        backup.fresh_bytes()
-
-
-@pytest.mark.parametrize("name", ["current", "retained"])
-def test_recovery_metadata_md5_uses_received_archive(backup, name):
-    def lost_copy(operation, args):
-        if operation == "cp":
-            backup.objects[args[-1]] = backup.objects[args[0]]
-            raise subprocess.TimeoutExpired("fixture safety copy", 120)
-
-    backup.hook = lost_copy
-    assert backup.invoke() == 3
-    transaction = backup.status()["transaction"]
-    assert set(transaction["previous"]) == {"File size", "MD5 sum"}
-    copies = dict(backup.objects)
-    backup.calls.clear()
-
-    def altered_header(operation, args):
-        if operation == "get" and Path(args[-1]).name == f"{name}.sqlite3.gz":
-            payload = bytearray(backup.objects[args[0]])
-            payload[4] ^= 1  # Different gzip mtime, identical size and SQLite bytes.
-            Path(args[-1]).write_bytes(payload)
-            return subprocess.CompletedProcess([], 0, "", "")
-
-    backup.hook = altered_header
-    assert backup.invoke() == 3
-    assert backup.objects == copies
-    assert backup.status()["result"] == "unknown"
-    assert backup.status()["transaction"] == transaction
-    assert all(op in {"info", "ls", "multipart", "get"} for op, _ in backup.calls)
+    assert backup.invoke() == 0
+    backup.fresh_bytes()
 
 
 def test_scheduled_multipart_recovery_takes_current_snapshot(backup, tmp_path):
@@ -692,30 +599,25 @@ def test_scheduled_multipart_recovery_takes_current_snapshot(backup, tmp_path):
         ("abortmp", (STAGING, "interrupted-upload"))]
 
 
-@pytest.mark.parametrize("failure", ["info", "ls", "multipart", "final_read", "safety_read",
-                                    "public", "versioning", "foreign_object", "foreign_upload",
-                                    "bad_final", "bad_safety", "bad_staging", "missing_safety"])
+@pytest.mark.parametrize("failure", ["info", "ls", "multipart", "staging_read", "public",
+                                    "versioning", "foreign_object", "foreign_upload", "bad_staging"])
 def test_recovery_requires_positive_remote_evidence(backup, failure):
     previous = seed_success(backup)
-    interrupted_upload(backup)
+    interrupted_upload(backup, complete=True)
     status = backup.status()
-    safety = status["transaction"]["safety"]
     if failure == "public":
-        backup.public.add(safety)
+        backup.public.add(STAGING)
     elif failure == "versioning":
         backup.versioning = "enabled"
     elif failure == "foreign_object":
         backup.objects[BUCKET + "/unrelated"] = b"keep"
     elif failure == "foreign_upload":
         backup.uploads.append((BUCKET + "/unrelated", "keep"))
-    elif failure in {"bad_final", "bad_safety", "bad_staging"}:
-        backup.objects[{"bad_final": FINAL, "bad_safety": safety, "bad_staging": STAGING}[failure]] = b"corrupt"
-    elif failure == "missing_safety":
-        del backup.objects[safety]
+    elif failure == "bad_staging":
+        backup.objects[STAGING] = b"corrupt"
     else:
         def unavailable(operation, args):
-            if (operation == failure or (operation == "get" and args[0] ==
-                    {"final_read": FINAL, "safety_read": safety}.get(failure))):
+            if operation == failure or (operation == "get" and args[0] == STAGING):
                 raise subprocess.TimeoutExpired("fixture recovery read", 120)
         backup.hook = unavailable
     objects, uploads = dict(backup.objects), list(backup.uploads)
@@ -748,7 +650,6 @@ def test_transient_recovery_read_failure_recovers_on_next_schedule(backup):
 @pytest.mark.parametrize("applied", [False, True])
 def test_recovery_cleanup_survives_another_timeout(backup, operation, applied):
     interrupted_upload(backup)
-    safety = backup.status()["transaction"]["safety"]
 
     def lost_response(verb, args):
         if verb == operation:
@@ -761,7 +662,10 @@ def test_recovery_cleanup_survives_another_timeout(backup, operation, applied):
 
     backup.hook = lost_response
     assert backup.invoke() == 3
-    assert backup.objects[FINAL] == backup.old
+    if operation == "abortmp":
+        assert backup.objects[FINAL] == backup.old
+    else:
+        backup.fresh_bytes()
     assert backup.status()["transaction"]["pending"]["operation"] == operation
     backup.hook = lambda *args: None
     backup.calls.clear()
@@ -769,10 +673,10 @@ def test_recovery_cleanup_survives_another_timeout(backup, operation, applied):
     backup.fresh_bytes()
     assert set(backup.objects) == {FINAL}
     assert backup.uploads == []
-    if applied:
+    if applied and operation == "abortmp":
         assert not any(op == "abortmp" for op, _ in backup.calls)
-        if operation == "del":
-            assert not any(op == "del" and args[0] == safety for op, args in backup.calls)
+    if applied and operation == "del":
+        assert not any(op == "del" for op, _ in backup.calls)
 
 
 @pytest.mark.parametrize("complete", [False, True])
@@ -802,7 +706,8 @@ def test_recovery_interrupted_after_remote_replace(backup):
     backup.calls.clear()
     assert backup.invoke() == 0
     backup.fresh_bytes()
-    assert not any(op in {"put", "cp"} for op, _ in backup.calls)
+    assert not any(op == "put" for op, _ in backup.calls)
+    assert sum(op == "cp" for op, _ in backup.calls) == 1
 
 
 @pytest.mark.parametrize("operation", ["multipart", "ls"])
@@ -818,8 +723,6 @@ def test_cleanup_read_timeout_resumes_only_cleanup(backup, operation):
     assert status["result"] == "verified"
     assert status["cleanup"] == "unverified"
     assert status["last_error"] is None
-    if operation == "multipart":
-        assert backup.objects[status["transaction"]["safety"]] == backup.old
     backup.hook = lambda *args: None
     backup.calls.clear()
     assert backup.invoke() == 0
@@ -849,7 +752,7 @@ def test_first_backup_final_failure_keeps_checked_staging(backup):
 
     backup.hook = corrupt_final
     assert backup.invoke() == 1
-    assert backup.status()["rollback"] == "unavailable"
+    assert backup.status()["transaction"]["phase"] == "replaced"
     assert not backup.status().get("last_success")
     assert STAGING in backup.objects
     assert gzip.decompress(backup.objects[STAGING]).startswith(b"SQLite format 3")
@@ -866,14 +769,12 @@ def test_busy_lock_does_no_work_and_preserves_status(backup):
     assert backup.objects == {FINAL: backup.old}
 
 
-@pytest.mark.parametrize("failure", ["config", "bucket_acl", "final_acl", "policy", "versioning", "extra_object", "multipart", "list_timeout", "head_failure", "corrupt_status"])
+@pytest.mark.parametrize("failure", ["config", "bucket_acl", "policy", "versioning", "extra_object", "multipart", "list_timeout", "corrupt_status"])
 def test_admission_fails_closed_without_mutations(backup, failure):
     if failure == "config":
         (backup.home / ".config/living-memory/s3cmd-backup.conf").chmod(0o644)
     elif failure == "bucket_acl":
         backup.public.add(BUCKET)
-    elif failure == "final_acl":
-        backup.public.add(FINAL)
     elif failure == "policy":
         backup.policy = "unknown policy"
     elif failure == "versioning":
@@ -887,10 +788,8 @@ def test_admission_fails_closed_without_mutations(backup, failure):
         (backup.state / "status.json").write_text("{unreadable")
     else:
         def unavailable(operation, args):
-            if failure == "list_timeout" and operation == "ls":
+            if operation == "ls":
                 raise subprocess.TimeoutExpired("fake listing", 120)
-            if failure == "head_failure" and operation == "info" and args[0] == FINAL:
-                return subprocess.CompletedProcess([], 1, "", "FAKE SECRET")
         backup.hook = unavailable
     saved = dict(backup.objects)
     assert backup.invoke() == 1
@@ -1226,12 +1125,10 @@ def test_installed_transport_cause_reaches_status(backup, operation, failure, ta
     assert status["last_success"] == previous["last_success"]
     if verb == "put":
         assert status["transaction"]["pending"]["operation"] == "put"
-        assert backup.objects[status["transaction"]["safety"]] == backup.old
         backup.calls.clear()
         assert backup.invoke() == 3
         assert sum(op == "put" for op, _ in backup.calls) == 1
         assert backup.objects[FINAL] == backup.old
-        assert backup.objects[backup.status()["transaction"]["safety"]] == backup.old
         assert backup.status()["last_error"]["transport"] == diagnostic
         assert backup.status()["last_error"]["message"] == status["last_error"]["message"]
     report = json.dumps(status["last_error"])
@@ -1361,48 +1258,6 @@ def test_installed_listing_stdout_remains_parseable(backup):
     assert calls == ["GET"]
 
 
-def test_read_only_diagnosis_preserves_unknown_status_and_remote_copies(backup, tmp_path):
-    def failed(operation, args):
-        if operation == "put":
-            raise subprocess.TimeoutExpired("FAKE SECRET", 3600)
-
-    backup.hook = failed
-    assert backup.invoke() == 3
-    before = (backup.state / "status.json").read_bytes()
-    copies = dict(backup.objects)
-    backup.calls.clear()
-    backup.hook = lambda *args: None
-    namespace = runpy.run_path(str(SCRIPT))
-    with (backup.state / "backup.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        observed = namespace["verify_download"](FINAL, tmp_path, "observed")
-        assert namespace["objects"]() == set(copies)
-        assert namespace["multipart"]() == []
-    assert observed == backup.status()["transaction"]["previous"]
-    assert {op for op, _ in backup.calls} == {"info", "get", "ls", "multipart"}
-    assert (backup.state / "status.json").read_bytes() == before
-    assert backup.objects == copies
-
-
-@pytest.mark.parametrize("failure", ["metadata", "bytes", "acl"])
-def test_safety_must_be_private_and_verified_before_upload(backup, failure):
-    def bad_safety(operation, args):
-        if "/.previous-" in args[0]:
-            if failure == "metadata" and operation == "info":
-                backup.objects[args[0]] = b"bad copy"
-            if failure == "bytes" and operation == "get":
-                Path(args[1]).write_bytes(b"bad download")
-                return subprocess.CompletedProcess([], 0, "", "")
-            if failure == "acl" and operation == "info":
-                backup.public.add(args[0])
-
-    backup.hook = bad_safety
-    assert backup.invoke() == 1
-    assert backup.objects == {FINAL: backup.old}
-    assert not any(op == "put" or (op == "cp" and args[-1] == FINAL) for op, args in backup.calls)
-    assert not backup.status().get("last_success")
-
-
 def test_crash_after_mutation_retains_durable_intent(backup):
     def interrupted(operation, args):
         if operation == "cp" and args[0] == STAGING:
@@ -1413,14 +1268,13 @@ def test_crash_after_mutation_retains_durable_intent(backup):
     with pytest.raises(KeyboardInterrupt):
         backup.invoke()
     status = backup.status()
-    safety = status["transaction"]["safety"]
     assert status["transaction"]["pending"] == {"operation": "cp", "target": FINAL}
-    assert backup.objects[safety] == backup.old
     fresh = backup.objects[FINAL]
     backup.hook = lambda *args: None
     backup.calls.clear()
     assert backup.invoke() == 0
-    assert not any(op in {"cp", "put"} for op, _ in backup.calls)
+    assert not any(op == "put" for op, _ in backup.calls)
+    assert sum(op == "cp" for op, _ in backup.calls) == 1
     assert backup.objects == {FINAL: fresh}
     assert backup.status()["result"] == "verified"
 
@@ -1444,7 +1298,6 @@ def test_owned_multipart_cleanup_is_not_requeried(backup, timeout):
     assert sum(op == "abortmp" for op, _ in backup.calls) == 1
     assert backup.status()["result"] == "verified"
     if timeout:
-        assert backup.old in backup.objects.values()
         backup.hook = lambda *args: None
         backup.calls.clear()
         assert backup.invoke() == 0
@@ -1460,7 +1313,6 @@ def test_empty_multipart_response_does_not_claim_cleanup(backup):
     assert backup.invoke() == 2
     assert backup.status()["result"] == "verified"
     assert backup.status()["cleanup"] == "unverified"
-    assert backup.old in backup.objects.values()
 
 
 def test_early_local_unlink_failure_preserves_verified_replacement(backup, monkeypatch):
@@ -1480,7 +1332,7 @@ def test_early_local_unlink_failure_preserves_verified_replacement(backup, monke
     assert sum(op == "cp" and args[-1] == FINAL for op, args in backup.calls) == 1
 
 
-def test_local_cleanup_failure_cannot_rollback_success(backup, monkeypatch):
+def test_local_cleanup_failure_preserves_success(backup, monkeypatch):
     original_cleanup = tempfile.TemporaryDirectory.cleanup
 
     def failed_cleanup(self):
@@ -1493,7 +1345,6 @@ def test_local_cleanup_failure_cannot_rollback_success(backup, monkeypatch):
     assert status["result"] == "verified"
     assert status["last_success"]
     assert status["cleanup"] == "unverified"
-    assert backup.old in backup.objects.values()
     backup.fresh_bytes()
     assert sum(op == "cp" and args[-1] == FINAL for op, args in backup.calls) == 1
 
@@ -1534,14 +1385,14 @@ def test_raw_versioning_cannot_authorize_mutation(backup, response, capsys):
     RawResponse(data=b'{"Statement": []}'), RawResponse(data=b"{broken"),
 ], ids=["403", "500", "503", "501", "wrong-404", "bare-404", "broken-404",
         "wrong-status", "display-none", "empty", "existing-policy", "malformed-policy"])
-@pytest.mark.parametrize("target", [BUCKET, FINAL])
+@pytest.mark.parametrize("target", [BUCKET, STAGING])
 def test_raw_policy_cannot_authorize_mutation(backup, response, target, capsys):
     # Policy is bucket-scoped even when the consumer checks an object's privacy.
     failed = False
 
     def raw_hook(op, uri):
         nonlocal failed
-        if op == "policy" and (target == BUCKET or ("acl", FINAL) in backup.raw_calls):
+        if op == "policy" and (target == BUCKET or ("acl", STAGING) in backup.raw_calls):
             assert uri == BUCKET
             failed = True
             return response
@@ -1550,7 +1401,10 @@ def test_raw_policy_cannot_authorize_mutation(backup, response, target, capsys):
     assert backup.invoke() == 1
     assert failed
     assert backup.objects == {FINAL: backup.old}
-    assert not any(op in {"cp", "put", "del", "abortmp"} for op, _ in backup.calls)
+    if target == BUCKET:
+        assert not any(op in {"cp", "put", "del", "abortmp"} for op, _ in backup.calls)
+    else:
+        assert not any(op == "cp" and args[-1] == FINAL for op, args in backup.calls)
     attempts = 8 if response.status in {408, 429, 500, 502, 503, 504} else 1
     assert sum(op == "policy" for op, _ in backup.raw_calls) == attempts + (target != BUCKET)
     assert "policy" in backup.status()["last_error"]["message"]
@@ -1567,7 +1421,7 @@ def test_raw_confirmed_absence_allows_backup(backup, xml):
     backup.fresh_bytes()
 
 
-@pytest.mark.parametrize("operation", ["versioning", "acl", "policy", "head"])
+@pytest.mark.parametrize("operation", ["versioning", "acl", "policy"])
 def test_raw_transport_failure_is_not_absence(backup, operation, capsys):
     failed = 0
 
@@ -1586,7 +1440,7 @@ def test_raw_transport_failure_is_not_absence(backup, operation, capsys):
     assert "FAKE SECRET" not in json.dumps(backup.status()) + str(capsys.readouterr())
 
 
-@pytest.mark.parametrize("target", [BUCKET, FINAL])
+@pytest.mark.parametrize("target", [BUCKET, STAGING])
 @pytest.mark.parametrize("grants", [
     [], [("fixture-owner", "sfx", "READ")],
     [("foreign-id", "foreign", "FULL_CONTROL")],
@@ -1597,10 +1451,13 @@ def test_raw_acl_must_be_exactly_owner_full_control(backup, target, grants):
     backup.raw_hook = lambda op, uri: raw_acl(grants) if op == "acl" and uri == target else None
     assert backup.invoke() == 1
     assert backup.objects == {FINAL: backup.old}
-    assert not any(op in {"cp", "put", "del", "abortmp"} for op, _ in backup.calls)
+    if target == BUCKET:
+        assert not any(op in {"cp", "put", "del", "abortmp"} for op, _ in backup.calls)
+    else:
+        assert not any(op == "cp" and args[-1] == FINAL for op, args in backup.calls)
 
 
-@pytest.mark.parametrize("failure", ["safety-download", "staging", "final"])
+@pytest.mark.parametrize("failure", ["staging", "final"])
 def test_policy_is_rechecked_at_each_verification(backup, failure):
     failed = False
 
@@ -1610,9 +1467,7 @@ def test_policy_is_rechecked_at_each_verification(backup, failure):
             # The preceding ACL identifies the current verification; the
             # bucket policy itself is always read from the bucket root.
             acl_target = backup.raw_calls[-2][1]
-            if ((failure == "safety-download" and "/.previous-" in acl_target
-                 and backup.raw_calls.count(("acl", acl_target)) == 2)
-                    or (failure == "staging" and acl_target == STAGING)
+            if ((failure == "staging" and acl_target == STAGING)
                     or (failure == "final" and acl_target == FINAL and backup.objects[FINAL] != backup.old)):
                 failed = True
                 return raw_error(403, "AccessDenied")
@@ -1620,61 +1475,12 @@ def test_policy_is_rechecked_at_each_verification(backup, failure):
     backup.raw_hook = policy_changed
     assert backup.invoke() == 1
     assert failed
-    assert backup.objects == {FINAL: backup.old}
-    if failure == "safety-download":
-        assert not any(op == "put" for op, _ in backup.calls)
-    if failure != "final":
+    if failure == "staging":
+        assert backup.objects == {FINAL: backup.old}
         assert not any(op == "cp" and args[-1] == FINAL for op, args in backup.calls)
     else:
-        assert backup.status()["rollback"] == "verified"
-
-
-@pytest.mark.parametrize("etag", ['"opaque-multipart-42"', '"' + '0' * 32 + '"'])
-def test_original_attrs_md5_has_priority_over_etag(backup, etag):
-    def multipart_headers(op, target):
-        if op == "head":
-            payload = backup.objects[target]
-            return RawResponse(headers={
-                "content-length": str(len(payload)), "etag": etag,
-                "x-amz-meta-s3cmd-attrs": "uid:1000/md5:" + hashlib.md5(payload).hexdigest().upper(),
-            })
-
-    backup.raw_hook = multipart_headers
-    assert backup.invoke() == 0
-    backup.fresh_bytes()
-
-
-@pytest.mark.parametrize("headers", [
-    {"content-length": "42", "etag": '"' + 'a' * 32 + '-2"'},
-    {"content-length": "42"},
-    {"content-length": "42", "etag": '"' + 'a' * 32 + '"', "x-amz-meta-s3cmd-attrs": "md5:invalid"},
-    {"content-length": "42", "x-amz-meta-s3cmd-attrs": "malformed"},
-    {"content-length": "-1", "etag": '"' + 'a' * 32 + '"'},
-    {"content-length": "1.0", "etag": '"' + 'a' * 32 + '"'},
-    {"etag": '"' + 'a' * 32 + '"'},
-], ids=["opaque-multipart", "missing-md5", "invalid-md5", "malformed-attrs", "negative-length", "fractional-length", "missing-length"])
-def test_raw_content_metadata_fails_closed(backup, headers):
-    backup.raw_hook = lambda op, target: RawResponse(headers=headers) if op == "head" else None
-    assert backup.invoke() == 1
-    assert backup.objects == {FINAL: backup.old}
-    assert not any(op in {"cp", "put", "del", "abortmp"} for op, _ in backup.calls)
-
-
-@pytest.mark.parametrize("incorrect", ["md5", "length"])
-def test_metadata_must_match_actual_previous_content(backup, incorrect):
-    def wrong_headers(op, target):
-        if op == "head":
-            payload = backup.objects[target]
-            return RawResponse(headers={
-                "content-length": "0" if incorrect == "length" else str(len(payload)),
-                "etag": '"opaque-multipart-2"',
-                "x-amz-meta-s3cmd-attrs": "md5:" + ("0" * 32 if incorrect == "md5" else hashlib.md5(payload).hexdigest()),
-            })
-
-    backup.raw_hook = wrong_headers
-    assert backup.invoke() == 1
-    assert backup.objects == {FINAL: backup.old}
-    assert not any(op == "put" or (op == "cp" and args[-1] == FINAL) for op, args in backup.calls)
+        assert STAGING in backup.objects
+        assert backup.status()["transaction"]["phase"] == "replaced"
 
 
 def test_metadata_keeps_transport_region_discovery(backup):
@@ -1682,8 +1488,8 @@ def test_metadata_keeps_transport_region_discovery(backup):
     config.write_text(config.read_text().replace("fixture-1", "US"))
     assert backup.invoke() == 0
     # Location is allowed only when the unchanged signing transport needs it.
-    assert sum(op == "location" for op, _ in backup.raw_calls) == 6
-    assert set(op for op, _ in backup.raw_calls) == {"location", "versioning", "acl", "policy", "head"}
+    assert sum(op == "location" for op, _ in backup.raw_calls) == 3
+    assert set(op for op, _ in backup.raw_calls) == {"location", "versioning", "acl", "policy"}
 
 
 def test_metadata_keeps_transport_redirects(backup):

@@ -18,7 +18,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import uuid
 import zlib
 from datetime import datetime, timezone
 from contextlib import ExitStack, contextmanager
@@ -53,7 +52,7 @@ def read_status() -> dict:
         raise RuntimeError("invalid backup status; preserve it for reconciliation")
     transaction = status.get("transaction")
     if transaction is not None and (not isinstance(transaction, dict) or
-                                   not {"phase", "pending", "safety", "previous", "expected"} <= transaction.keys()):
+                                   not {"phase", "pending", "expected"} <= transaction.keys()):
         raise RuntimeError("invalid backup transaction; preserve it for reconciliation")
     return status
 
@@ -352,12 +351,12 @@ def mutate(transaction: dict, phase: str, *args: str, completed: str | None = No
     save_status(transaction=transaction)
 
 
-def metadata(config_path: str, target: str, content: str) -> None:
+def metadata(config_path: str, target: str) -> None:
     with resilient_transport(False):
-        metadata_once(config_path, target, content)
+        metadata_once(config_path, target)
 
 
-def metadata_once(config_path: str, target: str, content: str) -> None:
+def metadata_once(config_path: str, target: str) -> None:
     """Read required facts in a bounded subprocess using s3cmd's own transport.
 
     Do not use bucket_info/cmd_info: they turn failed versioning/policy reads
@@ -415,38 +414,24 @@ def metadata_once(config_path: str, target: str, content: str) -> None:
             # Even an empty/invalid policy body is not authoritative absence.
             raise ValueError("bucket policy is not confirmed absent")
 
-        if uri.has_object() and content == "1":
-            operation = "head"
-            response = client.object_info(uri)
-            headers = response["headers"]
-            length = headers.get("content-length", "")
-            md5 = response.get("s3cmd-attrs", {}).get("md5")
-            if md5 is None:
-                md5 = headers.get("etag", "").strip('"\'')
-            # s3cmd's original MD5 takes precedence over an opaque multipart
-            # ETag. Neither a multipart ETag nor malformed metadata is an MD5.
-            if (response["status"] != 200 or not re.fullmatch(r"[0-9]+", length)
-                    or not re.fullmatch(r"[0-9a-fA-F]{32}", md5)):
-                raise ValueError("invalid content metadata")
-            fields.update({"File size": str(int(length)), "MD5 sum": md5.lower()})
         result = {"fields": fields}
     except Exception as error:
         result = {"error": operation, "chain": exception_chain(error)}
     print(json.dumps(result))
 
 
-def info(target: str, *, content: bool = True) -> dict[str, str]:
-    return retry_read(lambda: info_once(target, content=content))
+def info(target: str) -> dict[str, str]:
+    return retry_read(lambda: info_once(target))
 
 
-def info_once(target: str, *, content: bool = True) -> dict[str, str]:
+def info_once(target: str) -> dict[str, str]:
     # Use the interpreter owning /usr/bin/s3cmd's installed S3 package. Keeping
     # this in a subprocess retains the whole-read deadline, including redirects.
     try:
         result = subprocess.run(
             ["/usr/bin/python3", "-c",
              "import runpy, sys; runpy.run_path(sys.argv[1])['metadata'](*sys.argv[2:])",
-             str(Path(__file__).resolve()), str(CONFIG), target, "1" if content else "0"],
+             str(Path(__file__).resolve()), str(CONFIG), target],
             capture_output=True, text=True, timeout=READ_TIMEOUT,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
@@ -457,7 +442,7 @@ def info_once(target: str, *, content: bool = True) -> dict[str, str]:
         response = json.loads(result.stdout)
         if "error" in response:
             operation = response["error"]
-            if operation not in {"config", "versioning", "acl", "policy", "head"}:
+            if operation not in {"config", "versioning", "acl", "policy"}:
                 raise ValueError
             raise S3Failure(f"metadata {operation}", response.get("chain"))
         return response["fields"]
@@ -488,19 +473,11 @@ def multipart() -> list[tuple[str, str]]:
     return uploads
 
 
-def hash_file(path: Path, *hashes) -> int:
-    size = 0
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
-            size += len(block)
-            for checksum in hashes:
-                checksum.update(block)
-    return size
-
-
 def digest(path: Path) -> str:
     sha = hashlib.sha256()
-    hash_file(path, sha)
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+            sha.update(block)
     return sha.hexdigest()
 
 
@@ -539,16 +516,13 @@ def clean_staging(transaction: dict) -> None:
             mutate(transaction, phase, "abortmp", key, identifier)
         transaction["multipart_clean"] = True
         save_status(transaction=transaction)
-    safety = transaction["safety"]
-    if safety and not transaction.get("safety_deleted"):
-        mutate(transaction, phase, "del", safety, completed="safety_deleted")
-    expected = {FINAL} if transaction["phase"] == "verified" or transaction["previous"] else set()
-    if objects() != expected:
+    remaining = objects()
+    if remaining - {FINAL} or (transaction["phase"] == "verified" and remaining != {FINAL}):
         raise RuntimeError("unexpected S3 objects after cleanup; preserving them")
 
 
 def finish(transaction: dict) -> int:
-    """Cleanup is outside the replacement/rollback boundary, including on resume."""
+    """Cleanup is outside the verification boundary, including on resume."""
     try:
         clean_staging(transaction)
     except (OSError, RuntimeError) as error:
@@ -583,7 +557,7 @@ def temporary_file(path: Path):
     try:
         yield path
     finally:
-        # Early reclamation must not mask verification errors or trigger rollback.
+        # Early reclamation must not mask verification errors.
         # The enclosing TemporaryDirectory owns any file we cannot remove here.
         try:
             path.unlink(missing_ok=True)
@@ -601,10 +575,8 @@ def temporary_sqlite(path: Path):
             yield path
 
 
-def checked_download(target: str, work: Path, name: str, expected: dict | None = None,
-                     *, previous: dict | None = None) -> tuple[dict, bool]:
-    """Return the verified image identity and whether it matches the previous backup."""
-    info(target, content=False)  # Fresh ACL/policy check at each verification.
+def verify_download(target: str, work: Path, name: str, expected: dict) -> dict:
+    info(target)  # Fresh ACL/policy check at each verification.
     with temporary_sqlite(work / f"{name}.sqlite3") as restored:
         with temporary_file(work / f"{name}.sqlite3.gz") as archive:
             def download():
@@ -613,54 +585,15 @@ def checked_download(target: str, work: Path, name: str, expected: dict | None =
                 return s3("get", target, str(archive))
 
             retry_read(download)
-            # Before safety verification, only the original HEAD metadata is durable.
-            if previous and "archive_sha256" not in previous:
-                sha = hashlib.sha256()
-                md5 = hashlib.md5(usedforsecurity=False)
-                size = hash_file(archive, sha, md5)
-                archive_hash = sha.hexdigest()
-                matches_head = (str(size) == previous.get("File size")
-                                and md5.hexdigest() == previous.get("MD5 sum"))
-            else:
-                archive_hash = digest(archive)
-                matches_head = False
-            if expected and archive_hash != expected["archive_sha256"]:
+            archive_hash = digest(archive)
+            if archive_hash != expected["archive_sha256"]:
                 raise RuntimeError(f"{name} archive checksum mismatch")
             decompress(archive, restored)
-        checksum = digest(restored)
-        observed = {"archive_sha256": archive_hash, "sha256": checksum, "bytes": restored.stat().st_size}
-        if expected and observed != expected:
+        observed = {"archive_sha256": archive_hash, "sha256": digest(restored), "bytes": restored.stat().st_size}
+        if observed != expected:
             raise RuntimeError(f"{name} download checksum mismatch")
         check_sqlite(restored)
-        return observed, matches_head or observed == previous
-
-
-def verify_download(target: str, work: Path, name: str, expected: dict | None = None) -> dict:
-    observed, _ = checked_download(target, work, name, expected)
-    return observed
-
-
-def preserve_previous(transaction: dict, work: Path, before: dict) -> None:
-    safety = transaction["safety"]
-    mutate(transaction, "safety_copied", "cp", "--acl-private", FINAL, safety)
-    copied = info(safety)
-    for key in ("File size", "MD5 sum"):
-        if not before.get(key) or copied.get(key) != before[key]:
-            raise RuntimeError("previous safety metadata mismatch")
-    previous, matches = checked_download(safety, work, "previous", previous=before)
-    if not matches:
-        raise RuntimeError("previous safety content mismatch")
-    transaction.update(phase="safety_verified", previous=previous)
-    save_status(transaction=transaction)
-
-
-def rollback(transaction: dict, work: Path) -> None:
-    # Verify the retained source again before using it, never delete it here.
-    verify_download(transaction["safety"], work, "rollback-source", transaction["previous"])
-    mutate(transaction, "restored", "cp", "--acl-private", transaction["safety"], FINAL)
-    verify_download(FINAL, work, "rollback", transaction["previous"])
-    transaction["phase"] = "rolled_back"
-    save_status(transaction=transaction, rollback="verified")
+        return observed
 
 
 def check_config() -> None:
@@ -668,47 +601,31 @@ def check_config() -> None:
         raise RuntimeError("private S3 configuration is missing or accessible to others")
 
 
-def preflight() -> dict | None:
+def preflight() -> None:
     check_config()
-    # Positive inventory establishes absence. A timeout/403 is never "no FINAL".
     if info(f"s3://{BUCKET}").get("Versioning") != "none":
         raise RuntimeError("S3 bucket versioning must be disabled")
-    keys = objects()
-    if keys - {FINAL}:
-        raise RuntimeError("unowned S3 objects; reconcile retained copies before backup")
+    if objects() - {FINAL}:
+        raise RuntimeError("unowned S3 objects; reconcile them before backup")
     if multipart():
         raise RuntimeError("unowned incomplete S3 uploads; reconcile before backup")
-    if FINAL not in keys:
-        return None
-    previous = info(FINAL)
-    return {key: previous.get(key, "") for key in ("File size", "MD5 sum")}
 
 
 def record_success(transaction: dict) -> None:
     transaction.update(phase="verified", pending=None)
     save_status(transaction=transaction, result="verified", last_success=now(),
-                last_error=None, recovery_error=None, rollback=None, rollback_error=None,
-                **transaction["expected"])
+                last_error=None, recovery_error=None, **transaction["expected"])
 
 
 def recover(transaction: dict) -> int | None:
     """Reconcile under backup.lock; None admits one fresh scheduled attempt."""
-    phase, pending = transaction["phase"], transaction["pending"]
-    safety, previous, expected = (transaction[key] for key in ("safety", "previous", "expected"))
-    completed = phase in {"verified", "rolled_back", "unchanged"}
-    if phase not in {"preparing", "safety_copied", "safety_verified", "uploaded",
-                     "replaced", "restored", "verified", "rolled_back", "unchanged"}:
+    phase, pending, expected = transaction["phase"], transaction["pending"], transaction["expected"]
+    completed = phase in {"verified", "unchanged"}
+    if phase not in {"preparing", "uploaded", "replaced", "verified", "unchanged"}:
         raise RuntimeError("unrecognized backup recovery phase")
-    if safety is not None and (not isinstance(safety, str) or not re.fullmatch(
-            re.escape(f"s3://{BUCKET}/.previous-") + r"[0-9a-f]{32}\.sqlite3\.gz", safety)):
-        raise RuntimeError("unrecognized backup safety target")
     if pending:
         allowed = {("put", STAGING), ("cp", FINAL)}
-        if safety:
-            allowed.add(("cp", safety))
         cleanup = {("del", STAGING), ("abortmp", STAGING)}
-        if safety:
-            cleanup.add(("del", safety))
         if (pending.get("operation"), pending.get("target")) not in (cleanup if completed else allowed):
             raise RuntimeError("unrecognized pending backup operation")
         if pending["operation"] == "abortmp" and not pending.get("upload_id"):
@@ -718,16 +635,14 @@ def recover(transaction: dict) -> int | None:
     if info(f"s3://{BUCKET}").get("Versioning") != "none":
         raise RuntimeError("S3 bucket versioning must be disabled")
     keys, uploads = objects(), multipart()
-    if keys - {FINAL, STAGING, safety} or any(key != STAGING for key, _ in uploads):
+    if keys - {FINAL, STAGING} or any(key != STAGING for key, _ in uploads):
         raise RuntimeError("unowned S3 objects or uploads; preserving recovery state")
 
     if completed:
-        # A committed success is never rolled back because cleanup was interrupted.
-        if (FINAL in keys) != bool(phase == "verified" or previous):
-            raise RuntimeError("unexpected FINAL inventory during cleanup recovery")
+        if phase == "verified" and FINAL not in keys:
+            raise RuntimeError("verified FINAL is missing during cleanup recovery")
         if pending and pending["operation"] == "del":
-            checkpoint = "staging_deleted" if pending["target"] == STAGING else "safety_deleted"
-            transaction[checkpoint] = pending["target"] not in keys
+            transaction["staging_deleted"] = STAGING not in keys
         transaction["multipart_clean"] = not uploads
         transaction["pending"] = None
         save_status(transaction=transaction, recovery_error=None)
@@ -735,29 +650,10 @@ def recover(transaction: dict) -> int | None:
 
     with tempfile.TemporaryDirectory(prefix="recovery-", dir=STATE_DIR) as directory:
         work = Path(directory)
-        if FINAL in keys:
-            observed, matches = checked_download(FINAL, work, "current", previous=previous)
-            if expected and observed == expected:
-                record_success(transaction)
-                return finish(transaction)
-            if not previous:
-                raise RuntimeError("unexpected FINAL during first-backup recovery")
-            if not matches:
-                raise RuntimeError("FINAL matches neither recorded backup; preserving all copies")
-        elif previous:
-            raise RuntimeError("FINAL matches neither recorded backup; preserving all copies")
-        if safety in keys:
-            _, matches = checked_download(safety, work, "retained", previous=previous)
-            if not matches:
-                raise RuntimeError("retained safety does not match previous backup")
-        elif previous and phase not in {"preparing", "safety_copied"}:
-            raise RuntimeError("retained safety is missing; preserving recovery state")
-
         if STAGING in keys:
-            if not expected or (previous and safety not in keys):
-                raise RuntimeError("staging lacks recorded checksums or verified safety")
+            if not expected:
+                raise RuntimeError("staging lacks recorded checksums")
             verify_download(STAGING, work, "staging", expected)
-            # A fresh read established the old FINAL and the exact complete upload.
             transaction.update(pending=None, phase="uploaded")
             save_status(transaction=transaction, recovery_error=None)
             mutate(transaction, "replaced", "cp", "--acl-private", STAGING, FINAL)
@@ -765,10 +661,10 @@ def recover(transaction: dict) -> int | None:
             record_success(transaction)
             return finish(transaction)
 
-        # No complete upload exists. The verified old FINAL stays in place while
-        # cleanup aborts only currently listed uploads for this operation's key.
+        # Without a complete staging object, discard only its incomplete uploads
+        # and let the same scheduled invocation take a fresh snapshot.
         transaction.update(pending=None, phase="unchanged", staging_deleted=True,
-                           safety_deleted=safety not in keys, multipart_clean=not uploads)
+                           multipart_clean=not uploads)
         save_status(transaction=transaction, result="failed", recovery_error=None)
         result = finish(transaction)
         if read_status().get("transaction") is not None:
@@ -782,7 +678,7 @@ def run() -> int:
     transaction = status.get("transaction")
     if transaction:
         try:
-            if not transaction.get("pending") and transaction.get("phase") in {"verified", "rolled_back", "unchanged"}:
+            if not transaction.get("pending") and transaction.get("phase") in {"verified", "unchanged"}:
                 check_config()
                 result = finish(transaction)
             else:
@@ -799,19 +695,14 @@ def run() -> int:
             return result
 
     try:
-        before = preflight()
+        preflight()
     except (OSError, RuntimeError) as error:
         save_status(result="failed", last_attempt=now(), cleanup="unverified",
                     last_error=error_record(error))
         raise
-    transaction = {
-        "phase": "preparing", "pending": None,
-        "safety": f"s3://{BUCKET}/.previous-{uuid.uuid4().hex}.sqlite3.gz" if before else None,
-        "previous": before, "expected": None,
-    }
+    transaction = {"phase": "preparing", "pending": None, "expected": None}
     save_status(transaction=transaction, result="in_progress", cleanup="pending",
-                last_attempt=now(), last_error=None, cleanup_error=None, recovery_error=None,
-                rollback=None, rollback_error=None)
+                last_attempt=now(), last_error=None, cleanup_error=None, recovery_error=None)
     with tempfile.TemporaryDirectory(prefix="work-", dir=STATE_DIR) as directory:
         work = Path(directory)
         local = work / "snapshot.sqlite3"
@@ -824,8 +715,6 @@ def run() -> int:
                     compress(local, archive)
                     expected = {"archive_sha256": digest(archive), "sha256": digest(local), "bytes": local.stat().st_size}
                 transaction["expected"] = expected
-                if before:
-                    preserve_previous(transaction, work, before)
                 mutate(transaction, "uploaded", "put", "--acl-private", str(archive), STAGING)
             verify_download(STAGING, work, "staging", expected)
             mutate(transaction, "replaced", "cp", "--acl-private", STAGING, FINAL)
@@ -835,27 +724,15 @@ def run() -> int:
                         last_error=error_record(error), cleanup="unverified")
             print(f"Living Memory backup not verified: {error}", file=sys.stderr)
             if transaction["pending"]:
-                return 3  # Never rollback or clean up an unconfirmed mutation.
+                return 3  # Reconcile an unconfirmed mutation before any cleanup.
             if transaction["phase"] == "replaced":
-                if not transaction["previous"]:
-                    save_status(cleanup="unverified", rollback="unavailable")
-                    return 1  # Preserve the checked staging copy, no prior FINAL exists.
-                try:
-                    rollback(transaction, work)
-                except (OSError, sqlite3.Error, RuntimeError, EOFError) as restore_error:
-                    save_status(result="unknown" if transaction["pending"] else "failed",
-                                rollback="unknown" if transaction["pending"] else "failed",
-                                rollback_error=error_record(restore_error), cleanup="unverified")
-                    print("Living Memory rollback unverified; safety retained", file=sys.stderr)
-                    return 3 if transaction["pending"] else 1
-            else:
-                # FINAL was never replaced, so removing our temporary copies is safe.
-                transaction["phase"] = "unchanged"
-                save_status(transaction=transaction)
+                return 1  # Keep the checked staging copy for the next scheduled attempt.
+            transaction["phase"] = "unchanged"
+            save_status(transaction=transaction)
             return finish(transaction)
 
-        # Commit the verified result BEFORE cleanup. No later exception enters
-        # rollback, erases success or authorizes a consumer to repeat this work.
+        # Commit the verified result BEFORE cleanup. No later exception erases
+        # success or authorizes a consumer to repeat this work.
         record_success(transaction)
     return finish(transaction)
 

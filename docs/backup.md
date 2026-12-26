@@ -9,20 +9,21 @@ The ordinary command, with no arguments, is:
 python3 /home/sfx/p/lm/scripts/backup_living_memory_s3.py
 ```
 
-The command owns preservation, replacement, verification, rollback and remote
+The command owns snapshot creation, replacement, verification and remote
 cleanup under `~/.local/state/living-memory-backup/backup.lock`. Invoke the
 command directly: no generated wrapper, imported `run()`, second lock owner or
-post-success remote verification is required. In particular, a consumer must
-not roll back a verified FINAL because a later cleanup/listing failed.
+post-success remote verification is required. A verified FINAL is not replaced
+again merely because a later cleanup/listing failed.
 
 Credentials live only in `~/.config/living-memory/s3cmd-backup.conf` (mode 0600).
 The bucket and configuration must already exist. Admission checks require the
 bucket's private owner-only ACL, no bucket policy, disabled versioning, and an
 inventory containing only FINAL (or no objects for the first backup), with no
-incomplete multipart uploads. Unknown objects, retained safety from an older
-wrapper, unavailable metadata and failed listings block admission; they are
-never permission to delete, overwrite or repeat an unknown upload. All created
-objects use `--acl-private`, and downloaded objects' privacy is checked.
+incomplete multipart uploads. Unknown objects, unavailable bucket metadata and
+failed listings block admission; they are never permission to delete, overwrite
+or repeat an unknown upload. All created objects use `--acl-private`, and
+downloaded objects' privacy is checked. The existing FINAL needs no readable
+metadata or content: it is not inspected before replacement.
 
 Metadata reads use the installed s3cmd Python transport directly, in a bounded
 subprocess, instead of parsing `s3cmd info` display text. Versioning admission
@@ -32,56 +33,44 @@ denied, malformed and unavailable responses block backup. Only HTTP 404 with
 exactly the owner's `sfx: FULL_CONTROL` grant, with its canonical ID matching
 the ACL owner, and its own bucket-policy read.
 
-The command reads HEAD metadata only for the previous FINAL/safety comparison;
-download verification checks ACL/policy again and verifies the bytes directly.
-A valid original MD5 in `s3cmd-attrs` takes precedence over ETag; missing or
-malformed MD5, including a multipart ETag without original MD5, fails closed.
-It does not query requester-pays, ownership controls, public-access-block,
-lifecycle or CORS. Location discovery needed by signing and endpoint redirects
-remain in s3cmd's transport. With a configured region and no redirects, the
-ordinary replacement path uses 15 metadata reads (one versioning, six ACL, six
-policy, two HEAD), without sharing privacy checks between stages.
+Download verification checks ACL/policy and verifies the bytes directly; no
+HEAD metadata is used. The command does not query requester-pays, ownership
+controls, public-access-block, lifecycle or CORS. Location discovery needed by
+signing and endpoint redirects remain in s3cmd's transport. With a configured
+region and no redirects, the ordinary replacement path uses seven metadata
+reads: one versioning, three ACL and three policy checks.
 
 The script snapshots the live SQLite database through the SQLite backup API with
 a read-only source connection. It neither replaces the working database nor
 stops Living Memory. It checks snapshot integrity and compresses it with gzip.
-Before replacing an existing `s3://lm-private-backup-sfx/global.sqlite3.gz`
-(FINAL), it copies FINAL to a unique private `.previous-*.sqlite3.gz` safety
-object. It checks the copy's ACL, size and content MD5 against the previous
-object's metadata, downloads it, checks that content MD5, decompresses it and
-runs SQLite `integrity_check`. Its archive and SQLite SHA-256 values are retained
-for rollback verification. Missing content MD5 (including an opaque multipart
-ETag without s3cmd's content-MD5 metadata) blocks replacement.
+It never copies, downloads or verifies an older backup: the fresh local snapshot
+is the source for every attempt and can simply be uploaded again after failure.
 
 The new snapshot is uploaded to `.incoming.sqlite3.gz`, downloaded, checked for
 both archive and SQLite SHA-256, and checked with `integrity_check`. Only then
-is it copied privately to FINAL. The same checks, including privacy and an
-actual download, verify FINAL. When a confirmed replacement fails verification,
-the script restores the verified safety copy and downloads/checks the restored
-FINAL before allowing cleanup. Failed restoration preserves safety and staging.
-If there was no original FINAL, that is recorded separately: failed verification
-retains checked staging and the unverified FINAL without inventing a rollback.
+is it copied privately to `s3://lm-private-backup-sfx/global.sqlite3.gz` (FINAL).
+The same checks, including privacy and an actual download, verify FINAL. If
+replacement or final verification fails, the checked staging object remains for
+the next scheduled attempt; no old version is restored.
 
 `status.json` in the state directory is private and atomically persisted, with
 file and directory fsync. It retains `last_success`, SQLite `sha256`, `bytes`,
 archive `archive_sha256`, `last_attempt`, `last_error`, and the current `result`.
 The prior success is historical: after a failed or unknown replacement it does
-not by itself identify the current remote bytes. Read `result`, `rollback`,
-`cleanup`, and any retained `transaction` together.
+not by itself identify the current remote bytes. Read `result`, `cleanup`, and
+any retained `transaction` together.
 
 A verified FINAL is recorded **before** cleanup. Remote cleanup deletes staging,
 lists multipart uploads once, aborts only uploads for this operation's staging
-key, then deletes safety and checks the remaining object inventory. Completion
-requires exactly FINAL, or the original empty inventory after a failed first
-attempt. The command does not repeat its multipart or FINAL verification after
-completion. A cleanup read failure preserves the verified result and remaining
-copies; safety may already be deleted if the last object listing fails. It does
-not claim that cleanup completed. No outer rollback should undo this result.
+key and checks the remaining object inventory. Completion requires exactly FINAL
+after success. The command does not repeat its multipart or FINAL verification
+after completion. A cleanup read failure preserves the verified result and does
+not claim that cleanup completed.
 
 | Exit | Meaning |
 | --- | --- |
 | `0` | FINAL verified and remote cleanup complete. This can also complete cleanup of an earlier verified attempt; check `last_success`. |
-| `1` | No new verified result, admission/lock failure, or failed rollback verification. The status explains whether FINAL was unchanged, rollback was verified, or recovery remains unresolved. A busy lock leaves status unchanged. |
+| `1` | No new verified result or admission/lock failure. After replacement, checked staging remains for a later attempt. A busy lock leaves status unchanged. |
 | `2` | FINAL verified; cleanup unverified. Success/checksums remain valid facts of this attempt. |
 | `3` | UNKNOWN mutation or interrupted/unresolved transaction. If `result=verified`, only cleanup is unresolved; the verified result remains recorded. |
 
@@ -133,10 +122,10 @@ This part retry never starts another multipart upload, repeats completion,
 copies FINAL or resumes an old upload using a newly generated snapshot. Small
 single-request uploads and multipart initiation/completion retain pending-state
 reconciliation after uncertain responses. Exhausting the part attempts or the
-whole-transfer deadline also leaves pending/safety for scheduled recovery.
+whole-transfer deadline also leaves pending state for scheduled recovery.
 
-Transport failures add `transport` to the `last_error`, `cleanup_error`,
-`recovery_error` or `rollback_error` record. The human-readable `message` includes the same safe
+Transport failures add `transport` to the `last_error`, `cleanup_error` or
+`recovery_error` record. The human-readable `message` includes the same safe
 cause. `transport.operation` identifies the command (or `metadata` check),
 `exit_code` is present when the child exited, and `chain` contains at most eight
 exception entries, outermost first. Each entry contains only a local `class`
@@ -169,64 +158,26 @@ establish a fresh backup.
 
 The next ordinary invocation reconciles an interrupted operation under the same
 lock. It checks bucket privacy/versioning, object inventory and multipart uploads
-before changing anything. Only FINAL, this transaction's safety and the staging
-key are admitted. Before replacement, recovery downloads FINAL and any retained
-safety, checking privacy, SQLite integrity and the recorded hashes (or original
-content MD5/size if safety verification had not finished).
+before changing anything. Only FINAL and the staging key are admitted. Recovery
+never reads the old FINAL.
 
-If FINAL already matches the expected new backup, recovery records success and
-finishes cleanup. If FINAL still matches the previous backup and complete
-staging matches the expected hashes, recovery copies that verified staging to
-FINAL and verifies it before committing success. If staging is absent and the
-previous FINAL is verified (or this is a first backup with no FINAL), recovery
-aborts the currently listed staging uploads, cleans up, and takes one fresh
-snapshot in the same scheduled invocation. It never resumes old multipart parts
-using bytes from a different snapshot.
+If complete staging exists, recovery verifies its privacy, hashes and SQLite
+integrity, copies it to FINAL and verifies FINAL before committing success. If
+staging is absent, recovery aborts the currently listed staging uploads, cleans
+up and takes one fresh snapshot in the same scheduled invocation. It never
+resumes old multipart parts using bytes from a different snapshot.
 
-A committed verified result resumes only cleanup, preserving its success time;
-it is never rolled back because of a recovery/cleanup failure. For interrupted
-deletes or aborts, fresh inventory establishes what remains; an already absent
-target is not deleted or aborted again. Cleanup without a pending mutation uses
-its durable checkpoints without downloading FINAL again. After cleanup of an
-unsuccessful attempt, the invocation proceeds with a fresh backup.
+A committed verified result resumes only cleanup, preserving its success time.
+For interrupted deletes or aborts, fresh inventory establishes what remains; an
+already absent target is not deleted or aborted again. Cleanup without a pending
+mutation uses its durable checkpoints without downloading FINAL again. After
+cleanup of an unsuccessful attempt, the invocation proceeds with a fresh backup.
 
 Reads that exhaust their retry budget defer recovery until the next scheduled
-invocation and record `recovery_error`. Missing required safety, mismatched contents, foreign objects
-or uploads, and unreadable or unrecognized state preserve the retained copies
-and require investigation. A missing staging object alone never authorizes
-clearing a pending operation. There is no separate recovery poller or controller,
-and no manual status reset is needed for a reconciled timeout.
-
-For read-only diagnosis of an unresolved transaction, the existing backup owner
-can check the current FINAL through the same transport under `backup.lock`:
-
-```sh
-python3 - <<'PY'
-import fcntl, json, os, runpy, tempfile
-from pathlib import Path
-b = runpy.run_path('/home/sfx/p/lm/scripts/backup_living_memory_s3.py')
-os.umask(0o077)
-try:
-    with (b['STATE_DIR'] / 'backup.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with tempfile.TemporaryDirectory(prefix='read-only-', dir=b['STATE_DIR']) as work:
-            observed = b['verify_download'](b['FINAL'], Path(work), 'observed')
-    print(json.dumps({'read_only_final': observed}))
-except Exception as error:
-    detail = getattr(error, 'transport', {'chain': b['exception_chain'](error)})
-    print(json.dumps({'read_only_error': detail}))
-    raise SystemExit(1)
-PY
-```
-
-Exit 0 verifies only the existing FINAL's privacy and downloaded bytes; exit 1
-reports the safe failure. This reads no live database, changes no remote object
-or status, and does not replay a pending mutation. It cannot reconstruct an old
-failure or prove a new upload succeeded. Reconciliation still requires fresh
-object/multipart inventory and the specific transaction's retained hashes;
-the owner's `objects()` and `multipart()` reads can use the same locked boundary.
-Retain their private results locally. Never reuse an old upload ID without a
-current inventory or call `run()` to diagnose an UNKNOWN effect.
+invocation and record `recovery_error`. Mismatched staging contents, foreign
+objects or uploads, and unreadable or unrecognized state preserve the retained
+copies and require investigation. There is no separate recovery poller or
+controller, and no manual status reset is needed for a reconciled timeout.
 
 The standalone script requires no LM service reload. Its offline regression is
 private source alongside the script:
@@ -246,7 +197,8 @@ HTTP and unavailable causes. A socket-forbidden real subprocess checks the
 diagnostic descriptor. Sensitive fixture messages stay out of status and
 reported output. Scheduled recovery scenarios cover applied and unapplied
 mutations, partial uploads, repeated interruptions, unavailable evidence and
-preservation of previous/verified copies. Read-retry cases verify the eight-attempt
+verified-result preservation. Success scenarios forbid reads of the previous
+FINAL. Read-retry cases verify the eight-attempt
 budget, powers-of-three pauses, partial download removal and permanent-error refusal.
 Multipart cases exercise the installed uploader's connection/send/response
 failures, immutable bytes, repeated part identity and exhausted attempts;
@@ -261,7 +213,6 @@ replacement host, download `global.sqlite3.gz` from the bucket using the private
 S3 configuration, unpack it, check the SQLite file's SHA-256 against a verified
 matching record in `status.json` if available, run `PRAGMA integrity_check`, and
 place it at `~/.local/share/living-memory/global.sqlite3` with the service user's
-ownership. If status describes a failed/unknown replacement, reconcile FINAL
-and its retained safety first. Remove any old `global.sqlite3-wal` and
+ownership. Remove any old `global.sqlite3-wal` and
 `global.sqlite3-shm` on the replacement host before starting the service. Never
 copy WAL files from an unrelated DB.
