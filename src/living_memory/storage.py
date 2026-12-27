@@ -11782,14 +11782,6 @@ class MemoryStore:
                     ON nodes(level, scope)
                     WHERE level = 'trace';
 
-                CREATE INDEX IF NOT EXISTS idx_nodes_concepts_content
-                    ON nodes(content)
-                    WHERE level IN ('concept', 'schema') AND decayed = 0;
-
-                CREATE INDEX IF NOT EXISTS idx_nodes_concepts_scope_content
-                    ON nodes(scope, content)
-                    WHERE level IN ('concept', 'schema') AND decayed = 0;
-
                 CREATE INDEX IF NOT EXISTS idx_nodes_concepts_level_id
                     ON nodes(level, id)
                     WHERE level IN ('concept', 'schema');
@@ -11798,6 +11790,8 @@ class MemoryStore:
                     ON nodes(level, scope, id, content_fingerprint)
                     WHERE decayed = 0;
 
+                DROP INDEX IF EXISTS idx_nodes_concepts_content;
+                DROP INDEX IF EXISTS idx_nodes_concepts_scope_content;
                 DROP INDEX IF EXISTS idx_nodes_active_scope_level;
                 DROP INDEX IF EXISTS idx_nodes_level_scope_active;
 

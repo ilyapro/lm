@@ -149,10 +149,11 @@ def test_storage_schema_has_uniform_nodes_fts_edges_indexes_and_weights(tmp_path
         }
         assert "idx_nodes_trace_time" in indexes
         assert "WHERE level = 'trace' AND decayed = 0" in indexes["idx_nodes_trace_time"]
-        assert "idx_nodes_concepts_content" in indexes
-        assert "level IN ('concept', 'schema') AND decayed = 0" in indexes[
-            "idx_nodes_concepts_content"
-        ]
+        assert "idx_nodes_concepts_content" not in indexes
+        assert "idx_nodes_concepts_scope_content" not in indexes
+        assert "idx_nodes_concepts_level_id" in indexes
+        assert "level IN ('concept', 'schema')" in indexes["idx_nodes_concepts_level_id"]
+        assert "idx_nodes_active_level_source" in indexes
         assert "idx_nodes_embedded_active_scope" in indexes
         assert "embedding IS NOT NULL" in indexes["idx_nodes_embedded_active_scope"]
         assert "idx_nodes_dedup" in indexes

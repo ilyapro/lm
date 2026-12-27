@@ -27,6 +27,13 @@ RETIRED_RECALL_INDEXES = {
     "idx_recall_pending_session",
 }
 
+RETIRED_NODE_INDEXES = {
+    "idx_nodes_concepts_content",
+    "idx_nodes_concepts_scope_content",
+}
+
+RETIRED_INDEXES = RETIRED_RECALL_INDEXES | RETIRED_NODE_INDEXES
+
 _ADDITIVE_TABLES = {
     "transcript_grounding_verdicts",
     "recall_credit_ledger",
@@ -167,6 +174,12 @@ def prepare_pre_ledger_schema(db_path: Path) -> dict[str, str]:
         for name in sorted(ADDITIVE_OBJECTS - _ADDITIVE_TABLES):
             # Indexes owned by the removed tables have already disappeared.
             conn.execute(f"DROP INDEX IF EXISTS {name}")
+        conn.execute("""CREATE INDEX idx_nodes_concepts_content
+            ON nodes(content)
+            WHERE level IN ('concept', 'schema') AND decayed = 0""")
+        conn.execute("""CREATE INDEX idx_nodes_concepts_scope_content
+            ON nodes(scope, content)
+            WHERE level IN ('concept', 'schema') AND decayed = 0""")
         conn.execute("""CREATE INDEX idx_recall_pending_agent
             ON recall_events(COALESCE(agent, ''), created_at DESC)
             WHERE feedback_applied = 0""")
@@ -194,6 +207,7 @@ def prepare_pre_ledger_schema(db_path: Path) -> dict[str, str]:
     before = schema_objects(db_path)
     assert ADDITIVE_OBJECTS.isdisjoint(before)
     assert "idx_recall_pending_agent" in before
+    assert RETIRED_NODE_INDEXES <= before.keys()
     for name, sql in _LEGACY_FTS.items():
         assert _normalized(before[name]) == _normalized(sql)
     assert schema_version(db_path) == "8"
@@ -211,10 +225,10 @@ def assert_schema_upgrade(before: dict[str, str], after: dict[str, str]) -> None
 
 
 def assert_preserved_schema(before: dict[str, str], after: dict[str, str]) -> None:
-    """Preserve DDL except task/external FTS upgrades and retired recall_events indexes."""
+    """Preserve DDL except task/external FTS upgrades and retired indexes."""
 
     for name, sql in before.items():
-        if name in RETIRED_RECALL_INDEXES:
+        if name in RETIRED_INDEXES:
             assert name not in after
             continue
         if name == "nodes_fts_content" and name not in after:
