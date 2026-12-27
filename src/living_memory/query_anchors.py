@@ -728,8 +728,31 @@ class _PreparedAnchorVectors:
             ),
         )
 
+    def _find_insert_positions(
+        self,
+        prepared: _PreparedAnchorVectors,
+        layout: Sequence[tuple[str, str]],
+    ) -> list[tuple[int, int, str]]:
+        """Return ``(merged_pos, prep_idx, scope)`` in scan order for full or partial layouts."""
+
+        new_map = {anchor_id: index for index, anchor_id in enumerate(prepared.ids)}
+        old_ids = self.ids
+        old_len = len(old_ids)
+        old_idx = 0
+        inserts: list[tuple[int, int, str]] = []
+        for anchor_id, scope in layout:
+            if old_idx < old_len and anchor_id == old_ids[old_idx]:
+                old_idx += 1
+            elif anchor_id in new_map:
+                inserts.append((old_idx + len(inserts), new_map[anchor_id], scope))
+        return inserts if old_idx == old_len and len(inserts) == len(new_map) else []
+
     def extend(
-        self, prepared: _PreparedAnchorVectors, layout: Sequence[tuple[str, str]],
+        self,
+        prepared: _PreparedAnchorVectors,
+        layout: Sequence[tuple[str, str]],
+        *,
+        insert_positions: Sequence[tuple[int, int, str]] | None = None,
     ) -> _PreparedAnchorVectors:
         """Merge prepared rows once, keeping the width's original scan order."""
 
@@ -738,76 +761,59 @@ class _PreparedAnchorVectors:
         if (
             _np is not None
             and self.ids
+            and self.by_scope
             and len(self.ids) >= _INCREMENTAL_MIN_ROWS
             and prepared._origins is None
             and len(prepared.ids) <= 64
             and self._overlay_rows + len(prepared.ids) < _INCREMENTAL_DELTA_LIMIT
             and self._tombstones < _INCREMENTAL_DELTA_LIMIT
-            and len(self.ids) + len(prepared.ids) == len(layout)
+            and len(self.ids) + len(prepared.ids) <= len(layout)
         ):
-            new_map = {anchor_id: index for index, anchor_id in enumerate(prepared.ids)}
-            inserts = []
-            if len(prepared.ids) <= 4 and prepared.by_scope:
-                prepared_scopes = {
-                    prepared.ids[int(index)]: scope
-                    for scope, indices in prepared.by_scope.items()
-                    for index in indices
-                }
-                try:
-                    inserts = sorted(
-                        (layout.index((anchor_id, prepared_scopes[anchor_id])), index,
-                         prepared_scopes[anchor_id])
-                        for anchor_id, index in new_map.items()
-                    )
-                except (AttributeError, ValueError):
-                    inserts = []
-            if len(inserts) != len(prepared.ids):
-                inserts = [
-                    (pos, new_map[anchor_id], scope)
-                    for pos, (anchor_id, scope) in enumerate(layout)
-                    if anchor_id in new_map
-                ]
             known_ids = self._known_ids or _IncrementalIds(frozenset(self.ids))
-            if len(inserts) == len(prepared.ids) and not any(
-                anchor_id in known_ids for anchor_id in new_map
-            ):
-                total = len(layout)
-                old_origins = (
-                    _np.arange(len(self.ids), dtype=_np.intp)
-                    if self._origins is None else self._origins
+            if not any(anchor_id in known_ids for anchor_id in prepared.ids):
+                inserts = (
+                    list(insert_positions)
+                    if insert_positions is not None
+                    else self._find_insert_positions(prepared, layout)
                 )
-                origins = _np.empty(total, dtype=_np.intp)
-                overlay_start = self._overlay_rows
-                src = 0
-                dst = 0
-                for pos, prep_idx, _scope in inserts:
-                    chunk = pos - dst
-                    if chunk:
-                        origins[dst:pos] = old_origins[src:src + chunk]
-                        src += chunk
-                    origins[pos] = -(overlay_start + prep_idx) - 1
-                    dst = pos + 1
-                if src < len(self.ids):
-                    origins[dst:] = old_origins[src:]
-                blocks = self._blocks + (_AnchorVectorBlock(
-                    overlay_start, prepared.matrix, prepared.safe_norms, prepared.nonzero,
-                ),)
-                ids_list = list(self.ids)
-                for pos, prep_idx, _scope in inserts:
-                    ids_list.insert(pos, prepared.ids[prep_idx])
-                ids = tuple(ids_list)
-                ins_pos = _np.asarray([pos for pos, _, _ in inserts], dtype=_np.intp)
-                scope_map = (
-                    self.by_scope if isinstance(self.by_scope, _IncrementalScopes)
-                    else _IncrementalScopes.from_compact(self.by_scope, len(self.ids))
-                )
-                by_scope = scope_map.insert(
-                    ins_pos, [scope for _pos, _prep_idx, scope in inserts],
-                )
-                return _PreparedAnchorVectors(
-                    ids, self.matrix, self.safe_norms, self.nonzero, by_scope,
-                    blocks, origins, self._tombstones, known_ids.add(prepared.ids),
-                )
+                if len(inserts) == len(prepared.ids):
+                    total = len(self.ids) + len(prepared.ids)
+                    old_origins = (
+                        _np.arange(len(self.ids), dtype=_np.intp)
+                        if self._origins is None else self._origins
+                    )
+                    origins = _np.empty(total, dtype=_np.intp)
+                    ids_list: list[str] = []
+                    overlay_start = self._overlay_rows
+                    src = 0
+                    dst = 0
+                    for pos, prep_idx, _scope in inserts:
+                        chunk = pos - dst
+                        if chunk:
+                            origins[dst:pos] = old_origins[src:src + chunk]
+                            ids_list.extend(self.ids[src:src + chunk])
+                            src += chunk
+                        origins[pos] = -(overlay_start + prep_idx) - 1
+                        ids_list.append(prepared.ids[prep_idx])
+                        dst = pos + 1
+                    if src < len(self.ids):
+                        origins[dst:] = old_origins[src:]
+                        ids_list.extend(self.ids[src:])
+                    blocks = self._blocks + (_AnchorVectorBlock(
+                        overlay_start, prepared.matrix, prepared.safe_norms, prepared.nonzero,
+                    ),)
+                    ins_pos = _np.asarray([pos for pos, _, _ in inserts], dtype=_np.intp)
+                    scope_map = (
+                        self.by_scope if isinstance(self.by_scope, _IncrementalScopes)
+                        else _IncrementalScopes.from_compact(self.by_scope, len(self.ids))
+                    )
+                    by_scope = scope_map.insert(
+                        ins_pos, [scope for _pos, _prep_idx, scope in inserts],
+                    )
+                    return _PreparedAnchorVectors(
+                        tuple(ids_list), self.matrix, self.safe_norms, self.nonzero, by_scope,
+                        blocks, origins, self._tombstones, known_ids.add(prepared.ids),
+                    )
         if _np is not None and (self._origins is not None or prepared._origins is not None):
             self = self._compact()
             prepared = prepared._compact()

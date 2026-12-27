@@ -641,3 +641,119 @@ def test_empty_corpus_to_live_transition_via_delta(
         store.upsert_query_anchor_edge(a.id, node.id, weight=0.95)
         _assert_full_parity(store, warm, model, [("first ever anchor", "global")])
         assert warm._anchor_vectors.has_anchors is True
+
+
+@pytest.mark.parametrize("mode", ["scope_id", "scope_rowid", "rowid"])
+def test_partial_warmup_delta_preserves_base_matrix_and_deferred_expansion_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    """Small delta inserts/decays/revives into a warmed scope must reuse the base matrix
+    while other scopes remain pending, and stay equivalent through deferred scope expansion.
+    """
+    np = pytest.importorskip("numpy")
+    monkeypatch.setenv("LM_RECALL_MIN_SCORE", "off")
+    width = 16
+    model = LocalEmbeddingModel(backend="hash", dimensions=width)
+    enc = model.encoder_id()
+    assert enc is not None
+    rng = np.random.default_rng(5150)
+    tie = np.ones(width, dtype="<f4")
+    path = tmp_path / f"partial-{mode}.db"
+
+    with MemoryStore(path) as store, MemoryStore(path) as cold_store:
+        node = store.create_node(
+            node_id="target-0", level="trace", content="anchor target payload",
+            context={"scope": "global"},
+        )
+        # Seed 1050 global (>= _INCREMENTAL_MIN_ROWS) plus two pending scopes interleaved.
+        rows = []
+        for k in range(1050):
+            prefix = "z" if k % 2 == 0 else "a"
+            for sc in ("global", "project:alpha", "project:beta"):
+                if sc != "global" and k >= 80:
+                    continue
+                aid = f"{prefix}-{sc.replace(':', '-')}-{k:04d}"
+                vec = tie.tolist() if k < 3 else rng.uniform(-1.0, 1.0, width).astype("<f4").tolist()
+                rows.append((aid, sc, f"query {aid}", vec))
+        with store.transaction():
+            for aid, sc, qtext, vec in rows:
+                store.insert_query_anchor(
+                    anchor_id=aid, scope=sc, query=qtext,
+                    fingerprint=recall_fingerprint(qtext, sc),
+                    embedding=EncodedVector(vec, enc),
+                )
+        store.upsert_query_anchor_edge(rows[0][0], node.id, weight=0.9)
+
+        if mode != "scope_id":
+            store.connection.execute("DROP INDEX IF EXISTS idx_query_anchors_scope_active")
+            if mode == "scope_rowid":
+                store.connection.execute(
+                    "CREATE INDEX idx_query_anchors_scope_active "
+                    "ON query_anchors(scope) WHERE decayed = 0"
+                )
+            store.connection.commit()
+            store._has_covering_anchor_layout_index = None
+            if mode == "rowid":
+                store.connection.execute("ANALYZE")
+                store.connection.commit()
+
+        warm = MemoryRecallService(store, embedder=model)
+        space = (enc, True)
+        key = (width, space)
+        src = warm._anchor_vector_source(enc)
+        assert src is not None
+        base_matrix = src.query_anchor_corpus(width, ["global"], space=space).matrix
+        assert src.order_modes[key] == mode
+        assert src.pending[key] == {"project:alpha", "project:beta"}
+        counts = _count_reloads(monkeypatch, store)
+
+        # Single insert into warmed global + batch (global, pending alpha, brand-new scope) + decay/revive.
+        store.insert_query_anchor(
+            anchor_id="m-ins-single", scope="global", query="single warm insert",
+            fingerprint=recall_fingerprint("single warm insert", "global"),
+            embedding=EncodedVector(tie.tolist(), enc),
+        )
+        src = warm._anchor_vector_source(enc)
+        assert src.by_width[key].matrix is base_matrix
+        assert src.pending[key] == {"project:alpha", "project:beta"}
+
+        with store.transaction():
+            store.decay_query_anchor("z-global-0200", "retired")
+            store.decay_query_anchor("z-project-alpha-0010", "retired")
+            store.insert_query_anchor(
+                anchor_id="m-ins-batch-g", scope="global", query="batch warm",
+                fingerprint=recall_fingerprint("batch warm", "global"),
+                embedding=EncodedVector(rng.uniform(-1.0, 1.0, width).astype("<f4").tolist(), enc),
+            )
+            store.insert_query_anchor(
+                anchor_id="m-ins-batch-p", scope="project:alpha", query="batch pending",
+                fingerprint=recall_fingerprint("batch pending", "project:alpha"),
+                embedding=EncodedVector(tie.tolist(), enc),
+            )
+            store.insert_query_anchor(
+                anchor_id="m-ins-batch-new", scope="project:new", query="batch new scope",
+                fingerprint=recall_fingerprint("batch new scope", "project:new"),
+                embedding=EncodedVector(tie.tolist(), enc),
+            )
+        store.reinforce_query_anchor("z-global-0200")
+
+        src = warm._anchor_vector_source(enc)
+        assert src.by_width[key].matrix is base_matrix
+        assert src.pending[key] == {"project:alpha", "project:beta"}
+        assert "m-ins-batch-p" not in src.by_width[key].ids
+        assert counts == {"layout": 0, "vectors": 0, "foreign_queries": 0, "live_scopes": 0}
+
+        # Verify exact ranking parity before and after expanding deferred scopes.
+        query_vec = tie.tolist()
+        for scopes in (["global"], ["project:new", "global"], ["project:alpha", "global"], None):
+            warm_src = warm._anchor_vector_source(enc)
+            cold_src = MemoryRecallService(cold_store, embedder=model)._anchor_vector_source(enc)
+            assert qa._rank_anchors(
+                warm_src, query_vec, scopes, min_similarity=-1.0, limit=25, space=space,
+            ) == qa._rank_anchors(
+                cold_src, query_vec, scopes, min_similarity=-1.0, limit=25, space=space,
+            )
+
+        assert warm._anchor_vector_source(enc).pending[key] == set()
+        assert counts["layout"] == 0
+        assert counts["vectors"] == 2  # exactly once for project:alpha, once for project:beta

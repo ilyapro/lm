@@ -18,7 +18,7 @@ import json
 import logging
 import os
 import re
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import ChainMap, Counter, OrderedDict, defaultdict, deque
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -841,85 +841,93 @@ def _merge_layout_rows(
     rowids: array,
     entering: Sequence[AnchorMutationRow],
     order_mode: str,
-) -> tuple[_AnchorLayout, array]:
-    if order_mode == "scope_id":
-        additions = sorted(entering, key=lambda row: (row.scope, row.anchor_id))
-    elif order_mode == "scope_rowid":
-        additions = sorted(entering, key=lambda row: (row.scope, row.rowid))
-    else:
-        additions = sorted(entering, key=lambda row: row.rowid)
+) -> tuple[_AnchorLayout, array, list[AnchorMutationRow], list[int]]:
+    old_ids = layout.ids
+    old_codes = layout.scope_codes
+    old_names = layout.scope_names
+    n = len(old_ids)
 
-    names = list(layout.scope_names)
+    if order_mode == "scope_id":
+        row_key: Callable[[AnchorMutationRow], Any] = lambda row: (row.scope, row.anchor_id)
+        old_key: Callable[[int], Any] = lambda idx: (old_names[old_codes[idx]], old_ids[idx])
+    elif order_mode == "scope_rowid":
+        row_key = lambda row: (row.scope, row.rowid)
+        old_key = lambda idx: (old_names[old_codes[idx]], rowids[idx])
+    else:
+        row_key = lambda row: row.rowid
+        old_key = lambda idx: rowids[idx]
+
+    additions = sorted(entering, key=row_key)
+    names = list(old_names)
     lookup = dict(layout._scope_lookup)
-    add_codes: list[int] = []
+    indices = range(n)
+    merged_ids: list[str] = []
+    merged_codes = array("I")
+    merged_rowids = array("q")
+    insert_old_positions: list[int] = []
+    src = 0
     for row in additions:
         code = lookup.get(row.scope)
         if code is None:
             code = len(names)
             lookup[row.scope] = code
             names.append(row.scope)
-        add_codes.append(code)
-
-    merged_ids: list[str] = []
-    merged_codes = array("I")
-    merged_rowids = array("q")
-    old_ids = layout.ids
-    old_codes = layout.scope_codes
-    old_names = layout.scope_names
-    i = 0
-    j = 0
-    n = len(old_ids)
-    m = len(additions)
-    if order_mode == "scope_id":
-        while i < n and j < m:
-            row = additions[j]
-            if (old_names[old_codes[i]], old_ids[i]) <= (row.scope, row.anchor_id):
-                merged_ids.append(old_ids[i])
-                merged_codes.append(old_codes[i])
-                merged_rowids.append(rowids[i])
-                i += 1
-            else:
-                merged_ids.append(row.anchor_id)
-                merged_codes.append(add_codes[j])
-                merged_rowids.append(row.rowid)
-                j += 1
-    elif order_mode == "scope_rowid":
-        while i < n and j < m:
-            row = additions[j]
-            if (old_names[old_codes[i]], rowids[i]) <= (row.scope, row.rowid):
-                merged_ids.append(old_ids[i])
-                merged_codes.append(old_codes[i])
-                merged_rowids.append(rowids[i])
-                i += 1
-            else:
-                merged_ids.append(row.anchor_id)
-                merged_codes.append(add_codes[j])
-                merged_rowids.append(row.rowid)
-                j += 1
-    else:
-        while i < n and j < m:
-            row = additions[j]
-            if rowids[i] <= row.rowid:
-                merged_ids.append(old_ids[i])
-                merged_codes.append(old_codes[i])
-                merged_rowids.append(rowids[i])
-                i += 1
-            else:
-                merged_ids.append(row.anchor_id)
-                merged_codes.append(add_codes[j])
-                merged_rowids.append(row.rowid)
-                j += 1
-    if i < n:
-        merged_ids.extend(old_ids[i:])
-        merged_codes.extend(old_codes[i:])
-        merged_rowids.extend(rowids[i:])
-    while j < m:
-        row = additions[j]
+        old_pos = bisect_right(indices, row_key(row), src, n, key=old_key)
+        insert_old_positions.append(old_pos)
+        if old_pos > src:
+            merged_ids.extend(old_ids[src:old_pos])
+            merged_codes.extend(old_codes[src:old_pos])
+            merged_rowids.extend(rowids[src:old_pos])
+            src = old_pos
         merged_ids.append(row.anchor_id)
-        merged_codes.append(add_codes[j])
+        merged_codes.append(code)
         merged_rowids.append(row.rowid)
-        j += 1
-    return _AnchorLayout(tuple(merged_ids), merged_codes, tuple(names), lookup), merged_rowids
+    if src < n:
+        merged_ids.extend(old_ids[src:])
+        merged_codes.extend(old_codes[src:])
+        merged_rowids.extend(rowids[src:])
+    return (
+        _AnchorLayout(tuple(merged_ids), merged_codes, tuple(names), lookup),
+        merged_rowids,
+        additions,
+        insert_old_positions,
+    )
+
+
+def _prepared_insert_positions(
+    base_layout: _AnchorLayout,
+    old_pending: set[str],
+    corpus_len: int,
+    to_materialize: Sequence[tuple[int, AnchorMutationRow]],
+) -> list[tuple[int, int, str]] | None:
+    """Map pre-merge layout insertion indices into prepared-corpus indices."""
+
+    n = len(base_layout)
+    if not old_pending:
+        if corpus_len != n:
+            return None
+        return [
+            (old_pos + prep_idx, prep_idx, row.scope)
+            for prep_idx, (old_pos, row) in enumerate(to_materialize)
+        ]
+    if _np is None:
+        return None
+    codes = _np.frombuffer(base_layout.scope_codes, dtype=base_layout.scope_codes.typecode)
+    is_warm = _np.asarray(
+        [name not in old_pending for name in base_layout.scope_names], dtype=bool,
+    )
+    warm_count = 0
+    prev_pos = 0
+    inserts: list[tuple[int, int, str]] = []
+    for prep_idx, (old_pos, row) in enumerate(to_materialize):
+        if old_pos == n:
+            warm_count = corpus_len
+            prev_pos = n
+        elif old_pos > prev_pos:
+            warm_count += int(_np.count_nonzero(is_warm[codes[prev_pos:old_pos]]))
+            prev_pos = old_pos
+        inserts.append((warm_count + prep_idx, prep_idx, row.scope))
+    return inserts
 
 
 @dataclass(frozen=True, slots=True)
@@ -1079,7 +1087,12 @@ class _AnchorVectorCache:
             if entering and order_mode is None:
                 return None
 
+            removed_pending = False
             if leaving_ids:
+                pending_codes = (
+                    {layout._scope_lookup[s] for s in old_pending if s in layout._scope_lookup}
+                    if old_pending else ()
+                )
                 kept_ids: list[str] = []
                 kept_codes = array("I")
                 has_rids = bool(old_rowids) and len(old_rowids) == len(layout)
@@ -1090,11 +1103,15 @@ class _AnchorVectorCache:
                             kept_ids.append(aid)
                             kept_codes.append(code)
                             kept_rowids.append(rowid)
+                        elif code in pending_codes:
+                            removed_pending = True
                 else:
                     for aid, code in zip(layout.ids, layout.scope_codes):
                         if aid not in leaving_ids:
                             kept_ids.append(aid)
                             kept_codes.append(code)
+                        elif code in pending_codes:
+                            removed_pending = True
                 updated_layout = _AnchorLayout(
                     tuple(kept_ids), kept_codes, layout.scope_names, layout._scope_lookup,
                 )
@@ -1105,36 +1122,54 @@ class _AnchorVectorCache:
                 updated_layout = layout
                 updated_rowids = old_rowids
 
+            base_layout = updated_layout
+            additions: list[AnchorMutationRow] = []
+            insert_old_positions: list[int] = []
             if entering:
                 assert order_mode is not None
-                updated_layout, updated_rowids = _merge_layout_rows(
-                    updated_layout, updated_rowids, entering, order_mode,
+                updated_layout, updated_rowids, additions, insert_old_positions = (
+                    _merge_layout_rows(base_layout, updated_rowids, entering, order_mode)
                 )
-                present_scopes = (
-                    {updated_layout.scope_names[c] for c in set(updated_layout.scope_codes)}
-                    if old_pending else set()
-                )
+
+            if not old_pending:
+                updated_pending = set()
+            elif not removed_pending:
+                updated_pending = set(old_pending)
+            else:
+                present_scopes = {
+                    updated_layout.scope_names[c] for c in set(updated_layout.scope_codes)
+                }
                 updated_pending = present_scopes & old_pending
-                to_materialize = [row for row in entering if row.scope not in updated_pending]
+
+            if entering:
+                to_materialize = [
+                    (old_pos, row)
+                    for old_pos, row in zip(insert_old_positions, additions)
+                    if row.scope not in updated_pending
+                    and row.new_dimensions is not None
+                    and row.blob is not None
+                ]
                 if to_materialize:
                     prepared = _prepare_anchor_vectors(
                         (
                             (row.anchor_id, row.scope, row.new_dimensions, row.blob)
-                            for row in to_materialize
-                            if row.new_dimensions is not None and row.blob is not None
+                            for _old_pos, row in to_materialize
                         ),
                         width,
                         index_scopes=True,
                     )
                     if corpus is None:
                         corpus = _PreparedAnchorVectors((), (), (), ())
-                    corpus = corpus.extend(prepared, updated_layout)
-            else:
-                present_scopes = (
-                    {updated_layout.scope_names[c] for c in set(updated_layout.scope_codes)}
-                    if old_pending else set()
-                )
-                updated_pending = present_scopes & old_pending
+                    insert_positions = (
+                        _prepared_insert_positions(
+                            base_layout, old_pending, len(corpus.ids), to_materialize,
+                        )
+                        if corpus.ids and len(prepared.ids) == len(to_materialize)
+                        else None
+                    )
+                    corpus = corpus.extend(
+                        prepared, updated_layout, insert_positions=insert_positions,
+                    )
 
             new_layouts[key] = updated_layout
             new_pending[key] = updated_pending

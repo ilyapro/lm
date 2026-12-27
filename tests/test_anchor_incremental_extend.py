@@ -283,3 +283,67 @@ def test_pure_python_incremental_api_fallback(monkeypatch):
     assert qa._rank_anchors(
         store, [1.0, 0.0, 0.0], ["global"], min_similarity=-1.0, limit=5,
     ) == expected
+
+
+def test_partial_layout_extend_reuses_base_matrix_and_matches_after_deferred_expansion():
+    rng = np.random.default_rng(8801)
+    width = 16
+    tie = np.ones(width, dtype="<f4")
+    # Interleaved layout: 1100 global (warmed), 12 project:small (pending), 120 project:large (pending).
+    full_layout = []
+    vectors = {}
+    for index in range(1100):
+        aid = f"g{index:04d}"
+        full_layout.append((aid, "global"))
+        vectors[aid] = tie.copy() if index < 3 else rng.uniform(-1.0, 1.0, width).astype("<f4")
+        if index < 12:
+            sid = f"s{index:04d}"
+            full_layout.append((sid, "project:small"))
+            vectors[sid] = rng.uniform(-1.0, 1.0, width).astype("<f4")
+        if index < 120:
+            lid = f"l{index:04d}"
+            full_layout.append((lid, "project:large"))
+            vectors[lid] = rng.uniform(-1.0, 1.0, width).astype("<f4")
+
+    warm_layout = [item for item in full_layout if item[1] == "global"]
+    corpus = prepared([(aid, sc, vectors[aid]) for aid, sc in warm_layout], width)
+    base = corpus.matrix
+
+    # Insert 3 warmed global rows (front, middle, back) into full_layout while other scopes stay pending.
+    additions = [
+        (0, "g_first", "global", tie.copy()),
+        (len(full_layout) // 2, "g_mid", "global", rng.uniform(-1.0, 1.0, width).astype("<f4")),
+        (len(full_layout) + 2, "g_last", "global", np.zeros(width, dtype="<f4")),
+    ]
+    for pos, aid, sc, vec in additions:
+        full_layout.insert(pos, (aid, sc))
+        vectors[aid] = vec
+
+    corpus = corpus.extend(
+        prepared([(aid, sc, vec) for _pos, aid, sc, vec in additions], width),
+        full_layout,
+    )
+    assert corpus.matrix is base
+    expected_warm = [item for item in full_layout if item[1] == "global"]
+    assert_layout(corpus, expected_warm)
+
+    # Expand small pending scope (<= 64 rows): still reuses base matrix.
+    small_rows = [(aid, sc, vectors[aid]) for aid, sc in full_layout if sc == "project:small"]
+    corpus = corpus.extend(prepared(small_rows, width), full_layout)
+    assert corpus.matrix is base
+    assert_layout(corpus, [item for item in full_layout if item[1] != "project:large"])
+
+    # Expand large pending scope (> 64 rows): compacts into full scan order.
+    large_rows = [(aid, sc, vectors[aid]) for aid, sc in full_layout if sc == "project:large"]
+    corpus = corpus.extend(prepared(large_rows, width), full_layout)
+    assert_layout(corpus, full_layout)
+
+    reference = prepared([(aid, sc, vectors[aid]) for aid, sc in full_layout], width)
+    np.testing.assert_array_equal(corpus._dense_selection(slice(None))[0], reference.matrix)
+    store = SimpleNamespace(query_anchor_corpus=lambda *_, **__: corpus)
+    ref_store = SimpleNamespace(query_anchor_corpus=lambda *_, **__: reference)
+    query = tie.tolist()
+    for scopes in (["global"], ["project:small", "global"], None):
+        assert qa._rank_anchors(store, query, scopes, min_similarity=-1.0, limit=20) == (
+            qa._rank_anchors(ref_store, query, scopes, min_similarity=-1.0, limit=20)
+        )
