@@ -239,6 +239,11 @@ def test_unmigrated_readonly_snapshot_fallback_and_parity(
             for nid, cidx, buf in store.iter_chunk_embedding_rows(scope="project:hot")
         ]
         expected_fts = store.search_content_ids("alpha harbor", scope="project:hot", limit=10)
+        expected_triggers = store.schema_triggers(None)
+        expected_triggers_hot = store.schema_triggers("project:hot")
+        expected_dedup = store.get_recall_schema_dedup_metadata(ids.values())
+        expected_browse = store.list_concept_browse_fields(scope="project:hot", limit=10)
+        expected_concepts = [n.id for n in store.list_nodes(level="concept", limit=20)]
 
     # Strip new domain-revision metadata/triggers and new/upgraded indexes to simulate a pre-release snapshot.
     with closing(sqlite3.connect(db_path)) as raw, raw:
@@ -262,6 +267,14 @@ def test_unmigrated_readonly_snapshot_fallback_and_parity(
         )
         raw.execute("DROP INDEX IF EXISTS idx_query_anchors_scope_active")
         raw.execute("CREATE INDEX idx_query_anchors_scope_active ON query_anchors(scope) WHERE decayed = 0")
+        raw.execute(
+            "CREATE INDEX idx_nodes_concepts_content ON nodes(content) "
+            "WHERE level IN ('concept', 'schema') AND decayed = 0"
+        )
+        raw.execute(
+            "CREATE INDEX idx_nodes_concepts_scope_content ON nodes(scope, content) "
+            "WHERE level IN ('concept', 'schema') AND decayed = 0"
+        )
 
     with ReadOnlyAuditStore.open_path(db_path) as ro:
         assert ro.connection.total_changes == 0
@@ -276,6 +289,11 @@ def test_unmigrated_readonly_snapshot_fallback_and_parity(
             for nid, cidx, buf in ro.iter_chunk_embedding_rows(scope="project:hot")
         ]
         assert got_chunks == expected_chunks
+        assert ro.schema_triggers(None) == expected_triggers
+        assert ro.schema_triggers("project:hot") == expected_triggers_hot
+        assert ro.get_recall_schema_dedup_metadata(ids.values()) == expected_dedup
+        assert ro.list_concept_browse_fields(scope="project:hot", limit=10) == expected_browse
+        assert [n.id for n in ro.list_nodes(level="concept", limit=20)] == expected_concepts
         assert ro.connection.total_changes == 0
 
 
