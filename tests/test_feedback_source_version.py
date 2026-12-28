@@ -122,12 +122,12 @@ def test_changed_source_cannot_confirm_prior_lookup_or_cancel_negative(runtime, 
 
 def test_fresh_delivery_and_recorded_attestation_remain_independent(runtime):
     mcp, store, full, _, event = runtime
-    first = attest_recall_usage(store, event, [full.content])
+    first = attest_recall_usage(store, event, ["paper receipts"])
     assert first["grounded_node_ids"] == [full.id]
     new = QUERY + " " + BODIES[3]
     store.update_node(full.id, content=new)
     before = _snapshot(store, [full.id])
-    assert attest_recall_usage(store, event, [full.content]) == dict(first, replay=True)
+    assert attest_recall_usage(store, event, ["paper receipts"]) == dict(first, replay=True)
     closing = store.append_trace(UNRELATED_TRACE, {"scope": SCOPE})
     receipt = attest_recall_usage(store, event, [BODIES[3]], trace_id=closing.id)
     assert not receipt["credited"] and receipt["closed_by_attestation"]
@@ -193,3 +193,16 @@ def test_legacy_delivery_still_checks_lookup_response_against_writer(runtime, mo
     monkeypatch.setattr(store, "record_lookup_event", audit)
     mcp.tools["memory_lookup"](node_ids=[full.id, snippet.id])
     assert store.credited_node_ids(event.id) == {snippet.id}
+
+
+def test_pending_events_validate_same_id_separately(runtime):
+    mcp, store, full, _, old = runtime
+    store.update_node(full.id, content=QUERY + " " + BODIES[3])
+    fresh = _recall(mcp)["recall_event_id"]
+    reply = _remember(mcp, BODIES[3])
+    trace = store.get_node(reply["node"]["id"])
+    assert [row["id"] for row in trace.provenance["prior_recalls"]] == [fresh, old]
+    assert not store.credited_node_ids(old)
+    assert store.credited_node_ids(fresh) == {full.id}
+    anchor, = store.list_query_anchors()
+    assert _edges(store, anchor.id)[full.id][1] == 1
