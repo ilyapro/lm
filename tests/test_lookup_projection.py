@@ -148,6 +148,48 @@ def test_context_key_distinguishes_nul_from_prefix(runtime, nul_first):
     asyncio.run(scenario())
 
 
+def test_lookup_supersedes_matches_full_provenance(runtime):
+    mcp, _ = runtime
+    store = mcp.memory_store
+    alias = "supersedes\x00foo"
+    cases = [
+        {alias: "alias"},
+        {"supersedes": None},
+        {"supersedes": False},
+        {"supersedes": [10**40, True], alias: "alias"},
+        {alias: "alias", "supersedes": {"id": "actual"}},
+        {alias: "alias", "supersedes": None},
+    ]
+    ids = []
+    for index, fields in enumerate(cases):
+        node = store.create_node(level="trace", content=f"Note {index}", provenance=fields)
+        ids.append(node.id)
+        # The writer sorts keys. Also exercise stored alias-first objects.
+        if list(fields) != sorted(fields):
+            with store.transaction():
+                store.connection.execute(
+                    "UPDATE nodes SET provenance = ? WHERE id = ?", (json.dumps(fields), node.id),
+                )
+    store.create_connection(ids[3], ids[1], "supersedes")
+    store.soft_delete_node(ids[4], "expired")
+
+    async def scenario():
+        async with Client(mcp) as client:
+            full = (await client.call_tool("memory_lookup", {"node_ids": ids, "view": "full"})).data
+            brief = (await client.call_tool("memory_lookup", {"node_ids": ids})).data
+            assert [item["id"] for item in brief["results"]] == ids
+            for source, item in zip(full["results"], brief["results"], strict=True):
+                assert item == knowledge_node(source) | {
+                    "superseded": source["superseded"], "superseded_by": source["superseded_by"],
+                }
+            assert brief["results"][0]["superseded"] is False
+            assert brief["results"][1]["superseded_by"] == [ids[3]]
+            assert brief["results"][4]["decayed"] is True
+
+    asyncio.run(scenario())
+    assert len(_lookup_events(store)) == 2 * len(ids)
+
+
 def test_projection_uses_stored_corrections_and_shared_shaping(runtime):
     mcp, _ = runtime
     store = mcp.memory_store
