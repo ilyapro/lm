@@ -5858,18 +5858,18 @@ class MemoryStore:
                 AS credited""")
         # Keep the ordered event choice outside the JSON query: sorting a
         # session-wide join can evaluate older bodies before its first hit.
-        membership = f"""
-        SELECT {", ".join(columns)}
-        FROM recall_events AS event
-        JOIN json_each(CASE json_type(event.results)
-            WHEN 'array' THEN event.results ELSE '[]' END) AS result
-        WHERE event.rowid = :event_rowid
-          AND CASE WHEN result.type = 'object'
-              THEN json_type(result.value, '$.node_id') END = 'text'
-          AND CASE WHEN result.type = 'object'
-              THEN json_extract(result.value, '$.node_id') END
-              IN (SELECT value FROM json_each(:requested))
-        ORDER BY result.key
+        membership_sql = f"""
+            SELECT {", ".join(columns)}
+            FROM recall_events AS event
+            JOIN json_each(CASE json_type(event.results)
+                WHEN 'array' THEN event.results ELSE '[]' END) AS result
+            WHERE event.rowid = :event_rowid
+              AND CASE WHEN result.type = 'object'
+                  THEN json_type(result.value, '$.node_id') END = 'text'
+              AND CASE WHEN result.type = 'object'
+                  THEN json_extract(result.value, '$.node_id') END
+                  IN (SELECT value FROM json_each(:requested))
+            ORDER BY result.key
         """
         # Candidate identity and membership must come from the same read snapshot.
         with (
@@ -5878,14 +5878,14 @@ class MemoryStore:
         ):
             hits: dict[str, dict[str, Any]] = {}
             by_event: dict[int, list[dict[str, Any]]] = {}
-            requested = None
+            remaining_json = None
             for event in events:
                 if not _in_delivery_window(event, earliest, latest):
                     continue
-                if requested is None:
-                    requested = _json_dumps(sorted(remaining))
+                if remaining_json is None:
+                    remaining_json = _json_dumps(sorted(remaining))
                 rows = self._conn.execute(
-                    membership, {"event_rowid": event["event_rowid"], "requested": requested},
+                    membership_sql, {"event_rowid": event["event_rowid"], "requested": remaining_json},
                 )
                 try:
                     for row in rows:
@@ -5894,7 +5894,7 @@ class MemoryStore:
                         if node_id not in remaining:
                             continue
                         remaining.remove(node_id)
-                        requested = None
+                        remaining_json = None
                         hit = {}
                         if ranked:
                             hit.update(event_id=event["id"], rank=row["rank"], result=result)
