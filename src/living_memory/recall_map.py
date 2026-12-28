@@ -26,6 +26,7 @@ cadence compares a persisted pool digest before rebuilding an unchanged offer.
 from __future__ import annotations
 
 from array import array
+from bisect import insort
 from collections import Counter, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -702,51 +703,6 @@ class _Group:
     #: Bounded TF order and corpus order for naming only, never cached in templates.
     candidates: dict[str, int] | None = None
     ranked: list[str] | None = None
-
-
-@dataclass(slots=True)
-class _FilterJournal:
-    """What the filter removed on one build, before the budget names it.
-
-    Two populations, kept apart all the way to the wire. They answer different
-    questions — ``withheld`` says the gate found nothing worth saying,
-    ``dropped`` says the channel had no room for something that was — and the
-    no-silent-caps rule is only satisfied if a field reader can tell which.
-
-    Order is the report order: the gate's refusals first, largest first, then
-    the budget's drops newest-first. Both halves therefore lead with the
-    cluster whose removal cost the reader most, which is what survives when
-    :data:`FILTER_JOURNAL_NAMES` takes the tail.
-    """
-
-    withheld: list[FilteredCluster] = field(default_factory=list)
-    dropped: list[FilteredCluster] = field(default_factory=list)
-    #: Names are forensic convenience, not the honesty guarantee.  ``_fit``
-    #: lowers this only after breadth reaches its floor and before gist does.
-    name_limit: int = FILTER_JOURNAL_NAMES
-
-    def entries(self) -> list[FilteredCluster]:
-        return [*self.withheld, *self.dropped]
-
-    def names(self) -> tuple[FilteredCluster, ...]:
-        return tuple(self.entries()[: self.name_limit])
-
-    def omitted(self) -> int:
-        return max(0, len(self.entries()) - len(self.names()))
-
-    def drop_name(self) -> bool:
-        """Give one currently visible name to the gist budget."""
-
-        visible = len(self.names())
-        if visible <= 0:
-            return False
-        self.name_limit = visible - 1
-        return True
-
-    def block(self) -> dict[str, Any] | None:
-        return _filter_block(
-            len(self.withheld), len(self.dropped), self.names(), self.omitted()
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1563,7 +1519,7 @@ class RecallMapBuilder:
             pool_size=len(pool),
             selection=selection,
         )
-        if built is not None and pool_digest is not None and not built.clusters:
+        if pool_digest is not None and not built.clusters:
             # A reprieved key that rebuilt its map and found nothing deliverable
             # in it did not wake up. The wire says so — a marker, not an empty
             # uncollapsed map — and the marker carries the digest of the pool
@@ -1578,13 +1534,8 @@ class RecallMapBuilder:
                 selection=selection,
                 pool_digest=pool_digest,
             )
-        if built is not None:
-            # A journal-only map reaches the server so a fully gated pool does
-            # not disappear from field evidence, but it offered the agent no
-            # cluster and therefore must not advance the curtail offer count.
-            self._note_delivery(
-                work, offered=bool(built.clusters)
-            )
+        # A journal-only map records exclusions without making an offer.
+        self._note_delivery(work, offered=bool(built.clusters))
         return built
 
     # -- pool ----------------------------------------------------------
@@ -2235,7 +2186,7 @@ class RecallMapBuilder:
         ``clusters`` is a delivered item to :func:`_delivered_items` and a
         novelty-consuming hint to the ae probe, so a "noise" row would suppress
         the curtail rule on a cluster nobody could ever follow. It goes to the
-        journal (:class:`_FilterJournal`) and nowhere else.
+        ``filtered`` block alone.
 
         When the corpus cannot be measured — an old schema, an index with
         nothing in it — the gate degrades to the purely structural half of the
@@ -2626,238 +2577,128 @@ class RecallMapBuilder:
         key: str,
         pool_size: int,
         selection: SelectionAccounting,
-    ) -> RecallMap | None:
-        """Gate, order, cap and budget the groups into a map.
+    ) -> RecallMap:
+        """Gate the final labels on both fresh and cached groups, then fit a map.
 
-        The gate runs first and runs here rather than inside :meth:`_cluster`,
-        for two reasons. It must see the label ``_disambiguate`` settled on —
-        disambiguation can *lengthen* a label with a distinguishing term, which
-        can only raise its score, so gating earlier would withhold clusters
-        that were about to be rescued. And it must run on the cached path too:
-        the structure cache stores every group it built, gate verdict included,
-        because the verdict is a corpus statistic and the corpus moves under a
-        cache that is deliberately validated against something else.
-
-        Surviving topics follow their best current retrieval ordinal. Cached
-        templates contain no ordering or representative decisions; both refresh
-        from this call's members.
-
-        A pool whose every cluster is withheld yields a journal-only map.  It
-        carries no delivered clusters (and therefore counts as no curtail
-        offer), but it must still reach ``recall_events.recall_map``: otherwise
-        the field cannot distinguish "the residual was empty" from "the label
-        gate rejected everything", exactly the ambiguity the journal exists
-        to remove.
+        Each topic follows its best current retrieval ordinal. The delivered
+        clusters are always a prefix, so its length locates the first drop.
+        Even an empty prefix reports all exclusions to recall history.
         """
 
         populated = [group for group in groups if group.members]
-        if not populated:
-            return RecallMap(
-                scope=scope,
-                key=key,
-                clusters=(),
-                pool_size=pool_size,
-                covered=0,
-                selection=selection,
-                selection_sample_limit=_selection_sample_limit(
-                    (), pool_size, 0, selection=selection
-                ),
-            )
-
-        # One index round trip for every label on the table, rather than one
-        # per label. ``term_document_frequencies`` pays a scratch-table fold
-        # per call and then seeks per token, so the batch is nearly free where
-        # the calls are not — and this is the only new cost the gate puts on
-        # the *cached* path, where the cascade itself no longer runs.
         self._document_frequencies(
             [term for group in populated for term in _terms(group.label)]
         )
 
-        journal = _FilterJournal()
         deliverable: list[_Group] = []
+        withheld_names: list[FilteredCluster] = []
         for group in populated:
             if self._deliverable(group.label):
                 deliverable.append(group)
             else:
-                journal.withheld.append(_filtered_of(FILTER_TAG_WITHHELD, group))
-        journal.withheld.sort(key=lambda entry: (-entry.count, entry.label))
-        if not deliverable:
-            filtered = journal.block()
-            return RecallMap(
-                scope=scope,
-                key=key,
-                clusters=(),
-                pool_size=pool_size,
-                covered=0,
-                withheld=len(journal.withheld),
-                filtered=journal.names(),
-                filtered_omitted=journal.omitted(),
-                selection=selection,
-                selection_sample_limit=_selection_sample_limit(
-                    (), pool_size, 0, filtered, selection=selection
-                ),
-            )
-
-        # Each topic gets one cluster. Its best retrieval ordinal orders the
-        # menu without rewarding the number or exposure history of its members.
+                insort(
+                    withheld_names,
+                    _filtered_of(FILTER_TAG_WITHHELD, group),
+                    key=lambda entry: (-entry.count, entry.label),
+                )
+                if len(withheld_names) > FILTER_JOURNAL_NAMES:
+                    withheld_names.pop()
+        withheld = len(populated) - len(deliverable)
         deliverable.sort(key=lambda group: min(member.rank for member in group.members))
-        kept = deliverable[: self.max_clusters]
-        journal.dropped.extend(
-            _filtered_of(FILTER_TAG_DROPPED, group)
-            for group in deliverable[self.max_clusters :]
-        )
-        clusters, sample_limit = self._fit(
-            kept, pool_size, journal, selection=selection
-        )
-        if not clusters:
-            # `_fit` may decide that even the breadth floor cannot carry an
-            # informative gist.  It records every remaining group as dropped;
-            # persist that decision instead of turning a budget refusal into
-            # the same `None` an empty residual returns.
-            return RecallMap(
-                scope=scope,
-                key=key,
-                clusters=(),
-                pool_size=pool_size,
-                covered=0,
-                dropped=len(journal.dropped),
-                withheld=len(journal.withheld),
-                filtered=journal.names(),
-                filtered_omitted=journal.omitted(),
-                selection=selection,
-                selection_sample_limit=_selection_sample_limit(
-                    (),
-                    pool_size,
-                    len(journal.dropped),
-                    journal.block(),
-                    selection=selection,
-                ),
+
+        def names_at(breadth: int) -> list[FilteredCluster]:
+            end = breadth + FILTER_JOURNAL_NAMES - len(withheld_names)
+            return withheld_names + [
+                _filtered_of(FILTER_TAG_DROPPED, group)
+                for group in deliverable[breadth:end]
+            ]
+
+        # Resolve medoids once. Each change of breadth or names gets a fresh
+        # width search against the full examples and mandatory selection core.
+        full = [
+            self._cluster_of(group, example_chars=MEDOID_EXAMPLE_CHARS)
+            for group in deliverable[: self.max_clusters]
+        ]
+        names = names_at(len(full))
+        while True:
+            dropped = len(deliverable) - len(full)
+            omitted = withheld + dropped - len(names)
+            filtered = _filter_block(withheld, dropped, names, omitted)
+            if not full:
+                clusters = []
+                break
+
+            full_size = _payload_size(
+                full, pool_size, dropped, filtered,
+                selection=selection, selection_sample_limit=0,
             )
+            clusters = self._fit(full, full_size)
+            if clusters and all(
+                cluster.medoid.example
+                and len(cluster.medoid.example)
+                >= min(MIN_MEDOID_EXAMPLE_CHARS, len(source.medoid.example))
+                for cluster, source in zip(clusters, full, strict=True)
+            ):
+                break
+
+            if len(full) > MIN_CLUSTERS:
+                full.pop()
+            elif names:
+                names.pop()
+                continue
+            else:
+                # No informative gist fits. Restore the full name allowance.
+                full.clear()
+            names = names_at(len(full))
+
         return RecallMap(
             scope=scope,
             key=key,
             clusters=tuple(clusters),
             pool_size=pool_size,
             covered=sum(cluster.count for cluster in clusters),
-            dropped=len(journal.dropped),
-            withheld=len(journal.withheld),
-            filtered=journal.names(),
-            filtered_omitted=journal.omitted(),
+            dropped=dropped,
+            withheld=withheld,
+            filtered=tuple(names),
+            filtered_omitted=omitted,
             selection=selection,
-            selection_sample_limit=sample_limit,
+            selection_sample_limit=_selection_sample_limit(
+                clusters, pool_size, dropped, filtered, selection=selection
+            ),
         )
 
-    def _fit(
-        self,
-        kept: list[_Group],
-        pool_size: int,
-        journal: _FilterJournal,
-        *,
-        selection: SelectionAccounting,
-    ) -> tuple[list[MapCluster], int]:
-        """Fit the widest common gist, trading tail breadth before gist quality.
+    @staticmethod
+    def _fit(full: list[MapCluster], full_size: int) -> list[MapCluster]:
+        """Fit the widest common example width at this breadth and name count."""
 
-        Each change in breadth or journal names starts a fresh width search.
-        The full map fixes the overhead shared by all positive example caps.
+        if full_size <= MAX_RESPONSE_CHARS:
+            return full
 
-        A gist below :data:`MIN_MEDOID_EXAMPLE_CHARS` first buys room by
-        dropping the tail cluster, down to :data:`MIN_CLUSTERS`.  Each such
-        trade is journaled before the next search, so both the newly affordable
-        example space and the journal's own cost are remeasured.  At the
-        breadth floor, journal names give way one at a time; the unconditional
-        withheld/dropped counts and ``names_omitted`` never do.  Only after no
-        name remains may the widest affordable gist fall below the floor. The
-        mandatory ``sel`` core participates in every measurement. Optional
-        ``q`` samples are added only after the existing cluster shape fits, so
-        they are always the first selection detail sacrificed to the budget.
-        """
+        examples = [cluster.medoid.example for cluster in full]
 
-        active_groups = list(kept)
-        # Medoid choice does not depend on the example width.  Resolve it once
-        # per group — especially important for stage 4, whose true medoid is a
-        # pairwise-vector calculation — and make the binary search below a
-        # cheap rewrite of the quote only.
-        full = [
-            self._cluster_of(group, example_chars=MEDOID_EXAMPLE_CHARS)
-            for group in active_groups
+        def encoded_length(texts: list[str]) -> int:
+            return len(json.dumps(texts, ensure_ascii=False, separators=(",", ":")))
+
+        # At positive widths each nonempty example keeps its JSON field.
+        # The list punctuation cancels when comparing equal-length lists.
+        # Zero width cannot supply an informative example.
+        budget = MAX_RESPONSE_CHARS - full_size + encoded_length(examples)
+        low, high = 1, max(map(len, examples)) - 1
+        best: list[str] = []
+        while low <= high:
+            width = (low + high) // 2
+            shortened = [_shorten(text, width) for text in examples]
+            if encoded_length(shortened) <= budget:
+                best = shortened
+                low = width + 1
+            else:
+                high = width - 1
+        if not best:
+            return []
+        return [
+            replace(cluster, medoid=replace(cluster.medoid, example=text))
+            for cluster, text in zip(full, best, strict=True)
         ]
-        breadth_floor = min(MIN_CLUSTERS, len(full))
-
-        def floor_met(clusters: Sequence[MapCluster]) -> bool:
-            return all(
-                bool(cluster.medoid.example)
-                and len(cluster.medoid.example)
-                >= min(MIN_MEDOID_EXAMPLE_CHARS, len(source.medoid.example))
-                for cluster, source in zip(clusters, full, strict=True)
-            )
-
-        def widest() -> list[MapCluster]:
-            full_size = _payload_size(
-                full, pool_size, len(journal.dropped), journal.block(),
-                selection=selection, selection_sample_limit=0,
-            )
-            if full_size <= MAX_RESPONSE_CHARS:
-                return full
-
-            examples = [cluster.medoid.example for cluster in full]
-
-            def encoded_length(texts: list[str]) -> int:
-                return len(json.dumps(texts, ensure_ascii=False, separators=(",", ":")))
-
-            # At positive widths each nonempty example keeps its JSON field.
-            # The list punctuation cancels when comparing equal-length lists.
-            # Zero width can never satisfy floor_met.
-            budget = MAX_RESPONSE_CHARS - full_size + encoded_length(examples)
-            low, high = 1, max(map(len, examples)) - 1
-            best: list[str] = []
-            while low <= high:
-                width = (low + high) // 2
-                shortened = [_shorten(text, width) for text in examples]
-                if encoded_length(shortened) <= budget:
-                    best = shortened
-                    low = width + 1
-                else:
-                    high = width - 1
-            if not best:
-                return []
-            return [
-                replace(cluster, medoid=replace(cluster.medoid, example=text))
-                for cluster, text in zip(full, best, strict=True)
-            ]
-
-        while full:
-            clusters = widest()
-            if clusters and floor_met(clusters):
-                return clusters, _selection_sample_limit(
-                    clusters,
-                    pool_size,
-                    len(journal.dropped),
-                    journal.block(),
-                    selection=selection,
-                )
-
-            if len(full) > breadth_floor:
-                journal.dropped.insert(
-                    0, _filtered_of(FILTER_TAG_DROPPED, active_groups.pop())
-                )
-                full.pop()
-                continue
-
-            if journal.drop_name():
-                continue
-
-            # Long pre-existing anchor/structural hints can make even two
-            # clusters cost more than the ordinary worst-case model.  A gist
-            # below the floor is not an invitation, so fail closed: move the
-            # surviving breadth into the dropped journal and let `_finish`
-            # persist a journal-only map. With no delivered rows competing for
-            # the budget, restore the normal forensic name allowance.
-            journal.dropped[0:0] = [
-                _filtered_of(FILTER_TAG_DROPPED, group) for group in active_groups
-            ]
-            journal.name_limit = FILTER_JOURNAL_NAMES
-            return [], 0
-        return [], 0
 
     def _cluster_of(self, group: _Group, *, example_chars: int) -> MapCluster:
         medoid = self._medoid(group)
