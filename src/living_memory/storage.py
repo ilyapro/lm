@@ -2227,9 +2227,6 @@ class MemoryStore:
         self._anchor_tables_cache: bool | None = None
         # Snapshot-scoped projection shared by the read-only chunk consumers.
         self._chunk_columns_snapshot: frozenset[str] | None = None
-        # TEMP objects are per-connection, so this cache cannot go stale the
-        # way an on-disk schema probe can.
-        self._fts_term_tokenizer_ready = False
         self._savepoint_serial = 0
         self._anchor_delta_frames = []
         self._anchor_delta_ring = deque(maxlen=_ANCHOR_DELTA_RING_LIMIT)
@@ -7419,10 +7416,9 @@ class MemoryStore:
         keys); rowids attribute each token instance back to its input.
         """
 
-        if not self._fts_term_tokenizer_ready:
-            for statement in _FTS_TERM_TOKENIZER_SQL:
-                self._conn.execute(statement)
-            self._fts_term_tokenizer_ready = True
+        # A caller's rollback can undo TEMP creation on this same connection.
+        for statement in _FTS_TERM_TOKENIZER_SQL:
+            self._conn.execute(statement)
         with self.transaction():
             self._conn.execute("DELETE FROM temp.fts_term_tokenizer")
             self._conn.executemany(

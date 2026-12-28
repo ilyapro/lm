@@ -29,6 +29,7 @@ from pathlib import Path
 
 import pytest
 
+from living_memory.health_audit import ReadOnlyAuditStore
 from living_memory.storage import MemoryStore
 
 
@@ -72,6 +73,31 @@ def test_folding_matches_the_index_tokenizer(store: MemoryStore) -> None:
         ["recall_map", "alpha beta", "", "!!!", "   "]
     )
     assert degenerate == {term: 0 for term in degenerate}
+
+
+def test_first_fold_survives_caller_rollback(store: MemoryStore) -> None:
+    store.create_node(level="trace", content="Café")
+    with pytest.raises(RuntimeError, match="abort"):
+        with store.transaction():
+            store.create_node(level="trace", content="cafe")
+            assert store.term_document_frequencies(["CAFE"]) == {"CAFE": 2}
+            raise RuntimeError("abort")
+
+    for _ in range(2):
+        assert store.term_document_frequencies(["CAFE"]) == {"CAFE": 1}
+
+
+@pytest.mark.parametrize("borrowed", [True, False])
+def test_audit_skips_scratch_writes(store: MemoryStore, borrowed: bool) -> None:
+    with (ReadOnlyAuditStore.from_store(store) if borrowed
+          else ReadOnlyAuditStore.open_path(store.db_path)) as reader:
+        conn = reader.connection
+        changes = conn.total_changes
+        assert reader.term_document_frequencies([]) == {}
+        with pytest.raises(sqlite3.OperationalError, match="read-only"):
+            reader.term_document_frequencies(["alpha"])
+        assert conn.total_changes == changes
+        assert not conn.execute("SELECT name FROM sqlite_temp_schema").fetchall()
 
 
 def test_duplicate_inputs_collapse_and_empty_input_is_cheap(

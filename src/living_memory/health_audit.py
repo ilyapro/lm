@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
@@ -385,6 +385,9 @@ class ReadOnlyAuditStore(MemoryStore):
 
     def anchor_deltas_since(self, since_revision: int, target_revision: int) -> None:
         return None
+
+    def _fold_fts_terms(self, terms: Sequence[str]) -> dict[str, str | None]:
+        raise sqlite3.OperationalError("FTS term folding requires TEMP writes in a read-only audit")
 
     def update_usefulness(self, *args: Any, **kwargs: Any) -> str:
         raise RuntimeError("health audit latency probe is read-only")
