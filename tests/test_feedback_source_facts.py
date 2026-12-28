@@ -292,7 +292,7 @@ def test_source_tokens_are_fresh_after_unlocked_preparation_and_next_call(source
     monkeypatch.setattr(grounding, "token_set", counted)
     monkeypatch.setattr(feedback, "_encode_missing_feedback_queries", change_during_encoding)
     response = mcp.tools["memory_remember"](CONTENT, CONTEXT)
-    assert calls == {CONTENT: 3, source.content: 1, changed: 2}
+    assert calls == {CONTENT: 2, source.content: 1, changed: 1}
     assert all(store.get_recall_event(event.id).feedback_trace_id == response["node"]["id"]
                for event in events)
     assert all(not store.credited_node_ids(event.id) for event in events)
@@ -307,7 +307,7 @@ def test_source_tokens_are_fresh_after_unlocked_preparation_and_next_call(source
     )
     calls.clear()
     mcp.tools["memory_remember"](CONTENT, CONTEXT)
-    assert calls == {CONTENT: 3, source.content: 3}
+    assert calls == {CONTENT: 2, source.content: 2}
     assert store.credited_node_ids(event.id) == {source.id}
 
 
