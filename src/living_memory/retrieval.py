@@ -105,6 +105,7 @@ from living_memory.storage import (
     RecallGraphEdge,
     RecallSelection,
     _content_fingerprint,
+    _same_tie_order,
     _tied_incoming_frontier,
     unpack_chunk_embedding,
 )
@@ -3278,7 +3279,7 @@ class MemoryRecallService:
                     cached.source_tied_incoming_in_frontier if source_only
                     else cached.tied_incoming_in_frontier
                 )
-                if view is not None and all((src in requested_set) == present for src, present in ties):
+                if view is not None and _same_tie_order(ties, requested_set):
                     reusable[node_id] = view
 
             if len(reusable) == len(requested_set):
@@ -3309,10 +3310,10 @@ class MemoryRecallService:
                 # Omitting a reusable source can change which edges fit the
                 # bound, or the order of tied incoming edges below the bound.
                 if merged and any(
-                    len(batch[key]) >= MAX_NEIGHBORS_PER_NODE or any(
-                        src in reusable for src, _ in incoming_ties(key, batch[key], query_frontier)
+                    len(batch[target]) >= MAX_NEIGHBORS_PER_NODE or not _same_tie_order(
+                        incoming_ties(target, batch[target], query_frontier), requested_set,
                     )
-                    for key in affected
+                    for target in affected
                 ):
                     merged = False
                     query_frontier = requested_set
