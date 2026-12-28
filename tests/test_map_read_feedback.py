@@ -10,7 +10,8 @@ import pytest
 from living_memory import storage as storage_module
 from living_memory.irrelevance import list_query_irrelevance
 from living_memory.server import create_mcp_server
-from test_recall_map_work import SCOPE, recall, seed
+from living_memory.storage import RecallWork
+from test_recall_map_work import SCOPE, recall, seed, verdict
 
 
 @pytest.fixture
@@ -43,6 +44,73 @@ def member(response):
     node_id = response["recall_map"]["clusters"][0]["medoid"]["node_id"]
     assert node_id not in {entry["id"] for entry in response["results"]}
     return node_id
+
+
+@pytest.mark.parametrize("source", ["A", "B", "ordinary", "unknown", "foreign", "failed"])
+def test_shared_medoid_reopens_only_the_read_work(runtime, source):
+    mcp, store, _ = runtime
+
+    async def scenario():
+        async with Client(mcp) as client, Client(mcp) as other:
+            shown = {}
+            for task in "AB":
+                reader = other if source == "foreign" and task == "A" else client
+                for _ in range(3):
+                    shown[task] = await recall(reader, ambient_context={"task": task})
+                assert verdict(store, task=task).streak == 3
+            node_id = member(shown["A"])
+            assert node_id == member(shown["B"])
+
+            args = {}
+            if source != "ordinary":
+                args["map_event_id"] = shown["B" if source == "B" else "A"]["recall_event_id"]
+            if source == "unknown":
+                args["map_event_id"] = "unknown"
+            if source == "failed":
+                store.connection.execute("""CREATE TEMP TRIGGER reject_map_read BEFORE INSERT
+                    ON recall_map_reads BEGIN SELECT RAISE(ABORT, 'unavailable'); END""")
+            read = await call(client, "memory_lookup", node_id=node_id, **args)
+            entry, = read["results"]
+            assert entry["id"] == node_id
+            assert ("feedback_ref" in entry) == (source in ("A", "B"))
+
+            for task in "AB":
+                followed = task == ("A" if source == "A" else "B")
+                assert verdict(store, task=task).streak == (0 if followed else 3)
+                response = await recall(client, ambient_context={"task": task})
+                payload = response["recall_map"]
+                assert bool(payload["clusters"]) == followed
+                assert payload.get("curtailed", False) != followed
+
+    asyncio.run(scenario())
+
+
+def test_mixed_lookup_selects_work_per_request_and_returned_medoid(runtime):
+    mcp, store, clock = runtime
+
+    async def scenario():
+        async with Client(mcp) as client:
+            first = await recall(client, "cobalt", ambient_context={"task": "A"})
+            second = await recall(client, "amber", ambient_context={"task": "B"})
+            a, b = member(first), member(second)
+            assert b not in {c["medoid"]["node_id"] for c in first["recall_map"]["clusters"]}
+            ids = [a, b, "missing"]
+            read = await call(client, "memory_lookup", node_ids=ids, map_event_id=first["recall_event_id"])
+            assert [r["id"] for r in read["results"] if "feedback_ref" in r] == [a]
+            assert read["missing"] == ["missing"]
+
+            def lookups(task):
+                rows = store.recall_work_followups(RecallWork.resolve(SCOPE, task=task),
+                                                   since=clock[0], medoid_ids=ids)
+                return sorted(row["node_ids"][0] for row in rows if row["event_id"] is None)
+
+            assert lookups("A") == [a]
+            assert lookups("B") == sorted([b, "missing"])
+            await call(client, "memory_lookup", node_id=a)
+            assert lookups("A") == [a]
+            assert lookups("B") == sorted(ids)
+
+    asyncio.run(scenario())
 
 
 def test_returned_reference_selects_query_despite_competing_map(runtime):
