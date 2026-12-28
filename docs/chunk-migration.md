@@ -1,8 +1,8 @@
 # Chunk-embedding migration runbook
 
 Moving embedding storage from one JSON vector per node (`nodes.embedding`) to many
-float32 BLOB chunk vectors per node (`node_chunk_embeddings`, schema v6), on a
-live database, without an outage.
+float32 BLOB chunk vectors per node (`node_chunk_embeddings`, schema v6), with online
+backfill and a maintenance window for the final schema change.
 
 The whole procedure is **additive first, destructive last**. Every step up to and
 including the restart leaves `nodes.embedding` in place, so at every point before
@@ -54,16 +54,11 @@ validation, model load and lock waits. Repeat verify after the last pass.
 | deploy + restart | restarting | the running process holds the old modules until it restarts |
 | second backfill pass | up | nodes written during the window above were written by code that did not chunk |
 | verify | up | read-only |
-| drop the column | up (but see the gate) | irreversible; only safe once nothing reads the column |
+| drop the column | drained until restart | open stores can retain the old schema |
 
-**The gate on the last step.** `drop-embedding-column` must not run until the
-deployed code reads *chunks* for the vector channel. As of this branch,
-`retrieval.py` still scans `nodes.embedding` (`iter_embedding_rows`, superseded
-but still the vector channel's source), and that method is written to yield
-*nothing* once the column is gone. So a premature drop does not crash anything —
-it silently turns recall into bm25 + graph + trigger with an empty vector
-channel, which is far worse than a crash. Drop only after the max-pool vector
-channel is deployed and verified.
+**The gate on the last step.** Verify that the deployed vector channel scores
+chunk vectors before running `drop-embedding-column`. A release that still
+depends on `nodes.embedding` can silently lose vector results after the drop.
 
 ## Measured numbers
 
@@ -253,8 +248,10 @@ curl -fsS -H "Authorization: Bearer $LM_AUTH_TOKEN" \
 
 ## 7. Drop the JSON column — only now, and only behind the gate
 
-Re-read **"The gate on the last step"** at the top: this is safe only once the
-deployed vector channel reads chunks. It is the one irreversible step.
+Check the gate above and drain requests before this irreversible step.
+Keep traffic off until the server has restarted. A running `MemoryStore`
+can cache the presence of `nodes.embedding` across an external schema change.
+Both inserts and `memory_recall` with selected knowledge can then fail.
 
 ```sh
 python3 scripts/backfill_chunk_embeddings.py drop-embedding-column --db "$DB" \
@@ -268,18 +265,16 @@ backup is now old), and the command refuses to proceed unless `verify` passes
 vector channel). The drop itself is `ALTER TABLE nodes DROP COLUMN embedding`
 plus dropping the partial index that depended on the column.
 
-**Restart the server again immediately after the drop.** `MemoryStore` caches
-whether the legacy column exists (`_node_embedding_column_present`,
-`storage.py`) once per process; a server that started while the column was
-present keeps `cached=True` and every `INSERT INTO nodes` now fails with
-`table nodes has no column named embedding` — reads keep working, but
-`memory_remember`/`memory_teach` are broken until the restart. Observed live
-on the 2026-08-18 rollout. Then smoke-test a **write** (e.g. a `memory_teach`
-you needed anyway), not only a recall:
+Restart the server to reopen the database.
 
 ```sh
 systemctl --user restart living-memory.service
 ```
+
+Check that `boot_id` changed and run `memory_recall` in the default knowledge
+view with a query known to return results. An empty response skips the selected
+record read. Verify a write on the next intended `memory_remember` or
+`memory_teach`.
 
 The freed pages stay in the file until a `VACUUM`, which rewrites the whole
 database and needs an exclusive lock — so it does **not** belong in the same

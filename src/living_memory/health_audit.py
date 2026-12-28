@@ -110,21 +110,20 @@ def _duplicate_density_result(total_traces: int, distinct_contents: int) -> dict
 def feedback_metrics(store: MemoryStore, *, scope: str | None = None) -> dict[str, Any]:
     """Return recall-event feedback application ratio metrics."""
 
-    where = "WHERE scope = ?" if scope is not None else ""
-    params: list[Any] = [scope] if scope is not None else []
+    # Count both populations in one snapshot using the scope and pending indexes.
+    where = "WHERE scope = :scope" if scope is not None else ""
+    pending = "AND scope = :scope" if scope is not None else ""
     row = store.connection.execute(
         f"""
-        SELECT COUNT(*) AS recall_events,
-               SUM(CASE WHEN feedback_applied = 1 THEN 1 ELSE 0 END)
-                   AS feedback_applied
-        FROM recall_events
-        {where}
+        SELECT (SELECT COUNT(*) FROM recall_events {where}) AS recall_events,
+               (SELECT COUNT(*) FROM recall_events WHERE feedback_applied IS NOT 1 {pending})
+                   AS feedback_missing
         """,
-        params,
+        {"scope": scope},
     ).fetchone()
     recall_events = int(row["recall_events"])
-    feedback_applied = int(row["feedback_applied"] or 0)
-    feedback_missing = recall_events - feedback_applied
+    feedback_missing = int(row["feedback_missing"])
+    feedback_applied = recall_events - feedback_missing
     return {
         "recall_events": recall_events,
         "feedback_applied": feedback_applied,
