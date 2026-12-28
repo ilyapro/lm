@@ -326,6 +326,38 @@ def test_prompt_seed_limits_preserve_ties_and_distinct_lexical_tails(tmp_path, m
                 assert list(actual.items()) == list(expected.items())
 
 
+def test_prompt_checks_shared_text_against_each_winning_chunk(tmp_path):
+    plan = ScopePlan(SCOPE, (SCOPE, "global"))
+    with MemoryStore(tmp_path / "versions.sqlite3") as store:
+        first = put(store, "first")
+        second = store.create_node(
+            level="concept", content=first.content, context={"scope": "global", "task": "orbit"},
+            embedding=fixture_vector([0.8, 0.6, 0.0]),
+        )
+        service = MemoryRecallService(store, embedder=Encoder())
+        query = service.prepare_query("cobalt orbit")
+
+        def discover():
+            with store.read_snapshot():
+                return service._prepare_prompt_discovery(query, plan, [2, 8]).prompt_discovery.by_limit
+
+        for group in discover().values():
+            a, b = group[first.id], group[second.id]
+            assert a.lexical_score == b.lexical_score == 0.5
+            assert a.bm25_score == 0.5 and b.bm25_score == 1
+            assert a.vector_score == 1 and b.vector_score == pytest.approx(0.8)
+            assert a.chunk_id != b.chunk_id
+
+        # A legacy edit left the stored fingerprint and the chunk in agreement.
+        with store.transaction():
+            store.connection.execute("UPDATE nodes SET content = 'Orbit' WHERE id = ?", (first.id,))
+        for group in discover().values():
+            a, b = group[first.id], group[second.id]
+            assert a.node.content == "Orbit" and a.bm25_score == 0.5
+            assert a.chunk_id is None and a.vector_score == 0
+            assert b.chunk_id and b.vector_score == pytest.approx(0.8)
+
+
 def test_prompt_discovery_checks_winner_version_and_current_body(tmp_path, monkeypatch):
     plan = ScopePlan(SCOPE, (SCOPE,))
     with MemoryStore(tmp_path / "prompt-admission.sqlite3") as store:
