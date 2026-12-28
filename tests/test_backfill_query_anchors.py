@@ -533,6 +533,19 @@ def test_authorizer_denies_every_write_outside_the_anchor_tables(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("scope", [None, SCOPE, "project:empty"])
+def test_source_pages_resume_inside_equal_timestamps(source_db: Path, scope: str | None) -> None:
+    with MemoryStore(source_db) as store:
+        conn = store.connection
+        conn.execute("UPDATE recall_events SET created_at = '2026-01-01T00:00:00Z'")
+        expected = [
+            row["id"] for row in conn.execute("SELECT id, scope FROM recall_events ORDER BY id")
+            if scope is None or row["scope"] == scope
+        ]
+        pages = bf.iter_source_events(conn, until=None, scope=scope, page_size=2)
+        assert [event.id for page in pages for event in page] == expected
+
+
 def test_until_excludes_events_at_or_after_the_cutoff(source_db: Path) -> None:
     db = fixture_copy(source_db, "until.sqlite3")
     assert complete_run(db, "backup-until.sqlite3", "--until", "2026-04-01") == 0

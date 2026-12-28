@@ -224,7 +224,9 @@ class SourceEvent:
     result_ids: tuple[str, ...]
 
 
-def consumed_where(*, until: str | None, scope: str | None) -> tuple[str, list[Any]]:
+def consumed_where(
+    *, until: str | None, scope: str | None, paged: bool = False,
+) -> tuple[str, list[Any]]:
     """``WHERE`` body selecting the consumed events in range."""
 
     clauses = list(_CONSUMED_CLAUSES)
@@ -234,7 +236,9 @@ def consumed_where(*, until: str | None, scope: str | None) -> tuple[str, list[A
         clauses.append("e.created_at < ?")
         params.append(until)
     if scope is not None:
-        clauses.append("e.scope = ?")
+        # On ordered pages, filter inside the created_at range instead of
+        # sorting the entire scope again at each cursor position.
+        clauses.append("+e.scope = ?" if paged else "e.scope = ?")
         params.append(scope)
     return " AND ".join(clauses), params
 
@@ -268,7 +272,7 @@ def iter_source_events(
     trace there is nothing to ground against.
     """
 
-    where, base_params = consumed_where(until=until, scope=scope)
+    where, base_params = consumed_where(until=until, scope=scope, paged=True)
     last_created = ""
     last_id = ""
     while True:
@@ -279,11 +283,11 @@ def iter_source_events(
             FROM recall_events e
             LEFT JOIN nodes t ON t.id = e.feedback_trace_id
             WHERE {where}
-              AND (e.created_at > ? OR (e.created_at = ? AND e.id > ?))
+              AND (e.created_at, e.id) > (?, ?)
             ORDER BY e.created_at ASC, e.id ASC
             LIMIT ?
             """,
-            [*base_params, last_created, last_created, last_id, int(page_size)],
+            [*base_params, last_created, last_id, int(page_size)],
         ).fetchall()
         if not rows:
             return
