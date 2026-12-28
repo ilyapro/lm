@@ -1831,13 +1831,7 @@ class MemoryRecallService:
                 corrections_by_superseded=supersedes[0],
             )
             limited, residual = apply_score_gate(
-                ranked,
-                max_results,
-                plan=plan,
-                demotions=demotions,
-                causal_mode=causal_mode,
-                corrections_by_superseded=supersedes[0],
-                relevance=self.last_query_relevance,
+                ranked, max_results, relevance=self.last_query_relevance,
             )
             # Selection belongs before access and event writes: their result ids
             # must describe the answer that the caller actually delivers. Share
@@ -2338,6 +2332,7 @@ class MemoryRecallService:
                     candidate,
                     graph_score,
                     weights,
+                    trigger_score=candidate.trigger_score,
                     plan=plan,
                     causal_mode=causal_mode,
                     superseded=node.id in corrections_by_superseded,
@@ -2380,6 +2375,7 @@ class MemoryRecallService:
                         candidate,
                         candidate.graph_score,
                         weights,
+                        trigger_score=candidate.trigger_score,
                         plan=plan,
                         causal_mode=causal_mode,
                         superseded=node.id in corrections_by_superseded,
@@ -4436,17 +4432,18 @@ def _has_anchor_free_evidence(candidate: _Candidate) -> bool:
 
 
 def _blend_candidate_score(
-    candidate: _Candidate,
+    candidate: _Candidate | RecallResult,
     graph_score: float,
     weights: RetrievalWeights,
     *,
-    plan: ScopePlan,
+    trigger_score: float,
+    plan: ScopePlan | None,
     causal_mode: bool,
     superseded: bool,
     superseding: bool,
     qualification: bool = False,
 ) -> float:
-    """Blend one graph activation with the candidate's other query channels.
+    """Blend query channels for ranking or qualification of a ranked result.
 
     Takes ``graph_score`` as an argument rather than reading it off the
     candidate because the ranker scores some candidates twice -- once with the
@@ -4475,21 +4472,22 @@ def _blend_candidate_score(
                 vector_weight = max(0.0, vector_weight - deficit * (vector_weight / remaining))
 
     node = candidate.node
+    lexical = getattr(candidate, "lexical_score", 0.0) if qualification else candidate.bm25_score
     base_score = (
-        bm25_weight * (candidate.lexical_score if qualification else candidate.bm25_score)
+        bm25_weight * lexical
         + vector_weight * candidate.vector_score
         + graph_weight * graph_score
     )
     if candidate.vector_score >= STRONG_VECTOR_MATCH:
         base_score = max(base_score, candidate.vector_score)
-    if node.level != "trace" and candidate.trigger_score > 0.0:
+    if node.level != "trace" and trigger_score > 0.0:
         # Keep a trigger-only instruction available, but do not award every
         # historical carrier a near-perfect score for a common label. Vector
         # evidence about the content supplies the discovery floor; coverage
         # of the meaningful query supplies a separate applicability claim.
         base_score = max(
             base_score,
-            candidate.trigger_score * max(candidate.vector_score, weights.graph),
+            trigger_score * max(candidate.vector_score, weights.graph),
         )
         # A saved trigger that covers the whole meaningful query is direct
         # evidence of applicability. Extra query clauses rapidly reduce this
@@ -4504,16 +4502,14 @@ def _blend_candidate_score(
         ):
             base_score = max(
                 base_score,
-                candidate.trigger_score
-                * candidate.trigger_coverage**2
+                trigger_score
+                * getattr(candidate, "trigger_coverage", 0.0)**2
                 * (bm25_weight + vector_weight / 2),
             )
     if base_score <= 0.0:
         return 0.0
 
-    scope_boost = (
-        1.0 + plan.boost_steps(node.scope) * SCOPE_RANK_BOOST_STEP
-    )
+    scope_boost = 1.0 if plan is None else 1.0 + plan.boost_steps(node.scope) * SCOPE_RANK_BOOST_STEP
     adjusted = feedback_weighted_score(
         node,
         base_score * scope_boost,

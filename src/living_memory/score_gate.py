@@ -142,24 +142,14 @@ def gate_score(
 
     retrieval = _retrieval_module()
     by_name = retrieval.schema_trigger_by_name() if _trigger_by_name is None else _trigger_by_name
-    candidate = retrieval._Candidate(
-        node=result.node,
-        lexical_score=getattr(result, "lexical_score", 0.0),
-        vector_score=result.vector_score,
-        graph_score=getattr(result, "source_graph_score", 0.0),
-        trigger_score=0.0 if by_name else result.trigger_score,
-        trigger_coverage=getattr(result, "trigger_coverage", 0.0),
-    )
     score = retrieval._blend_candidate_score(
-        candidate,
-        candidate.graph_score,
+        result,
+        getattr(result, "source_graph_score", 0.0),
         REFERENCE_WEIGHTS,
-        plan=plan if plan is not None else _NO_PLAN,
+        trigger_score=0.0 if by_name else result.trigger_score,
+        plan=plan,
         causal_mode=causal_mode,
         superseded=bool(result.superseded),
-        # Whether the node corrects another is not on the result; the 1.2x
-        # correction boost is left out, which only makes the gate stricter
-        # on corrections by that factor.
         superseding=False,
         qualification=True,
     )
@@ -360,13 +350,3 @@ def _demotion(result: Any, demotions: Mapping[str, float] | None) -> float:
     if not demotions:
         return 1.0
     return float(demotions.get(result.node.id, 1.0))
-
-
-class _NoPlan:
-    """Stand-in plan for offline scoring: no scope list, so no scope boost."""
-
-    def boost_steps(self, scope: str) -> int:
-        return 0
-
-
-_NO_PLAN = _NoPlan()
