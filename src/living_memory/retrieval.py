@@ -24,7 +24,7 @@ from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from heapq import heappush, heapreplace, nlargest, nsmallest
-from itertools import groupby, zip_longest
+from itertools import groupby, pairwise, zip_longest
 from operator import itemgetter
 from math import log2, sqrt
 from typing import Any, Callable
@@ -105,6 +105,8 @@ from living_memory.storage import (
     RecallGraphEdge,
     RecallSelection,
     _content_fingerprint,
+    _same_tie_order,
+    _tied_incoming_frontier,
     unpack_chunk_embedding,
 )
 from living_memory.validity import supersedes_sets
@@ -398,12 +400,51 @@ class _ResidualList(list["RecallResult"]):
 @dataclass(slots=True)
 class _NodeAdjacency:
     neighbors: list[tuple[str, float]]
-    source_clean: bool
     outgoing_targets: frozenset[str]
     tied_incoming_in_frontier: tuple[tuple[str, bool], ...]
-    source_edges: tuple[Any, ...] | None = None
-    source_neighbors: list[tuple[str, float]] | None = None
-    source_tied_incoming_in_frontier: tuple[tuple[str, bool], ...] | None = None
+    source_neighbors: list[tuple[str, float]] | None
+    source_tied_incoming_in_frontier: tuple[tuple[str, bool], ...]
+    source_edges: tuple[RecallGraphEdge | Connection, ...] | None
+
+    def project_source(self, node_id: str, *, causal_mode: bool, decision_mode: bool) -> None:
+        edges = self.source_edges
+        self.source_edges = None
+        if edges is None:
+            return
+
+        projected = []
+        for edge in edges:
+            if isinstance(edge, tuple):
+                src, tgt, kind, raw, created_at, _, _, _, cap = edge
+                weight = source_weight_from_summary(kind, raw, cap)
+                if weight <= 0.0:
+                    continue
+                traversal = _traversal_from_graph_edge(
+                    edge, node_id, causal_mode=causal_mode, decision_mode=decision_mode,
+                    weight_override=weight,
+                )
+            else:
+                src, tgt, raw, created_at = edge.source_id, edge.target_id, edge.weight, edge.created_at
+                weight = source_relation_weight(edge.type, raw, edge.metadata)
+                if weight <= 0.0:
+                    continue
+                traversal = _traversal(
+                    edge if weight == raw else replace(edge, weight=weight), node_id,
+                    causal_mode=causal_mode, decision_mode=decision_mode,
+                )
+            if traversal is not None:
+                projected.append((src, tgt, raw, weight, created_at, traversal))
+
+        # Stable sorting preserves discovery order only within an existing tie.
+        # A tie between different raw weights needs a fresh source read.
+        projected.sort(key=itemgetter(3, 4), reverse=True)
+        if any(a[3] == b[3] and a[4] == b[4] and a[2] != b[2] for a, b in pairwise(projected)):
+            return
+        # Every surviving tie inherits membership from the query that ordered it.
+        original = {src for src, present in self.tied_incoming_in_frontier if present}
+        self.source_tied_incoming_in_frontier = _tied_incoming_frontier(node_id, projected, original)
+        self.source_neighbors = [item[5] for item in projected]
+
 
 
 @dataclass(frozen=True, slots=True)
@@ -3169,10 +3210,8 @@ class MemoryRecallService:
         Neither source pass nor anchors change the ordinary ranking walk.
         """
 
-        # A bulk query's tie order depends on its entire frontier, so capped or
-        # frontier-tied batches reuse only matching frontiers. Uncapped nodes
-        # without source-projected edges or changed incoming ties are identical
-        # across discovery, source and anchor walks in the same valid snapshot.
+        # Across batches, chunk order takes precedence even over weight.
+        # Only uncapped single-batch reads can supply individual nodes.
         observations: dict[
             tuple[bool, frozenset[str] | tuple[str, ...]],
             dict[str, list[tuple[str, float]]],
@@ -3194,6 +3233,19 @@ class MemoryRecallService:
             else None
         )
 
+        read_edges = (
+            self.store._list_recall_graph_edges if use_fast_graph_reader
+            else self.store.list_recall_connections
+        )
+
+        def incoming_ties(
+            node_id: str, edges: Sequence[Any], frontier: frozenset[str],
+        ) -> tuple[tuple[str, bool], ...]:
+            if use_fast_graph_reader:
+                return _tied_incoming_frontier(node_id, edges, frontier)
+            rows = [(e.source_id, e.target_id, e.type, e.weight, e.created_at) for e in edges]
+            return _tied_incoming_frontier(node_id, rows, frontier)
+
         def neighbors_for_nodes(
             node_ids: list[str], *, source_only: bool = False,
         ) -> dict[str, list[tuple[str, float]]]:
@@ -3211,125 +3263,26 @@ class MemoryRecallService:
             observed_state = state if self.store.cacheable_read else None
 
             requested_set = frozenset(node_ids)
-            batch_ids: frozenset[str] | tuple[str, ...] = (
-                requested_set if len(requested_set) <= 400 else tuple(node_ids)
-            )
+            single_batch = len(requested_set) <= 400
+            batch_ids = requested_set if single_batch else tuple(node_ids)
             key = (source_only, batch_ids)
             if key in observations:
                 return observations[key]
 
             reusable: dict[str, list[tuple[str, float]]] = {}
-            for node_id in (requested_set if len(requested_set) <= 400 else ()):
+            for node_id in (requested_set if single_batch else ()):
                 cached = node_observations.get(node_id)
                 if cached is None:
                     continue
-                if source_only:
-                    if cached.source_clean:
-                        tied_incoming = cached.tied_incoming_in_frontier
-                    elif cached.source_neighbors is not None:
-                        if cached.source_tied_incoming_in_frontier is None:
-                            continue
-                        tied_incoming = cached.source_tied_incoming_in_frontier
-                    elif cached.source_edges is not None:
-                        if use_fast_graph_reader:
-                            projected_fast: list[
-                                tuple[float, str, float, str, str, tuple[str, float]]
-                            ] = []
-                            for gedge in cached.source_edges:
-                                src, tgt, ctype, raw_w, created_at, _kc, _fe, _fpf, source_cap = gedge
-                                sw = source_weight_from_summary(ctype, raw_w, source_cap)
-                                if sw <= 0.0:
-                                    continue
-                                trav = _traversal_from_graph_edge(
-                                    gedge, node_id, causal_mode=causal_mode,
-                                    decision_mode=decision_mode, weight_override=sw,
-                                )
-                                if trav is not None:
-                                    projected_fast.append((sw, created_at, raw_w, src, tgt, trav))
-                            projected_fast.sort(key=lambda item: (item[0], item[1]), reverse=True)
-                            if any(
-                                (left[0], left[1]) == (right[0], right[1])
-                                and left[2] != right[2]
-                                for left, right in zip(projected_fast, projected_fast[1:])
-                            ):
-                                continue
-                            source_tied_incoming: dict[str, bool] = {}
-                            for index, (sw, created_at, _rw, src, tgt, _) in enumerate(projected_fast):
-                                prev_tie = (
-                                    index > 0
-                                    and (projected_fast[index - 1][0], projected_fast[index - 1][1])
-                                    == (sw, created_at)
-                                )
-                                next_tie = (
-                                    index + 1 < len(projected_fast)
-                                    and (projected_fast[index + 1][0], projected_fast[index + 1][1])
-                                    == (sw, created_at)
-                                )
-                                if (prev_tie or next_tie) and tgt == node_id and src != node_id:
-                                    source_tied_incoming[src] = src in requested_set
-                            cached.source_neighbors = [item[5] for item in projected_fast]
-                            cached.source_tied_incoming_in_frontier = tuple(source_tied_incoming.items())
-                            tied_incoming = cached.source_tied_incoming_in_frontier
-                        else:
-                            projected: list[
-                                tuple[float, str, Connection, tuple[str, float]]
-                            ] = []
-                            for edge in cached.source_edges:
-                                sw = source_relation_weight(edge.type, edge.weight, edge.metadata)
-                                if sw <= 0.0:
-                                    continue
-                                source_edge = edge if sw == edge.weight else replace(edge, weight=sw)
-                                trav = _traversal(
-                                    source_edge, node_id, causal_mode=causal_mode,
-                                    decision_mode=decision_mode,
-                                )
-                                if trav is not None:
-                                    projected.append((sw, edge.created_at, edge, trav))
-                            projected.sort(key=lambda item: (item[0], item[1]), reverse=True)
-                            if any(
-                                (left[0], left[1]) == (right[0], right[1])
-                                and left[2].weight != right[2].weight
-                                for left, right in zip(projected, projected[1:])
-                            ):
-                                # Projection created a tie that was not present in
-                                # the discovery SQL. Its legacy scan order is not
-                                # recoverable from the raw-weight ordering.
-                                continue
-                            source_tied_incoming = {}
-                            for index, (sw, created_at, edge, _) in enumerate(projected):
-                                prev_tie = (
-                                    index > 0
-                                    and (projected[index - 1][0], projected[index - 1][1])
-                                    == (sw, created_at)
-                                )
-                                next_tie = (
-                                    index + 1 < len(projected)
-                                    and (projected[index + 1][0], projected[index + 1][1])
-                                    == (sw, created_at)
-                                )
-                                if (prev_tie or next_tie) and edge.target_id == node_id and edge.source_id != node_id:
-                                    source_tied_incoming[edge.source_id] = edge.source_id in requested_set
-                            cached.source_neighbors = [item[3] for item in projected]
-                            cached.source_tied_incoming_in_frontier = tuple(source_tied_incoming.items())
-                            tied_incoming = cached.source_tied_incoming_in_frontier
-                    else:
-                        continue
-                    if not all(
-                        (src in requested_set) == in_frontier
-                        for src, in_frontier in tied_incoming
-                    ):
-                        continue
-                    if cached.source_clean:
-                        reusable[node_id] = cached.neighbors
-                    elif cached.source_neighbors is not None:
-                        reusable[node_id] = cached.source_neighbors
-                else:
-                    if not all(
-                        (src in requested_set) == in_frontier
-                        for src, in_frontier in cached.tied_incoming_in_frontier
-                    ):
-                        continue
-                    reusable[node_id] = cached.neighbors
+                if source_only and cached.source_edges is not None:
+                    cached.project_source(node_id, causal_mode=causal_mode, decision_mode=decision_mode)
+                view = cached.source_neighbors if source_only else cached.neighbors
+                ties = (
+                    cached.source_tied_incoming_in_frontier if source_only
+                    else cached.tied_incoming_in_frontier
+                )
+                if view is not None and _same_tie_order(ties, requested_set):
+                    reusable[node_id] = view
 
             if len(reusable) == len(requested_set):
                 observations[key] = reusable
@@ -3337,172 +3290,92 @@ class MemoryRecallService:
 
             missing = [node_id for node_id in node_ids if node_id not in reusable]
             missing_set = frozenset(missing)
-            partial_safe = (
-                bool(reusable)
-                and len(requested_set) <= 400
-                and all(
-                    not (node_observations[node_id].outgoing_targets & missing_set)
-                    for node_id in reusable
-                )
-            )
-            optimistic_source_partial = (
-                source_only and bool(reusable) and not partial_safe and len(missing) <= 400
-            )
-            query_ids = missing if (partial_safe or optimistic_source_partial) else node_ids
-            query_frontier = missing_set if (partial_safe or optimistic_source_partial) else requested_set
+            affected = {
+                target for src in reusable
+                for target in node_observations[src].outgoing_targets & missing_set
+            }
+            merged = bool(reusable) and (source_only or not affected)
+            query_ids = missing if merged else node_ids
+            query_frontier = missing_set if merged else requested_set
 
-            if use_fast_graph_reader:
-                if (decision_mode and causal_mode) or (
+            batch_needs_projection = False
+            if use_fast_graph_reader and (
+                (decision_mode and causal_mode) or (
                     required_edge_types is not None
                     and not self.store.has_any_connection_of_types(query_ids, required_edge_types)
-                ):
-                    fetched_empty: dict[str, list[tuple[str, float]]] = {
-                        node_id: [] for node_id in query_ids
-                    }
-                    merged = partial_safe or optimistic_source_partial
-                    neighbors = {**reusable, **fetched_empty} if merged else fetched_empty
-                    observations[key] = neighbors
-                    if not source_only and not merged:
-                        observations[(True, batch_ids)] = neighbors
-                    return neighbors
-
-                graph_edges = self.store._list_recall_graph_edges(
+                )
+            ):
+                fetched = {node_id: [] for node_id in query_ids}
+            else:
+                batch = read_edges(
                     query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
                 )
-                if optimistic_source_partial:
-                    reusable_targets = frozenset().union(*(
-                        node_observations[node_id].outgoing_targets for node_id in reusable
-                    ))
-                    if any(
-                        node_id in reusable_targets and len(edges) >= MAX_NEIGHBORS_PER_NODE
-                        for node_id, edges in graph_edges.items()
-                    ):
-                        query_ids = node_ids
-                        query_frontier = requested_set
-                        optimistic_source_partial = False
-                        graph_edges = self.store._list_recall_graph_edges(
-                            query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
-                        )
-                fetched: dict[str, list[tuple[str, float]]] = {node_id: [] for node_id in graph_edges}
-                batch_needs_projection = False
-                for node_id, edges in graph_edges.items():
+                # Omitting a reusable source can change which edges fit the
+                # bound, or the order of tied incoming edges below the bound.
+                if merged and any(
+                    len(batch[target]) >= MAX_NEIGHBORS_PER_NODE or not _same_tie_order(
+                        incoming_ties(target, batch[target], query_frontier), requested_set,
+                    )
+                    for target in affected
+                ):
+                    merged = False
+                    query_frontier = requested_set
+                    batch = read_edges(
+                        node_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
+                    )
+
+                fetched = {}
+                for node_id, edges in batch.items():
                     node_needs_projection = False
                     node_has_file_evidence = False
-                    node_fetched = fetched[node_id]
-                    for gedge in edges:
-                        src, tgt, ctype, weight, _ca, _kc, file_ev, file_proj_forced, source_cap = gedge
-                        if not source_only and needs_source_projection_from_summary(
-                            ctype, weight, file_proj_forced, source_cap,
-                        ):
-                            historical_edges = True
-                            batch_needs_projection = True
-                            node_needs_projection = True
-                            if ctype == "related" and file_ev:
-                                node_has_file_evidence = True
-                        traversal = _traversal_from_graph_edge(
-                            gedge, node_id, causal_mode=causal_mode,
-                            decision_mode=decision_mode,
+                    node_fetched = []
+                    fetched[node_id] = node_fetched
+                    if use_fast_graph_reader:
+                        for edge in edges:
+                            src, tgt, ctype, weight, _, _, file_ev, forced, cap = edge
+                            if not source_only and needs_source_projection_from_summary(
+                                ctype, weight, forced, cap,
+                            ):
+                                node_needs_projection = True
+                                if ctype == "related" and file_ev:
+                                    node_has_file_evidence = True
+                            traversal = _traversal_from_graph_edge(
+                                edge, node_id, causal_mode=causal_mode, decision_mode=decision_mode,
+                            )
+                            if traversal is not None:
+                                node_fetched.append(traversal)
+                    else:
+                        for edge in edges:
+                            if not source_only and needs_source_projection(
+                                edge.type, edge.weight, edge.metadata,
+                            ):
+                                node_needs_projection = True
+                                if edge.type == "related" and has_file_evidence(edge.metadata):
+                                    node_has_file_evidence = True
+                            traversal = _traversal(
+                                edge, node_id, causal_mode=causal_mode, decision_mode=decision_mode,
+                            )
+                            if traversal is not None:
+                                node_fetched.append(traversal)
+                    if node_needs_projection:
+                        historical_edges = batch_needs_projection = True
+                    if not source_only and single_batch and len(edges) < MAX_NEIGHBORS_PER_NODE:
+                        ties = incoming_ties(node_id, edges, query_frontier)
+                        outgoing = (
+                            frozenset(e[1] for e in edges if e[0] == node_id) if use_fast_graph_reader
+                            else frozenset(e.target_id for e in edges if e.source_id == node_id)
                         )
-                        if traversal is not None:
-                            node_fetched.append(traversal)
-                    if not source_only and len(edges) < MAX_NEIGHBORS_PER_NODE:
-                        tied_incoming = {}
-                        n_edges = len(edges)
-                        for index, gedge in enumerate(edges):
-                            w_i, ca_i = gedge[3], gedge[4]
-                            prev_tie = (
-                                index > 0
-                                and edges[index - 1][3] == w_i
-                                and edges[index - 1][4] == ca_i
-                            )
-                            next_tie = (
-                                index + 1 < n_edges
-                                and edges[index + 1][3] == w_i
-                                and edges[index + 1][4] == ca_i
-                            )
-                            if (prev_tie or next_tie) and gedge[1] == node_id and gedge[0] != node_id:
-                                tied_incoming[gedge[0]] = gedge[0] in query_frontier
                         node_observations[node_id] = _NodeAdjacency(
                             neighbors=node_fetched,
-                            source_clean=not node_needs_projection,
-                            outgoing_targets=frozenset(
-                                gedge[1] for gedge in edges if gedge[0] == node_id
-                            ),
-                            tied_incoming_in_frontier=tuple(tied_incoming.items()),
+                            outgoing_targets=outgoing,
+                            tied_incoming_in_frontier=ties,
+                            source_neighbors=None if node_needs_projection else node_fetched,
+                            source_tied_incoming_in_frontier=ties,
                             source_edges=(
-                                tuple(edges)
-                                if node_needs_projection and not node_has_file_evidence
-                                else None
-                            ),
-                        )
-            else:
-                connections = self.store.list_recall_connections(
-                    query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
-                )
-                if optimistic_source_partial:
-                    reusable_targets = frozenset().union(*(
-                        node_observations[node_id].outgoing_targets for node_id in reusable
-                    ))
-                    if any(
-                        node_id in reusable_targets and len(edges) >= MAX_NEIGHBORS_PER_NODE
-                        for node_id, edges in connections.items()
-                    ):
-                        query_ids = node_ids
-                        query_frontier = requested_set
-                        optimistic_source_partial = False
-                        connections = self.store.list_recall_connections(
-                            query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
-                        )
-                fetched = {node_id: [] for node_id in connections}
-                batch_needs_projection = False
-                for node_id, edges in connections.items():
-                    node_needs_projection = False
-                    node_has_file_evidence = False
-                    for edge in edges:
-                        if not source_only and needs_source_projection(
-                            edge.type, edge.weight, edge.metadata
-                        ):
-                            historical_edges = True
-                            batch_needs_projection = True
-                            node_needs_projection = True
-                            if edge.type == "related" and has_file_evidence(edge.metadata):
-                                node_has_file_evidence = True
-                        traversal = _traversal(
-                            edge, node_id, causal_mode=causal_mode,
-                            decision_mode=decision_mode,
-                        )
-                        if traversal is not None:
-                            fetched[node_id].append(traversal)
-                    if not source_only and len(edges) < MAX_NEIGHBORS_PER_NODE:
-                        tied_incoming = {}
-                        for index, edge in enumerate(edges):
-                            prev_tie = (
-                                index > 0
-                                and (edges[index - 1].weight, edges[index - 1].created_at)
-                                == (edge.weight, edge.created_at)
-                            )
-                            next_tie = (
-                                index + 1 < len(edges)
-                                and (edges[index + 1].weight, edges[index + 1].created_at)
-                                == (edge.weight, edge.created_at)
-                            )
-                            if (prev_tie or next_tie) and edge.target_id == node_id and edge.source_id != node_id:
-                                tied_incoming[edge.source_id] = edge.source_id in query_frontier
-                        node_observations[node_id] = _NodeAdjacency(
-                            neighbors=fetched[node_id],
-                            source_clean=not node_needs_projection,
-                            outgoing_targets=frozenset(
-                                edge.target_id for edge in edges if edge.source_id == node_id
-                            ),
-                            tied_incoming_in_frontier=tuple(tied_incoming.items()),
-                            source_edges=(
-                                tuple(edges)
-                                if node_needs_projection and not node_has_file_evidence
-                                else None
+                                tuple(edges) if node_needs_projection and not node_has_file_evidence else None
                             ),
                         )
 
-            merged = partial_safe or optimistic_source_partial
             neighbors = {**reusable, **fetched} if merged else fetched
             observations[key] = neighbors
             if not source_only and not batch_needs_projection and not merged:

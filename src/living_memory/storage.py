@@ -1881,7 +1881,9 @@ def _collect_schema_dedup_rows(
 
 
 def _tied_incoming_frontier(
-    node_id: str, edges: Sequence[RecallGraphEdge], frontier: set[str],
+    node_id: str,
+    edges: Sequence[tuple[str, str, object, float, str, *tuple[object, ...]]],
+    frontier: set[str] | frozenset[str],
 ) -> tuple[tuple[str, bool], ...]:
     """Return ``(src, src in frontier)`` for incoming edges in any ``(weight, created_at)`` tie."""
     n = len(edges)
@@ -1897,6 +1899,12 @@ def _tied_incoming_frontier(
             src = edge[0]
             tied[src] = src in frontier
     return tuple(tied.items())
+
+
+def _same_tie_order(
+    ties: tuple[tuple[str, bool], ...], frontier: set[str] | frozenset[str],
+) -> bool:
+    return not ties or all((src in frontier) == present for src, present in ties)
 
 
 def _resort_tied_graph_edges(
@@ -4957,7 +4965,7 @@ class MemoryStore:
             else (() if not plan.restricted else tuple(sorted(set(plan.scopes))))
         )
         chunk_set = set(ids)
-        cached_hits: dict[str, tuple[RecallGraphEdge, ...]] = {}
+        lo_hits: dict[str, tuple[RecallGraphEdge, ...]] = {}
         if edge_lru is not None:
             cached_raw: dict[str, _GraphEdgeCacheEntry] = {}
             for nid in ids:
@@ -4972,46 +4980,25 @@ class MemoryStore:
                     misses.append(nid)
                     continue
                 c_edges, c_tied, c_is_lo, c_rowids = cached
-                if not c_tied:
-                    result[nid] = list(c_edges)
-                    cached_hits[nid] = c_edges
-                elif c_is_lo:
-                    exact_match = True
-                    can_resolve = True
-                    for src, was_in in c_tied:
-                        if src not in chunk_set:
-                            now_in = False
-                        else:
-                            src_entry = cached_raw.get(src)
-                            if src_entry is None:
-                                can_resolve = False
-                                break
-                            now_in = src_entry[2]
-                        if now_in != was_in:
-                            exact_match = False
-                    if not can_resolve:
+                frontier = chunk_set
+                if c_is_lo and c_tied:
+                    # Only low-degree sources participate in the bulk query.
+                    # A missing source's degree is still unknown.
+                    if any(src in chunk_set and src not in cached_raw for src, _ in c_tied):
                         misses.append(nid)
-                    elif exact_match:
-                        result[nid] = list(c_edges)
-                        cached_hits[nid] = c_edges
-                    elif c_rowids is not None:
-                        if lo_frontier_known is None:
-                            lo_frontier_known = {
-                                s for s, ent in cached_raw.items() if ent[2]
-                            }
-                        result[nid] = _resort_tied_graph_edges(c_edges, c_rowids, lo_frontier_known)
-                        cached_hits[nid] = c_edges
-                    else:
-                        misses.append(nid)
-                elif all((src in chunk_set) == was_in for src, was_in in c_tied):
+                        continue
+                    if lo_frontier_known is None:
+                        lo_frontier_known = {s for s, entry in cached_raw.items() if entry[2]}
+                    frontier = lo_frontier_known
+                if _same_tie_order(c_tied, frontier):
                     result[nid] = list(c_edges)
-                    cached_hits[nid] = c_edges
                 elif c_rowids is not None:
-                    resorted = _resort_tied_graph_edges(c_edges, c_rowids, chunk_set)
-                    result[nid] = resorted
-                    cached_hits[nid] = c_edges
+                    result[nid] = _resort_tied_graph_edges(c_edges, c_rowids, frontier)
                 else:
                     misses.append(nid)
+                    continue
+                if c_is_lo:
+                    lo_hits[nid] = c_edges
             if not misses:
                 return result
         else:
@@ -5307,7 +5294,7 @@ class MemoryStore:
                 if lightweight:
                     for v in admitted_lo:
                         lo_tied_map[v] = _tied_incoming_frontier(v, result[v], lo_set)
-                if cached_hits and lightweight:
+                if lo_hits:
                     recheck_targets: set[str] = set()
                     recheck_hits: set[str] = set()
                     for v in admitted_lo:
@@ -5316,7 +5303,7 @@ class MemoryStore:
                         if not v_capped and not v_tied:
                             continue
                         v_tied_srcs = {src for src, _ in v_tied}
-                        for h, h_edges in cached_hits.items():
+                        for h, h_edges in lo_hits.items():
                             if v_capped:
                                 if any(e[0] == h and e[1] == v for e in h_edges):
                                     recheck_targets.add(v)
