@@ -1436,25 +1436,19 @@ def _materialize_procedural_schemas(
                 or len(declared) >= min_cluster_size
                 or bool(existing and existing.level == "schema" and len(declared) == len(group_traces))
             )
-            if binding:
-                assessment = replace(assessment, live=declared)
-            if not assessment.live:
+            inputs = declared if binding else group_traces
+            if not inputs:
                 # No current input remains to support this group.
                 if existing is not None and existing.level == "schema":
                     store.soft_delete_node(existing.id, "procedural: no current records")
                 continue
             label = existing.context.get("trigger") if existing else None
-            procedure_key = _select_group_procedure_key(assessment.live, label)
+            procedure_key = _select_group_procedure_key(inputs, label)
             schema, created = _create_or_update_schema(
-                store, group_scope, procedure_key, assessment.live, existing,
-                selection=assessment, binding=binding,
-                observation=observation,
-                retained_sources=(
-                    trace.id for trace in group_traces
-                    if existing and trace.id in existing.source_traces
-                ),
+                store, group_scope, procedure_key, inputs, existing,
+                selection=assessment, binding=binding, observation=observation,
             )
-            _connect_schema_to_traces(store, schema, assessment.live)
+            _connect_schema_to_traces(store, schema, inputs)
             for duplicate in duplicates:
                 current = store.get_node(duplicate.id)
                 # A changed record no longer supports the snapshot's duplicate
@@ -1572,7 +1566,6 @@ def _create_or_update_schema(
     selection: _SourceSelection,
     binding: bool,
     observation: _SourceObservation | None = None,
-    retained_sources: Iterable[str] = (),
 ) -> tuple[Node, bool]:
     trigger = procedure_key.trigger
     group_id = procedure_key.group_id
@@ -1582,11 +1575,11 @@ def _create_or_update_schema(
     confidence = _consensus_confidence(traces, unique_agents)
     usefulness = sum(max(0.0, trace.usefulness_score) for trace in traces) / len(traces)
 
-    excluded_ids = set(selection.excluded)
-
-    # Retained citations are revalidated with the full group, even when only
-    # its declared steps render a schema. Never restore old citations blindly.
-    sources = sorted({*retained_sources, *(trace.id for trace in traces)} - excluded_ids)
+    source_ids = {trace.id for trace in traces}
+    if existing is not None and len(traces) < len(selection.live):
+        # Only previously cited, still current evidence may accompany declared steps.
+        source_ids.update({trace.id for trace in selection.live}.intersection(existing.source_traces))
+    sources = sorted(source_ids.difference(selection.excluded))
     reader = observation or store
     content = (
         _format_schema_content(trigger, steps)
