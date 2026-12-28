@@ -176,14 +176,20 @@ def test_schema_transition_keeps_current_cited_evidence_and_its_age(store, clock
     traces, owner = setup_owner(store, clock, "evidence")
     clock[0] = 11
     declared = [source(store, i, kind="schema") for i in range(3, 6)]
+    source(store, 6, kind="evidence")
+    store.create_connection(declared[0].id, traces[0].id, "supersedes")
     clock[0] = 12
     consolidate(store, "schema")
     current = store.get_node(owner.id)
     assert current.level == "schema"
-    expected = {**{trace.id: stamp(10) for trace in traces}, **{trace.id: stamp(12) for trace in declared}}
+    expected = {**{trace.id: stamp(10) for trace in traces[1:]}, **{trace.id: stamp(12) for trace in declared}}
     assert current.provenance["source_coverage"] == expected
-    assert set(current.source_traces) == set(expected)
+    assert current.source_traces == sorted(expected)
     assert current.context["procedure"] == [trace.content for trace in declared]
+
+    clock[0] = 13
+    assert not consolidate(store, "schema").schemas_updated
+    assert store.get_node(owner.id) == current
 
 
 @pytest.mark.parametrize("kind", ["cluster", "schema", "evidence"])
