@@ -295,3 +295,148 @@ def test_native_trigger_read_failure_keeps_feedback_available_for_retry(tmp_path
     finally:
         mcp.auto_consolidation.close()
         store.close()
+
+
+def test_nul_aliased_trigger_excluded_across_all_schema_trigger_paths_and_recall(monkeypatch):
+    with MemoryStore(":memory:") as store:
+        spurious = store.create_node(
+            level="schema",
+            content="harbor inspection sample cargo 1",
+            provenance={"strategy": "procedural"},
+            context={"scope": "project:test", "trigger\u0000else": "harbor inspection"},
+        )
+        assert store.get_node(spurious.id).context.get("trigger") is None
+
+        # Warm cache path, direct uncached path, ranked node_ids (scoped & unscoped), and strategy.
+        assert store.schema_triggers(None) == []
+        assert store.schema_triggers("project:test") == []
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_get_schema_triggers_cache", lambda: None)
+            assert store.schema_triggers(None) == []
+            assert store.schema_triggers("project:test") == []
+        assert store.schema_triggers("project:test", node_ids=[spurious.id]) == []
+        assert store.schema_triggers(None, node_ids=[spurious.id]) == []
+        assert store.schema_triggers(None, strategy="procedural") == []
+        assert store.schema_triggers("project:test", strategy="procedural") == []
+
+        # Real MemoryRecallService with empty embedder, depth=0: no trigger boost or method.
+        results = MemoryRecallService(store, embedder=Encoder()).memory_recall(
+            "harbor inspection",
+            scope="project:test",
+            depth=0,
+            log_access=False,
+            log_event=False,
+            repair_pending=False,
+        )
+        by_id = {r.node.id: r for r in results}
+        assert spurious.id in by_id
+        assert by_id[spurious.id].trigger_score == 0.0
+        assert by_id[spurious.id].methods == ("bm25",)
+
+        # Real trigger paired with spurious NUL key (spurious stored first) still triggers
+        # on the real key and never on the spurious key.
+        paired = store.create_node(
+            level="schema",
+            content="harbor inspection sample cargo 2",
+            provenance={"strategy": "procedural"},
+            context={"scope": "project:test"},
+        )
+        store.connection.execute(
+            "UPDATE nodes SET context = ? WHERE id = ?",
+            (r'{"scope":"project:test","trigger\u0000else":"dock manifest","trigger":"harbor inspection"}', paired.id),
+        )
+        store.connection.commit()
+        expected = [(paired.id, "harbor inspection")]
+        assert store.schema_triggers(None) == expected
+        assert store.schema_triggers("project:test") == expected
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_get_schema_triggers_cache", lambda: None)
+            assert store.schema_triggers(None) == expected
+            assert store.schema_triggers("project:test") == expected
+        assert store.schema_triggers("project:test", node_ids=[spurious.id, paired.id]) == expected
+        assert store.schema_triggers(None, node_ids=[spurious.id, paired.id]) == expected
+        assert store.schema_triggers(None, strategy="procedural") == expected
+
+        recall_real = MemoryRecallService(store, embedder=Encoder()).memory_recall(
+            "harbor inspection",
+            scope="project:test",
+            depth=0,
+            log_access=False,
+            log_event=False,
+            repair_pending=False,
+        )
+        by_id = {r.node.id: r for r in recall_real}
+        assert by_id[paired.id].trigger_score > 0.0
+        assert "trigger" in by_id[paired.id].methods
+        assert by_id[spurious.id].trigger_score == 0.0
+        assert "trigger" not in by_id[spurious.id].methods
+        assert recall_real[0].node.id == paired.id
+
+        # Query matching only the spurious key must not trigger either schema.
+        recall_spurious = MemoryRecallService(store, embedder=Encoder()).memory_recall(
+            "dock manifest",
+            scope="project:test",
+            depth=0,
+            log_access=False,
+            log_event=False,
+            repair_pending=False,
+        )
+        assert all(r.trigger_score == 0.0 and "trigger" not in r.methods for r in recall_spurious)
+
+
+def test_exact_schema_trigger_handles_non_strict_blob_scope_decay_and_preserves_plans(monkeypatch):
+    with MemoryStore(":memory:") as store:
+        def insert_raw(node_id, raw_context, *, scope="project:test", level="schema", decayed=0):
+            store.create_node(node_id=node_id, level=level, content=f"body {node_id}", context={"scope": scope})
+            store.connection.execute(
+                "UPDATE nodes SET context = ?, decayed = ? WHERE id = ?",
+                (raw_context, decayed, node_id),
+            )
+
+        insert_raw("normal", '{"scope":"project:test","trigger":"normal key"}')
+        insert_raw("escaped-real", r'{"scope":"project:test","\u0074rigger":"escaped key"}')
+        insert_raw("escaped-nul", r'{"scope":"project:test","\u0074rigger\u0000x":"bad"}')
+        insert_raw("json5-x00", r'{"scope":"project:test","trigger\x00x":"bad"}')
+        insert_raw("json5-oct0", r'{"scope":"project:test","trigger\0x":"bad"}')
+        insert_raw("blob-spurious", b'{"scope":"project:test","trigger\\u0000x":"bad"}')
+        insert_raw("blob-real", b'{"scope":"project:test","trigger\\u0000x":"bad","trigger":"blob key"}')
+        jsonb_spurious = store.connection.execute(
+            "SELECT jsonb(?)", (r'{"scope":"project:test","trigger\u0000x":"bad"}',),
+        ).fetchone()[0]
+        jsonb_real = store.connection.execute(
+            "SELECT jsonb(?)", (r'{"scope":"project:test","trigger\u0000x":"bad","trigger":"jsonb key"}',),
+        ).fetchone()[0]
+        insert_raw("jsonb-spurious", jsonb_spurious)
+        insert_raw("jsonb-real", jsonb_real)
+        insert_raw("decayed-real", '{"scope":"project:test","trigger":"decayed key"}', decayed=1)
+        insert_raw("other-scope", '{"scope":"project:other","trigger":"other key"}', scope="project:other")
+        insert_raw("trace-row", '{"scope":"project:test","trigger":"trace key"}', level="trace")
+        store.connection.commit()
+
+        expected_test = sorted([
+            ("normal", "normal key"),
+            ("escaped-real", "escaped key"),
+            ("blob-real", "blob key"),
+            ("jsonb-real", "jsonb key"),
+        ])
+        expected_all = sorted([*expected_test, ("other-scope", "other key")])
+        assert sorted(store.schema_triggers("project:test")) == expected_test
+        assert sorted(store.schema_triggers(None)) == expected_all
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_get_schema_triggers_cache", lambda: None)
+            assert sorted(store.schema_triggers("project:test")) == expected_test
+            assert sorted(store.schema_triggers(None)) == expected_all
+
+        # Verify query plans across every unified query shape keep index access without full scans or temp B-trees.
+        for label, kwargs, expected_index in [
+            ("cache", {"include_scope": True}, "idx_nodes_active_level_source"),
+            ("direct_all", {}, "idx_nodes_active_level_source"),
+            ("direct_scope", {"scope": "project:test"}, "idx_nodes_active_level_source"),
+            ("ranked_unscoped", {"node_ids": ["normal", "blob-real"]}, "idx_nodes_id_decayed"),
+            ("ranked_scoped", {"scope": "project:test", "node_ids": ["normal", "blob-real"]}, "idx_nodes_active_level_source"),
+        ]:
+            sql, params = storage._schema_triggers_query(**kwargs)
+            steps = [str(row[3]) for row in store.connection.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()]
+            assert any(expected_index in s for s in steps), (label, steps)
+            assert not any(s.startswith("SCAN nodes") for s in steps), (label, steps)
+            assert not any("TEMP B-TREE" in s for s in steps), (label, steps)

@@ -1649,6 +1649,64 @@ def _json_object_projection_sql(column: str, keys: tuple[str, ...]) -> str:
     )
 
 
+def _json_exact_value_sql(column: str, key: str) -> str:
+    """SQLite expression extracting one exact top-level JSON object member value.
+
+    Uses ``json_extract`` on strict text JSON without ``\\u0000`` and falls back
+    to exact decoded member matching via ``json_each`` when a row contains
+    ``\\u0000``, non-strict/invalid JSON, or non-text values, preserving SQLite
+    value types, truthiness, first-key precedence, and malformed-JSON errors.
+    """
+    if "\x00" in key:
+        raise ValueError("JSON exact value key must not contain NUL")
+    path = _json_path_sql_literal(key)
+    key_literal = "'" + key.replace("'", "''") + "'"
+    return (
+        f"CASE WHEN {column} IS NULL OR {column} = '{{}}' THEN NULL"
+        f" WHEN typeof({column}) = 'text'"
+        rf" AND instr({column}, '\u0000') = 0"
+        f" AND json_valid({column})"
+        f" THEN JSON_EXTRACT({column}, {path})"
+        f" WHEN json_type({column}) = 'object'"
+        f" THEN (SELECT value FROM json_each({column}) WHERE key = {key_literal} LIMIT 1)"
+        " ELSE NULL END"
+    )
+
+
+_SCHEMA_TRIGGER_SQL = _json_exact_value_sql("nodes.context", "trigger")
+
+
+def _schema_triggers_query(
+    scope: str | None = None,
+    *,
+    node_ids: list[str] | None = None,
+    include_scope: bool = False,
+    include_provenance: bool = False,
+) -> tuple[str, list[Any]]:
+    """Build the single exact-trigger SQL query shared by cache and direct reads."""
+    columns = ["nodes.id", _SCHEMA_TRIGGER_SQL]
+    if include_scope:
+        columns.append("nodes.scope")
+    if include_provenance:
+        columns.append("nodes.provenance")
+    source = "nodes"
+    filters = ["nodes.level IN ('schema', 'concept')", "nodes.decayed = 0"]
+    params: list[Any] = []
+    if node_ids is not None:
+        if scope is None:
+            source = "json_each(?) AS ranked CROSS JOIN nodes ON nodes.id = ranked.value"
+        else:
+            # Scan the scope/level index once. Unary + keeps SQLite from
+            # seeking into it once per ranked ID for each eligible level.
+            filters.append("+nodes.id IN (SELECT value FROM json_each(?))")
+        params.append(_json_dumps(node_ids))
+    if scope is not None:
+        filters.append("nodes.scope = ?")
+        params.append(scope)
+    filters.append(f"({_SCHEMA_TRIGGER_SQL}) IS NOT NULL")
+    return f"SELECT {', '.join(columns)} FROM {source} WHERE {' AND '.join(filters)}", params
+
+
 _RECALL_MAP_META_SELECT_SQL = (
     "SELECT id, "
     f"{_json_object_projection_sql('context', RECALL_MAP_CONTEXT_KEYS)}, "
@@ -3046,19 +3104,15 @@ class MemoryStore:
         state = self._schema_meta_domain_state(raw_state)
         if self._schema_triggers_cache is not None and self._schema_triggers_cache_state == state:
             return self._schema_triggers_cache
+        sql, params = _schema_triggers_query(include_scope=True)
         cursor = self._conn.cursor()
         cursor.row_factory = None
         all_rows: list[tuple[str, str]] = []
         by_scope_lists: dict[str, list[tuple[str, str]]] = {}
         try:
             try:
-                cursor.execute(
-                    "SELECT id, scope, JSON_EXTRACT(context, '$.trigger')"
-                    " FROM nodes"
-                    " WHERE level IN ('schema', 'concept') AND decayed = 0"
-                    "   AND JSON_EXTRACT(context, '$.trigger') IS NOT NULL"
-                )
-                for raw_id, raw_scope, raw_trigger in cursor:
+                cursor.execute(sql, params)
+                for raw_id, raw_trigger, raw_scope in cursor:
                     if not raw_trigger:
                         continue
                     pair = (
@@ -3501,40 +3555,28 @@ class MemoryStore:
                     return list(cached_triggers.all_triggers)
                 return list(cached_triggers.by_scope.get(scope, ()))
 
-        projection = ", provenance" if strategy is not None else ""
-        source = "nodes"
-        filters = ["level IN ('schema', 'concept')", "decayed = 0"]
-        params = []
-        if node_ids is not None:
-            if scope is None:
-                source = "json_each(?) AS ranked CROSS JOIN nodes ON nodes.id = ranked.value"
-            else:
-                # Scan the scope/level index once. Unary + keeps SQLite from
-                # seeking into it once per ranked ID for each eligible level.
-                filters.append("+id IN (SELECT value FROM json_each(?))")
-            params.append(_json_dumps(node_ids))
-        if scope is not None:
-            filters.append("scope = ?")
-            params.append(scope)
-        rows = self._conn.execute(
-            f"""
-            SELECT nodes.id, JSON_EXTRACT(context, '$.trigger') {projection}
-            FROM {source} WHERE {" AND ".join(filters)}
-              AND JSON_EXTRACT(context, '$.trigger') IS NOT NULL
-            """,
-            params,
-        ).fetchall()
-        result = []
+        sql, params = _schema_triggers_query(
+            scope,
+            node_ids=node_ids,
+            include_provenance=strategy is not None,
+        )
+        rows = self._conn.execute(sql, params).fetchall()
+        result: list[tuple[str, str]] = []
         for row in rows:
-            if not row[1]:
+            raw_trigger = row[1]
+            if not raw_trigger:
                 continue
             if strategy is not None:
-                provenance = _json_loads(row["provenance"], {})
+                provenance = _json_loads(row[2], {})
                 if not isinstance(provenance, dict):
                     raise TypeError("node provenance must be a JSON object")
                 if provenance.get("strategy") != strategy:
                     continue
-            result.append((str(row[0]), str(row[1])))
+            raw_id = row[0]
+            result.append((
+                raw_id if type(raw_id) is str else str(raw_id),
+                raw_trigger if type(raw_trigger) is str else str(raw_trigger),
+            ))
         return result
 
     def list_nodes_by_context(

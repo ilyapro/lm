@@ -34,10 +34,13 @@ def outcome(read):
 
 
 @pytest.mark.parametrize("context", [
-    None, "", "{bad", "null", "[]", '"trigger"', "1", "false", "{}",
+    None, "", "{bad", r"{bad \u0000", "null", "[]", '"trigger"', "1", "false", "{}",
     *[json.dumps({"trigger": trigger}) for trigger in
       [None, "", False, 0, 0.0, True, 1, -2.5, "0", " ", "harbor", [], {}, [1]]],
     '{"trigger":"first","trigger":"last"}',
+    r'{"trigger\u0000else":"harbor"}',
+    r'{"trigger\u0000else":"spurious","trigger":"harbor"}',
+    r'{"trigger":"harbor","trigger\u0000else":"spurious"}',
 ])
 def test_trigger_representations_match_discovery_before_hydration(store, context):
     store.create_node(level="schema", node_id="owner", content="Harbor departure procedure.")
@@ -412,3 +415,57 @@ def test_required_procedural_sql_failures_propagate(store, monkeypatch, boundary
         store.connection.set_authorizer(None)
     assert not store.connection.in_transaction
     assert list(store.connection.iterdump()) == before
+
+
+def test_nul_aliased_trigger_does_not_grant_procedural_ownership_or_leak_context(store):
+    sources = [cited_trace(store, f"src-{i}") for i in range(2)]
+    pad = "unused context " * 1024
+    spurious = store.create_node(
+        node_id="a-spurious",
+        level="schema",
+        content="Spurious NUL-key schema.",
+        context={
+            "scope": "project:harbor",
+            "trigger\u0000else": "harbor inspection",
+            "task_pattern": "inspection",
+            "unused": pad,
+        },
+        provenance={"strategy": "procedural", "source_traces": [n.id for n in sources]},
+    )
+    real_with_nul = store.create_node(
+        node_id="b-real",
+        level="schema",
+        content="Real owner with NUL neighbor.",
+        context={"scope": "project:harbor", "task_pattern": "inspection"},
+        provenance={"strategy": "procedural", "source_traces": [n.id for n in sources]},
+    )
+    store.connection.execute(
+        "UPDATE nodes SET context = ? WHERE id = ?",
+        (
+            r'{"scope":"project:harbor","trigger\u0000else":"wrong","trigger":"real label","task_pattern":"inspection"}',
+            real_with_nul.id,
+        ),
+    )
+    assert store.get_node(spurious.id).context.get("trigger") is None
+    assert store.get_node(real_with_nul.id).context.get("trigger") == "real label"
+
+    rows_seen = []
+
+    def row_factory(cursor, values):
+        rows_seen.append(values)
+        return sqlite3.Row(cursor, values)
+
+    store.connection.row_factory = row_factory
+    try:
+        assert store.schema_triggers(None, strategy="procedural") == [(real_with_nul.id, "real label")]
+    finally:
+        store.connection.row_factory = sqlite3.Row
+    assert len(rows_seen) == 1
+    assert all(pad not in str(v) for row in rows_seen for v in row)
+
+    # Consolidation repairs only the genuine procedural owner; the NUL-only
+    # schema never claims ownership or gets updated/decayed as a duplicate.
+    spurious_before = store.get_node(spurious.id)
+    result = c.memory_consolidate(store, scope="project:unrelated")
+    assert [node.id for node in result.schemas_updated] == [real_with_nul.id]
+    assert store.get_node(spurious.id) == spurious_before

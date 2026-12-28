@@ -260,19 +260,88 @@ def test_ranked_trigger_read_observes_selection_boundary(tmp_path, monkeypatch, 
 @pytest.mark.parametrize("scope", [None, SCOPE])
 def test_ranked_trigger_projection_preserves_sqlite_values(tmp_path, scope):
     with MemoryStore(tmp_path / "memory.sqlite3") as store:
-        contexts = [
-            '{"trigger":true}', '{"trigger":false}', '{"trigger":0}', '{"trigger":0.5}',
-            '{"trigger":99999999999999999999}', '{"trigger":[]}', '{"trigger":{"key": 1}}',
-            '{"trigger":""}', '{"trigger":null}', '{}', '{"trigger":"first","trigger":"last"}',
+        cases = [
+            ('{"trigger":true}', "1"),
+            ('{"trigger":false}', None),
+            ('{"trigger":0}', None),
+            ('{"trigger":0.5}', "0.5"),
+            ('{"trigger":99999999999999999999}', "1e+20"),
+            ('{"trigger":[]}', "[]"),
+            ('{"trigger":{"key": 1}}', '{"key":1}'),
+            ('{"trigger":""}', None),
+            ('{"trigger":null}', None),
+            ('{}', None),
+            ('{"trigger":"first","trigger":"last"}', "first"),
+            (r'{"trigger\u0000else":"spurious"}', None),
+            (r'{"trigger\u0000else":"spurious","trigger":"real"}', "real"),
+            (r'{"trigger":"real","trigger\u0000else":"spurious"}', "real"),
+            (r'{"trigger\u0000else":"spurious","trigger":""}', None),
+            (r'{"trigger\u0000else":"spurious","trigger":null}', None),
+            (r'{"trigger\u0000else":"spurious","trigger":false}', None),
+            (r'{"trigger\u0000else":"spurious","trigger":0}', None),
+            (r'{"trigger\u0000else":"spurious","trigger":true}', "1"),
+            (r'{"trigger\u0000else":"spurious","trigger":[]}', "[]"),
+            (r'{"trigger\u0000else":"spurious","trigger":{"key": 1}}', '{"key":1}'),
+            (r'{"trigger\u0000else":"spurious","trigger":99999999999999999999}', "1e+20"),
+            (r'{"trigger\u0000else":"spurious","trigger":"first","trigger":"last"}', "first"),
         ]
         ranked = []
         expected = []
-        for index, context in enumerate(contexts):
+        for index, (context, want) in enumerate(cases):
             node = store.create_node(level="concept", content=f"Procedure {index}", context={"scope": SCOPE})
             store.connection.execute("UPDATE nodes SET context=? WHERE id=?", (context, node.id))
             ranked.append(node.id)
-            trigger = store.connection.execute("SELECT JSON_EXTRACT(?, '$.trigger')", (context,)).fetchone()[0]
-            if trigger:
-                expected.append((node.id, str(trigger)))
+            if want is not None:
+                expected.append((node.id, want))
         _schema(store)
         assert sorted(store.schema_triggers(scope, node_ids=ranked)) == sorted(expected)
+
+
+def test_name_mode_ignores_nul_aliased_trigger_and_honors_exact_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(SCHEMA_TRIGGER_ENV, "name")
+    with MemoryStore(tmp_path / "memory.sqlite3") as store:
+        _seed(store)
+        spurious = store.create_node(
+            level="schema",
+            content="Procedure: rotate vault keys\n1. Spurious NUL-key schema.",
+            context={"scope": SCOPE, "trigger\u0000else": "rotate vault keys"},
+        )
+        both_spurious_first = store.create_node(
+            level="schema",
+            content="Procedure: audit dock logs\n1. Exact trigger alongside NUL key.",
+            context={"scope": SCOPE},
+        )
+        store.connection.execute(
+            "UPDATE nodes SET context = ? WHERE id = ?",
+            (
+                '{"scope":"' + SCOPE + r'","trigger\u0000else":"rotate vault keys","trigger":"audit dock logs"}',
+                both_spurious_first.id,
+            ),
+        )
+        both_real_first = store.create_node(
+            level="schema",
+            content="Procedure: check crane seals\n1. Exact trigger before NUL key.",
+            context={"scope": SCOPE},
+        )
+        store.connection.execute(
+            "UPDATE nodes SET context = ? WHERE id = ?",
+            (
+                '{"scope":"' + SCOPE + r'","trigger":"check crane seals","trigger\u0000else":"rotate vault keys"}',
+                both_real_first.id,
+            ),
+        )
+        assert store.get_node(spurious.id).context.get("trigger") is None
+        delivered, residual = _recall(store, "rotate vault keys", max_results=10)
+        for result in delivered + residual:
+            assert result.trigger_score == 0.0
+            assert "trigger" not in result.methods
+        for query, expected_id in (
+            ("audit dock logs", both_spurious_first.id),
+            ("check crane seals", both_real_first.id),
+        ):
+            named, _ = _recall(store, query, max_results=10)
+            assert named[0].node.id == expected_id
+            assert named[0].trigger_score == SCHEMA_NAME_TRIGGER_SCORE
+            assert "trigger" in named[0].methods
