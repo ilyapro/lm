@@ -3459,11 +3459,12 @@ class MemoryStore:
         reject malformed sources and vectors before recording consumption.
         """
         if for_recall:
+            vector = "embedding" if self._node_embedding_column_present() else "NULL"
             # Recall uses the full reader's last value for repeated JSON keys.
             columns = (
                 "provenance,"
                 " CASE WHEN NOT json_valid(source_traces) THEN source_traces END AS invalid_sources,"
-                " CASE WHEN NOT json_valid(embedding) THEN embedding END AS invalid_vector"
+                f" CASE WHEN NOT json_valid({vector}) THEN {vector} END AS invalid_vector"
             )
         else:
             columns = "level, content, scope, decayed, provenance -> '$.supersedes' AS supersedes"

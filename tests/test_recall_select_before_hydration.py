@@ -115,14 +115,17 @@ def _run_mcp_recall(
 
 @pytest.mark.parametrize("map_enabled", ["1", "0"])
 @pytest.mark.parametrize("view", ["knowledge", "full"])
+@pytest.mark.parametrize("legacy_vector", [True, False])
 def test_unique_winners_need_full_nodes_only_for_full_view(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, map_enabled: str, view: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, map_enabled: str, view: str, legacy_vector: bool,
 ) -> None:
     monkeypatch.setenv("LM_RECALL_MAP", map_enabled)
     seed = tmp_path / "seed.db"
     vector = LocalEmbeddingModel().embed(QUERY)
     junk = "z" * 131072
     with MemoryStore(seed) as store:
+        if not legacy_vector:
+            assert store.drop_node_embedding_column()
         with store.transaction():
             for i in range(20):
                 store.create_node(
@@ -173,7 +176,9 @@ def test_unique_winners_need_full_nodes_only_for_full_view(
         assert payload["recall_map"]["pool"] == 15
     assert eager_stats[0]["node_calls"] == 1
     assert len(eager_stats[0]["node_ids"]) == 10
-    expected = {"id", "decay_reason", "corrections", "provenance", "embedding", "source_traces"}
+    expected = {"id", "decay_reason", "corrections", "provenance", "source_traces"}
+    if legacy_vector:
+        expected.add("embedding")
     assert columns == (expected if view == "knowledge" else set())
     assert lazy_stats[0]["node_calls"] == int(view == "full")
     delivered_ids = sorted(entry.get("node", entry)["id"] for entry in payload["results"])
