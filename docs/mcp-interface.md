@@ -574,7 +574,9 @@ cut has proof of complete delivery of its current content. At that point
 no slot can be released and reading stops, even if a replacement has never
 been delivered. An empty or entirely withheld cut needs no history.
 Errors while reading, reducing or closing the stream discard all session
-evidence for this selection. Unread events are never checked.
+evidence for this selection. Malformed events beyond the stopping point
+cannot invalidate the proof. Feedback uses its own event window.
+
 Each selected result retains its ranking/access/feedback history.
 In both views each selected result's `delivery` record includes `kind` and
 `content_sha256` for the complete source, even for duplicate stubs and
@@ -597,8 +599,6 @@ again; no corpus rewrite or separate persistent cache is needed.
 
 A new transport session has independent history. Without a transport session
 id, session dedup is skipped; within-response dedup and snippeting still apply.
-The experimental fingerprint repeat control reads the same content records
-within its own bounded window and remains disabled by default.
 
 The event insert includes the optional receipts. If receipt preparation or
 storage fails, the server logs a warning and saves the selection without
