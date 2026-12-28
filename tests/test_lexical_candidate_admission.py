@@ -479,3 +479,112 @@ def test_scoped_prefix_checks_score_ties_inside_and_across_limit(tmp_path, monke
         with store.read_snapshot():
             assert store.recall_content_ids_by_limit("amber", plan, limits) == expected
         assert calls == [6, 3, 4]
+
+
+def test_warm_content_limits_follow_sqlite_across_snapshots(tmp_path, monkeypatch):
+    from living_memory.health_audit import open_read_only_store
+
+    monkeypatch.setattr(storage, "_ACTIVE_NODE_META_MIN_NODES", 0)
+    path = tmp_path / "limits.sqlite3"
+    with MemoryStore(path) as writer:
+        with writer.transaction():
+            for i in range(300):
+                # Separate equal ranks across the scan, including the last two winners.
+                writer.create_node(
+                    node_id=f"item-{300-i}", level="trace", content="amber" + " ore" * (i % 5),
+                    context={"scope": (SCOPE, "global", "project:other")[i % 3]},
+                    stats={"confidence": (i % 150) / 150},
+                )
+            writer.connection.execute("ANALYZE")
+
+        with open_read_only_store(path) as reader:
+            def check():
+                results = {}
+                for scope in (None, SCOPE, "global"):
+                    for size in (1, 2, 25, 100):
+                        condition = "" if scope is None else " AND n.scope = ?"
+                        params = (size,) if scope is None else (scope, size)
+                        expected = [tuple(row) for row in reader.connection.execute(f"""
+                            SELECT n.id, bm25(nodes_fts) AS score
+                            FROM nodes_fts JOIN nodes n ON n.rowid = nodes_fts.rowid
+                            WHERE nodes_fts MATCH 'amber' AND n.decayed = 0 {condition}
+                            ORDER BY score, n.confidence DESC, n.usefulness_score DESC LIMIT ?
+                        """, params)]
+                        results[scope, size] = expected
+                        assert reader.search_content_ids("amber", scope=scope, limit=size) == expected
+                        assert [(n.id, score) for n, score in reader.search_content(
+                            "amber", scope=scope, limit=size,
+                        )] == expected
+                for scopes in ((SCOPE, "global"), (SCOPE, "global", "*")):
+                    plan = ScopePlan(SCOPE, scopes)
+                    keys = plan.search_scopes if plan.restricted else (*plan.named_scopes, None)
+                    expected = {k: [row for key in keys for row in results[key, k]] for k in (1, 2, 25, 100)}
+                    assert reader.recall_content_ids_by_limit("amber", plan, tuple(expected)) == expected
+                    assert list(reader.iter_recall_content_ids("amber", plan, limit=25)) == expected[25]
+                return results
+
+            with reader.read_snapshot():
+                before = check()
+                with writer.transaction():
+                    writer.connection.execute("UPDATE nodes SET decayed = 1 WHERE rowid <= 150")
+                    writer.connection.execute("UPDATE nodes SET confidence = 1, scope = 'global' WHERE rowid = 151")
+                assert check() == before
+            with reader.read_snapshot():
+                assert check() != before
+            assert reader.connection.total_changes == 0
+
+
+def test_mixed_fts_keys_finish_scan_before_sql_fallback(tmp_path, monkeypatch):
+    from living_memory.health_audit import ReadOnlyAuditStore
+    from test_full_node_reads import assert_closed
+
+    class Reader(sqlite3.Connection):
+        scan = None
+        fail = False
+
+        def cursor(self):
+            if self.scan is not None:
+                assert_closed([self.scan])
+            self.scan = super().cursor()
+            return self.scan
+
+        def execute(self, *args):
+            if self.scan is not None:
+                assert_closed([self.scan])
+            return super().execute(*args)
+
+        def create_function(self, name, narg, func, **kwargs):
+            if name == "_lm_fts_ok" and self.fail:
+                self.fail = False
+
+                def checked(rowid):
+                    if rowid == 200:
+                        raise ValueError("late failure")
+                    return func(rowid)
+
+                return super().create_function(name, narg, checked, **kwargs)
+            return super().create_function(name, narg, func, **kwargs)
+
+    path = tmp_path / "mixed.sqlite3"
+    with MemoryStore(path) as writer, writer.transaction():
+        for i in range(200):
+            writer.create_node(node_id=str(i), level="trace", content="amber",
+                               context={"scope": SCOPE if i < 199 else "global"})
+        writer.connection.execute("UPDATE nodes SET confidence = 'legacy' WHERE rowid = 1")
+
+    monkeypatch.setattr(storage, "_ACTIVE_NODE_META_MIN_NODES", 0)
+    conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, factory=Reader)
+    with ReadOnlyAuditStore(conn, owns_connection=True) as reader, reader.read_snapshot():
+        plan = resolve_scope(scope=SCOPE)
+        for search in (
+            lambda: reader.search_content_ids("amber", limit=1),
+            lambda: list(reader.iter_recall_content_ids("amber", plan, limit=1)),
+        ):
+            conn.fail = True
+            with pytest.raises(sqlite3.OperationalError, match="user-defined function") as error:
+                search()
+            assert error.value is not None
+            assert_closed([conn.scan])
+            assert search()[0][0] == "0"
+            assert_closed([conn.scan])
+        assert conn.total_changes == 0
