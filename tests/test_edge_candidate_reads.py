@@ -290,10 +290,15 @@ def test_file_owner_does_not_rescan_context_for_each_occurrence(tmp_path):
             scans.append(part)
             return text.find(part) + 1
 
+        def valid(text):
+            scans.append("json_valid")
+            return 1
+
         store.connection.create_function("instr", 2, instr, deterministic=True)
+        store.connection.create_function("json_valid", 1, valid, deterministic=True)
         key = "project:edges\0src/a"
         assert ed._file_citation_candidates(store, [key]) == {key: []}
-        assert scans == [r"\u0000"]
+        assert scans == [r"\u0000", "json_valid"]
 
 
 def test_grouped_files_bound_each_file_before_selected_json(tmp_path, monkeypatch):
