@@ -773,18 +773,17 @@ def test_build_selects_terms_once_only_for_groups_needing_them(
     store: MemoryStore, monkeypatch: pytest.MonkeyPatch, fail_collision_read: bool,
 ) -> None:
     monkeypatch.setattr(recall_map, "MAX_RESPONSE_CHARS", 10_000)
-    monkeypatch.setattr(recall_map, "MAX_CLUSTERS", 10)
     structural = make_node(store, "unused content", topic="glacier-survey")
     rescue = make_node(store, "alpine yellow", topic="ledger")
     path = make_node(store, "garden fork", file="src/router/core.py")
     prefix = "shared deployment pipeline verification checklist "
     anchors = []
-    for word in ("zeppelin", "barometer"):
+    for word, month in (("zeppelin", "august"), ("barometer", "september")):
         node = make_node(store, word)
-        anchors.append((seed_anchor(store, prefix + word, [node]).id, node))
+        anchors.append((seed_anchor(store, prefix + month, [node]).id, node))
     first, second = [node for _, node in sorted(anchors)]
     text = "ledger ledger ledger cobalt cobalt orbit orbit prism prism quartz"
-    left, right = make_node(store, text), make_node(store, text)
+    left, right = make_node(store, text, agent="left"), make_node(store, text, agent="right")
     embed(store, left, [1.0, 0.0])
     embed(store, right, [0.0, 1.0])
     results = pool([structural, rescue, path, first, second, left, right])
@@ -799,7 +798,7 @@ def test_build_selects_terms_once_only_for_groups_needing_them(
         return read(terms)
 
     monkeypatch.setattr(store, "term_document_frequencies", frequencies)
-    builder = RecallMapBuilder(store)
+    builder = RecallMapBuilder(store, max_clusters=len(results))
     with (
         patch.object(builder, "_bucket_term_candidates", wraps=builder._bucket_term_candidates) as select,
         patch.object(recall_map, "_terms", wraps=recall_map._terms) as extract,
