@@ -7019,7 +7019,8 @@ class MemoryStore:
             fts_query = _fts_query(query)
             if not fts_query:
                 return []
-            winners = self._search_content_fast(fts_query, scope=scope, limit=limit)
+            with self.read_snapshot():
+                winners = self._search_content_fast(fts_query, scope=scope, limit=limit)
             if winners is not None:
                 return [(node_id, score) for _, node_id, score in winners]
         return self._search_content_ids_sql(
@@ -7039,18 +7040,23 @@ class MemoryStore:
     def iter_recall_content_ids(
         self, query: str, plan: ScopePlan, *, limit: int,
     ) -> Iterator[tuple[str, float]]:
-        """Yield each lexical top-K in plan order inside the caller's snapshot."""
+        """Yield each lexical top-K in plan order from one snapshot."""
 
+        if not self._conn.in_transaction:
+            # Finish even deferred SQLite tie reads before yielding to the caller.
+            yield from self.recall_content_ids_by_limit(query, plan, (limit,))[limit]
+            return
         for _, rows in self._iter_recall_content_groups(query, plan, (limit,)):
             yield from rows
 
     def recall_content_ids_by_limit(
         self, query: str, plan: ScopePlan, limits: Sequence[int],
     ) -> dict[int, list[tuple[str, float]]]:
-        """Read positive selector limits together inside the prompt snapshot."""
+        """Read positive selector limits together in one snapshot."""
         by_limit: dict[int, list[tuple[str, float]]] = {limit: [] for limit in limits}
-        for limit, rows in self._iter_recall_content_groups(query, plan, tuple(by_limit)):
-            by_limit[limit].extend(rows)
+        with self.read_snapshot():
+            for limit, rows in self._iter_recall_content_groups(query, plan, tuple(by_limit)):
+                by_limit[limit].extend(rows)
         return by_limit
 
     def _iter_recall_content_groups(
