@@ -6020,6 +6020,21 @@ class MemoryStore:
         for authoritative feedback, including scores and ExplicitMark.result.
         With include_credit=False the hit omits credited and reads neither ledger.
         """
+        return self._select_deliveries(
+            transport_session_id, node_ids, earliest=earliest, latest=latest, limit=limit,
+            context=context, query_inputs_only=query_inputs_only, include_credit=include_credit,
+            public=True,
+        )
+
+    def _select_deliveries(
+        self, transport_session_id: str | None, node_ids: Iterable[str], *,
+        earliest: datetime, latest: datetime, limit: int, context: Mapping[str, Any] | None,
+        query_inputs_only: bool, include_credit: bool, public: bool = False,
+    ) -> dict[str, dict[str, Any]]:
+        """Select ranked results for application or query inputs for preparation.
+
+        Public store calls retain both event metadata and ranked results.
+        """
         remaining = set(node_ids)
         if not transport_session_id or not remaining or limit <= 0:
             return {}
@@ -6031,22 +6046,28 @@ class MemoryStore:
             SELECT count(*) FROM json_each(result.value) WHERE key = 'node_id'
         ) <= 1 THEN json_object('node_id', result.value -> '$.node_id')
         ELSE result.value END""" if query_inputs_only else "result.value"
-        credit_projection = ""
+        ranked = public or not query_inputs_only
+        columns = [f"{result_projection} AS result"]
+        if public:
+            columns.append("json_extract(result.value, '$.node_id') AS node_id")
+        if ranked:
+            columns.append("result.key AS rank")
         if include_credit:
-            credit_projection = f""",
+            columns.append(f"""
                 EXISTS(SELECT 1 FROM {RECALL_CREDIT_LEDGER_TABLE} AS credit
                        WHERE credit.recall_event_id = event.id
                          AND credit.node_id = json_extract(result.value, '$.node_id'))
                 OR EXISTS(SELECT 1 FROM {RECALL_EXPLICIT_CREDIT_TABLE} AS credit
                           WHERE credit.recall_event_id = event.id
                             AND credit.node_id = json_extract(result.value, '$.node_id'))
-                AS credited"""
+                AS credited""")
         # Candidate identity and membership must come from the same read snapshot.
         with (
             self.transaction(),
             self._recent_delivery_events(transport_session_id, context, limit) as events,
         ):
             hits: dict[str, dict[str, Any]] = {}
+            by_event: dict[int, list[dict[str, Any]]] = {}
             for event in events:
                 if not _in_delivery_window(event, earliest, latest):
                     continue
@@ -6054,9 +6075,7 @@ class MemoryStore:
                 # session-wide join can evaluate older bodies before its first hit.
                 rows = self._conn.execute(
                     f"""
-                    SELECT event.id AS event_id, event.query, event.scope, event.created_at,
-                           json_extract(result.value, '$.node_id') AS node_id,
-                           result.key AS rank, {result_projection} AS result{credit_projection}
+                    SELECT {", ".join(columns)}
                     FROM recall_events AS event
                     JOIN json_each(CASE json_type(event.results)
                         WHEN 'array' THEN event.results ELSE '[]' END) AS result
@@ -6075,13 +6094,32 @@ class MemoryStore:
                     for row in rows:
                         result = _json_loads(row["result"], {})
                         node_id = str(result.get("node_id") or "")
-                        if node_id in remaining:
-                            remaining.remove(node_id)
-                            hits[node_id] = {**dict(row), "result": result}
+                        if node_id not in remaining:
+                            continue
+                        remaining.remove(node_id)
+                        hit = {}
+                        if ranked:
+                            hit.update(event_id=event["id"], rank=row["rank"], result=result)
+                        if public:
+                            hit.update(created_at=event["created_at"], node_id=row["node_id"])
+                        if include_credit:
+                            hit["credited"] = row["credited"]
+                        hits[node_id] = hit
+                        if public or (query_inputs_only and not hit.get("credited")):
+                            by_event.setdefault(event["event_rowid"], []).append(hit)
                 finally:
                     rows.close()
                 if not remaining:
                     break
+            # One query per selection, one text per winning event in this snapshot.
+            if by_event:
+                for row in self._conn.execute(
+                    """SELECT rowid, query, scope FROM recall_events
+                       WHERE rowid IN (SELECT value FROM json_each(?))""",
+                    (_json_dumps(list(by_event)),),
+                ):
+                    for hit in by_event[row["rowid"]]:
+                        hit.update(query=row["query"], scope=row["scope"])
         return hits
 
     def _record_recall_history_event(

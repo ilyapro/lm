@@ -978,7 +978,7 @@ def _mark_deliveries(
     reads = {mark.node_id: mark.map_lookup_id for mark in eligible if mark.map_lookup_id}
     hits = _current_deliveries(
         store, [mark.node_id for mark in eligible if not mark.map_lookup_id],
-        transport, occurred_at, context=context, query_inputs_only=query_inputs_only, include_credit=False,
+        transport, occurred_at, context=context, query_inputs_only=query_inputs_only,
     )
     if reads and transport:
         instant = _lookup_instant(storage_module._utc_now() if occurred_at is None else occurred_at)
@@ -992,7 +992,7 @@ def _current_deliveries(
     store: MemoryStore, node_ids: Iterable[str], transport_session_id: str | None,
     occurred_at: str | datetime | None,
     *, context: Mapping[str, Any] | None = None,
-    query_inputs_only: bool = False, include_credit: bool = True,
+    query_inputs_only: bool = False, include_credit: bool = False,
 ) -> dict[str, dict[str, Any]]:
     requested = tuple(node_ids)
     if not transport_session_id or not requested:
@@ -1002,7 +1002,7 @@ def _current_deliveries(
     )
     if instant is None:
         return {}
-    return store.recall_deliveries(
+    return store._select_deliveries(
         transport_session_id, requested, earliest=instant - _lookup_credit_window(),
         latest=instant, limit=_LOOKUP_CREDIT_EVENT_LIMIT, context=context,
         query_inputs_only=query_inputs_only, include_credit=include_credit,
@@ -1228,19 +1228,16 @@ def _feedback_queries(
     """Read possible anchor inputs; never reserve events, claims or targets."""
     queries: dict[tuple[str, str], str] = {}
 
-    def add(query: str, scope: str, *, negative: bool = False) -> None:
-        query = query.strip() if negative else query
-        if query.strip():
-            queries.setdefault(_query_key(query, scope), query)
-
     if ((_lookup_credit_policy() != "off" and lookup_ids is not None)
             or (_explicit_feedback_policy() == "credit" and has_explicit_marks(used, irrelevant))):
+        # Keep the first use of each query before trimming and fingerprinting it.
+        inputs: dict[tuple[str, str], bool] = {}
         if lookup_ids is not None:
             hits = _current_deliveries(store, lookup_ids, transport_session_id, occurred_at,
-                                       query_inputs_only=True)
+                                       query_inputs_only=True, include_credit=True)
             for hit in hits.values():
                 if not hit["credited"]:
-                    add(hit["query"], hit["scope"])
+                    inputs[hit["query"], hit["scope"]] = False
         else:
             marks = _explicit_mark_requests(used, irrelevant, transport_session_id)
             hits = _mark_deliveries(store, marks, transport_session_id, occurred_at,
@@ -1248,7 +1245,11 @@ def _feedback_queries(
             for mark in marks:
                 hit = hits.get(mark.node_id)
                 if mark.reject_reason is None and hit is not None:
-                    add(hit["query"], hit["scope"], negative=mark.mark == "irrelevant")
+                    inputs.setdefault((hit["query"], hit["scope"]), mark.mark == "irrelevant")
+        for (query, scope), negative in inputs.items():
+            query = query.strip() if negative else query
+            if query.strip():
+                queries.setdefault(_query_key(query, scope), query)
 
     if trace_content is not None and _recall_credit_policy() != "all":
         context = dict(trace_context or {})

@@ -107,8 +107,8 @@ compensate. A call without transport still receives `no_transport`.
 
 For a plain node id the event is the newest delivering event that is no later than the mark and
 within `LM_LOOKUP_CREDIT_WINDOW_SECONDS` (default 24 h), among the newest 200
-eligible caller events. Storage's `recall_deliveries` supplies one selection
-to explicit marks, lookup credit and missing-anchor preparation. Lookup omits
+eligible caller events. Explicit marks, lookup credit, missing-anchor preparation
+and the public `recall_deliveries` reader share one selector. Lookup omits
 caller context and remains transport-only. Indexed transport and session
 probes share one cap before id/time filtering; events sort by
 `created_at DESC, rowid DESC`, and time eligibility uses parsed UTC seconds
@@ -135,9 +135,10 @@ the original ranks of eligible results and leaves closure and provenance
 independent of learning.
 
 Each preparation, guarded revalidation and application reads current facts.
-Only matching result JSON and event/query/scope/claim facts reach preparation;
-application reads selected result objects and event headers. The selector
-reads candidate identity and membership in one read snapshot. It checks each
+Preparation reads query and scope once per selected event in a single batch
+within the same snapshot as candidate identity and membership. Lookup preparation
+skips already credited hits. Application selects event id, rank and matching
+result, then independently reads the current event header. The selector checks each
 candidate's time before reading its membership and stops once all
 requested ids have a proven delivery. Older unnecessary result bodies do not
 affect that selection. Malformed JSON in a still-needed eligible event and
