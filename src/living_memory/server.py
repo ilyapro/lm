@@ -1679,15 +1679,25 @@ def _register_tools(
                     hydrated_nodes.update(recall_service._hydrate_nodes(to_load, relevance.plan))
                 return [hydrated_nodes.get(node.id, node) for node in nodes]
 
+            def resolved(results: list[RecallResult]) -> list[RecallResult]:
+                return [
+                    r._with_node(hydrated_nodes[r.node_id]) if r.node_id in hydrated_nodes else r
+                    for r in results
+                ]
+
             def project_knowledge(selected: list[RecallResult]) -> list[RecallResult]:
                 candidates = {
                     r.node_id: r.node for r in selected
                     if isinstance(r.node, RecallCandidateNode) and r.node_id not in hydrated_nodes
                 }
-                for key, fields in store.get_node_knowledge(candidates, candidates=candidates).items():
-                    hydrated_nodes[key] = Node(**fields, corrections=fields["provenance"]["corrections"])
-                return [r._with_node(hydrated_nodes[r.node_id]) if isinstance(r.node, RecallCandidateNode)
-                        else r for r in selected]
+                validity = store.get_node_knowledge(candidates, validity_only=True)
+                for key, node in candidates.items():
+                    fields = validity[key]
+                    hydrated_nodes[key] = Node(
+                        **fields, level=node.level, content=node.content, scope=node.scope,
+                        decayed=node.decayed, corrections=fields["provenance"]["corrections"],
+                    )
+                return resolved(selected)
 
             def select_delivery(
                 limited: list[RecallResult], residual: list[RecallResult], limit: int, relevance: QueryRelevance,
@@ -1713,18 +1723,7 @@ def _register_tools(
                     resolve_nodes=resolve_nodes,
                 )
                 if hydrated_nodes:
-                    selected = [
-                        result._with_node(hydrated_nodes[result.node_id])
-                        if isinstance(result.node, RecallCandidateNode) and result.node_id in hydrated_nodes
-                        else result
-                        for result in selected
-                    ]
-                    residual = [
-                        result._with_node(hydrated_nodes[result.node_id])
-                        if isinstance(result.node, RecallCandidateNode) and result.node_id in hydrated_nodes
-                        else result
-                        for result in residual
-                    ]
+                    selected, residual = resolved(selected), resolved(residual)
                 correction_refs = correction_references(
                     store, {result.node_id: result.correction_ids for result in selected}, relevance.plan,
                 )

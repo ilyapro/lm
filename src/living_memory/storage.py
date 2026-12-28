@@ -3448,7 +3448,7 @@ class MemoryStore:
 
     def get_node_knowledge(
         self, node_ids: Iterable[str], *, context_key: str | None = None,
-        candidates: Mapping[str, RecallCandidateNode] | None = None,
+        validity_only: bool = False,
     ) -> dict[str, dict[str, Any]]:
         """Read exact content and stored validity without materializing Nodes.
 
@@ -3457,7 +3457,7 @@ class MemoryStore:
         shaping remain the readers' shared work. Recall already has content
         and identity from the same snapshot.
         """
-        identity = "level, content, scope, decayed," if candidates is None else ""
+        identity = "" if validity_only else "level, content, scope, decayed,"
         context_column = ""
         params: tuple[str | None, ...] = ()
         if context_key is not None:
@@ -3489,16 +3489,12 @@ class MemoryStore:
                         provenance["supersedes"] = raw["supersedes"]
                 elif row["supersedes"] is not None:
                     provenance["supersedes"] = _json_loads(row["supersedes"], None)
-                node_id = str(row["id"])
-                candidate = candidates[node_id] if candidates is not None else None
                 node = {
-                    "id": node_id, "level": candidate.level if candidate else row["level"],
-                    "content": candidate.content if candidate else str(row["content"]),
-                    "scope": candidate.scope if candidate else str(row["scope"]),
-                    "decayed": candidate.decayed if candidate else bool(row["decayed"]),
-                    "decay_reason": row["decay_reason"],
-                    "provenance": provenance,
+                    "id": str(row["id"]), "decay_reason": row["decay_reason"], "provenance": provenance,
                 }
+                if not validity_only:
+                    node.update(level=row["level"], content=str(row["content"]),
+                                scope=str(row["scope"]), decayed=bool(row["decayed"]))
                 if context_key is not None and row["nul_context"] is not None:
                     context = _json_loads(row["nul_context"], {})
                     node["context"] = {context_key: context[context_key]} if context_key in context else {}
