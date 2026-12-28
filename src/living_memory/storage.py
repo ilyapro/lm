@@ -11289,36 +11289,37 @@ class MemoryStore:
         return targets
 
     def get_query_anchor_links(self, target_ids: Sequence[str]) -> list[QueryAnchorLink]:
-        """Read edge weights and anchor label state for selected targets.
+        """Return links in descending weight and ascending target ID order within each batch."""
+        with self.iter_query_anchor_links(target_ids, ordered=True) as links:
+            return list(links)
 
-        Keep missing and decayed anchors visible to the caller's policy. The
-        left join also retains dangling edges so their weights are validated.
-        """
+    @contextmanager
+    def iter_query_anchor_links(
+        self, target_ids: Sequence[str], *, ordered: bool = False,
+    ) -> Iterator[Iterator[QueryAnchorLink]]:
+        """Stream links, validating weights even for missing and decayed anchors."""
 
-        links: list[QueryAnchorLink] = []
-        if not target_ids or not self._anchor_tables_present():
-            return links
-        batch_size = min(999, self._conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER))
-        for batch in _node_read_batches(map(str, target_ids), batch_size=batch_size):
-            placeholders = ",".join("?" for _ in batch)
-            rows = self._conn.execute(
-                f"""SELECT e.target_id, e.anchor_id, e.weight, a.id, a.query, a.decayed
-                FROM {QUERY_ANCHOR_EDGE_TABLE} e
-                LEFT JOIN {QUERY_ANCHOR_TABLE} a ON a.id = e.anchor_id
-                WHERE e.target_id IN ({placeholders})
-                ORDER BY e.weight DESC, e.target_id ASC""",
-                batch,
-            )
-            links.extend(
-                QueryAnchorLink(
-                    target_id=str(row["target_id"]), anchor_id=str(row["anchor_id"]),
-                    weight=float(row["weight"]),
-                    query=None if row["id"] is None else str(row["query"]),
-                    decayed=bool(row["decayed"]),
-                )
-                for row in rows
-            )
-        return links
+        def links() -> Iterator[QueryAnchorLink]:
+            if not target_ids or not self._anchor_tables_present():
+                return
+            order = "ORDER BY e.weight DESC, e.target_id ASC" if ordered else ""
+            for batch in _node_read_batches(map(str, target_ids), batch_size=self._variable_batch_size()):
+                placeholders = ",".join("?" for _ in batch)
+                with closing(self._conn.execute(
+                    f"""SELECT e.target_id, e.anchor_id, e.weight, a.id, a.query, a.decayed
+                    FROM {QUERY_ANCHOR_EDGE_TABLE} e
+                    LEFT JOIN {QUERY_ANCHOR_TABLE} a ON a.id = e.anchor_id
+                    WHERE e.target_id IN ({placeholders}) {order}""",
+                    batch,
+                )) as rows:
+                    for target, anchor, weight, source, query, decayed in rows:
+                        yield QueryAnchorLink(
+                            str(target), str(anchor), float(weight),
+                            None if source is None else str(query), bool(decayed),
+                        )
+
+        with closing(links()) as iterator:
+            yield iterator
 
     def has_live_query_anchors(self) -> bool:
         if not self._anchor_tables_present():
