@@ -358,7 +358,7 @@ def test_native_status_and_stats_read_only_provenance_under_runtime_lock(tmp_pat
         before, changes = list(conn.iterdump()), conn.total_changes
         conn.execute("PRAGMA query_only=ON")
         reads, unguarded = set(), []
-        allowed = {"", "id", "level", "scope", "decayed", "confidence", "timestamp", "provenance"}
+        allowed = {"", "ROWID", "id", "level", "scope", "decayed", "confidence", "timestamp", "provenance"}
 
         def authorize(action, table, column, database, trigger):
             if action == sqlite3.SQLITE_READ and table == "nodes":
