@@ -194,15 +194,18 @@ def test_stop_at_last_current_full_body_even_within_one_event():
     stub["delivery"]["kind"] = "session_duplicate"
     withheld = RecallResult(replace(a, id="hidden"), 1, withheld="below_threshold")
     reserve = replace(a, id="reserve")
-    pool = [RecallResult(a, 1), withheld, RecallResult(b, 1), RecallResult(reserve, 1)]
+    other = replace(a, id="other")
+    pool = [RecallResult(a, 1), withheld, RecallResult(b, 1), RecallResult(reserve, 1), RecallResult(other, 1)]
     rows = iter([evidence(a), evidence(a), evidence(replace(b, content="Old")), stub,
-                 evidence(reserve, "Earlier"), evidence(b, "Current"), evidence(b, "fact."),
+                 evidence(other), evidence(reserve, "Earlier"), evidence(b, "Current"), evidence(b, "fact."),
                  evidence(b), evidence(reserve)])
     assert not DeliveryHistory(rows, pool=[])._versions
     history = DeliveryHistory(rows, pool=pool, cut_size=3)
     source = digest(a.content)
-    assert history._versions == {(a.id, source): {source}, (b.id, source): {source},
-                                 (reserve.id, source): {digest("Earlier")}}
+    assert history._versions == {
+        (a.id, source): {source}, (b.id, source): {source},
+        (other.id, source): {source}, (reserve.id, source): {digest("Earlier")},
+    }
     assert list(rows) == [evidence(reserve)]
 
 
@@ -300,13 +303,15 @@ def test_native_history_stops_for_the_cut_but_keeps_replacement_proofs(
 
             _, first = await recall(1)
             assert first.result_ids == [a.id]
+
+            def record(results):
+                store.record_recall_event(query=first.query, scope=first.scope,
+                                          ambient_context=first.ambient_context, results=results)
+
             with store.transaction():
                 for i in range(198):
-                    store.record_recall_event(query=first.query, scope=first.scope,
-                                              ambient_context=first.ambient_context,
-                                              results=[evidence(replace(a, id=f"other-{i}"))])
-                store.record_recall_event(query=first.query, scope=first.scope,
-                                          ambient_context=first.ambient_context, results=[evidence(reserve)])
+                    record([evidence(replace(a, id=f"other-{i}"))])
+                record([evidence(reserve)])
 
             # The replacement is proved first, the original bearer last.
             answer, event = await recall(2)
@@ -314,8 +319,7 @@ def test_native_history_stops_for_the_cut_but_keeps_replacement_proofs(
             assert recall_selections[-1][1] == [twin.id]
             assert [r["delivery"] for r in answer["results"]] == ["session_duplicate"] * 2
 
-            store.record_recall_event(query=first.query, scope=first.scope,
-                                      ambient_context=first.ambient_context, results=first.results)
+            record(first.results)
             answer, event = await recall(1, used=[a.id])
             assert event.result_ids == [a.id]
             assert recall_selections[-1][1] == [twin.id, reserve.id]
