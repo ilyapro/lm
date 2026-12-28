@@ -69,7 +69,9 @@ def test_map_attachment_preserves_peer_selection(inline_server, monkeypatch, fie
     assert store.get_recall_event(event_id).results == replaced
     assert [r["node_id"] for r in original] == [r["id"] for r in response["results"]]
     assert [r["delivery"]["kind"] for r in original] == [r["delivery"] for r in response["results"]]
-    assert store.get_recall_event(event_id).recall_map["clusters"] == response["recall_map"]["clusters"]
+    recorded, = store.recent_recall_map_history()
+    assert recorded["id"] == event_id
+    assert recorded["recall_map"]["clusters"] == response["recall_map"]["clusters"]
 
 
 def test_fastmcp_keeps_each_events_receipts_for_the_next_recall(tmp_path, monkeypatch):
