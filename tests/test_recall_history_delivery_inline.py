@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
+import json
 from pathlib import Path
+import sqlite3
 
 from fastmcp import Client
 import pytest
@@ -375,12 +377,10 @@ def test_map_attachment_uses_current_results_when_selection_changed(tmp_path: Pa
         ).fetchone()[0] == "malformed_legacy_results"
 
 
-@pytest.mark.parametrize("with_lookup", [False, True])
-@pytest.mark.parametrize("limit", [2, 6])
-def test_fastmcp_memory_recall_eliminates_rereads_and_outcome_updates(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_lookup: bool, limit: int,
-) -> None:
-    server = create_mcp_server(tmp_path / f"mcp_{with_lookup}.sqlite3")
+@pytest.fixture
+def inline_server(tmp_path, monkeypatch):
+    monkeypatch.setenv("LM_RECALL_MAP", "1")
+    server = create_mcp_server(tmp_path / "mcp.sqlite3")
     store = server.memory_store
     try:
         topics = (
@@ -398,55 +398,110 @@ def test_fastmcp_memory_recall_eliminates_rereads_and_outcome_updates(
                     content=f"{topic_key} shared protocol {words} item{i} variant{i}",
                     context={"scope": "project:mcp-inline", "task": "mcp-task"},
                 )
-        if with_lookup:
-            store.record_lookup_event(["NODE-04"], transport_session_id="ext")
-
-        counts = _trace_history_sql(store)
-        monkeypatch.setattr(storage_mod, "_decode_recall_results", lambda value: pytest.fail(
-            "map attachment decoded the selection just written"
-        ))
-
-        async def _call() -> list[dict]:
-            out = []
-            async with Client(server) as client:
-                for q in ("alpha shared protocol telemetry", "beta shared protocol consensus"):
-                    resp = await client.call_tool(
-                        "memory_recall",
-                        {
-                            "query": q,
-                            "scope": "project:mcp-inline",
-                            "max_results": limit,
-                            "view": "knowledge",
-                            "ambient_context": {"session_id": "mcp-s", "task": "mcp-task"},
-                        },
-                    )
-                    out.append(dict(resp.data))
-            return out
-
-        responses = asyncio.run(_call())
-        store.connection.set_trace_callback(None)
-
-        assert all(r["count"] == limit for r in responses)
-        assert counts["select_history_event_by_id"] == len(responses)
-        assert counts["update_delivery_outcomes"] == 0
-        assert counts["delete_history_results"] == 0
-        assert counts["insert_delivery_history"] > 0
-        for response in responses:
-            expected = {item["id"] for item in response["results"][3:]}
-            expected.update(c["medoid"]["node_id"] for c in response["recall_map"]["clusters"])
-            rows = _delivery_rows(store, response["recall_event_id"])
-            assert {row[0] for row in rows} == expected
-
-        lookups = {
-            row[0]
-            for row in store.connection.execute(
-                f"SELECT lookup_consumed FROM {RECALL_DELIVERY_HISTORY_TABLE}"
-            )
-        }
-        if with_lookup:
-            assert None not in lookups
-        else:
-            assert lookups == {None}
+        yield server
     finally:
         server.auto_consolidation.close()
         store.close()
+
+
+@pytest.mark.parametrize("field,value", [("node_id", "changed"), ("score", -1)])
+def test_fastmcp_keeps_peer_selection_and_attributes_current_tail(inline_server, monkeypatch, field, value):
+    store = inline_server.memory_store
+    attach = store.attach_recall_map
+    original = []
+    replaced = []
+
+    def replace_before_map(event_id, *args, **kwargs):
+        with sqlite3.connect(store.db_path, timeout=0) as peer:
+            raw, = peer.execute("SELECT results FROM recall_events WHERE id=?", (event_id,)).fetchone()
+            original.extend(json.loads(raw))
+            replaced.extend(json.loads(raw))
+            replaced[3][field] = value
+            replaced[3].pop("delivery", None)
+            peer.execute("UPDATE recall_events SET results=? WHERE id=?", (json.dumps(replaced), event_id))
+        attach(event_id, *args, **kwargs)
+
+    monkeypatch.setattr(store, "attach_recall_map", replace_before_map)
+
+    async def recall():
+        async with Client(inline_server) as client:
+            return (await client.call_tool("memory_recall", {
+                "query": "alpha shared protocol telemetry", "scope": "project:mcp-inline", "max_results": 6,
+            })).data
+
+    response = asyncio.run(recall())
+    event_id = response["recall_event_id"]
+    assert store.get_recall_event(event_id).results == replaced
+    assert [r["node_id"] for r in original] == [r["id"] for r in response["results"]]
+    assert [r["delivery"]["kind"] for r in original] == [r["delivery"] for r in response["results"]]
+    expected = {r["node_id"] for r in replaced[3:]}
+    expected.update(c["medoid"]["node_id"] for c in response["recall_map"]["clusters"])
+    assert {row[0] for row in _delivery_rows(store, event_id)} == expected
+
+
+def test_explicit_receipt_requires_complete_selection(tmp_path):
+    with MemoryStore(tmp_path / "selection.sqlite3") as store:
+        results = [{"node_id": "same", "score": 1}]
+        event = store.record_recall_event(query="q", scope="global", results=results)
+        receipt = {"same": {"kind": "full"}}
+        store.record_recall_delivery(event.id, receipt, event_results=[{"node_id": "same", "score": 2}])
+        assert store.get_recall_event(event.id).results == results
+        store.record_recall_delivery(event.id, receipt, event_results=results)
+        assert store.get_recall_event(event.id).results == [{**results[0], "delivery": receipt["same"]}]
+
+
+@pytest.mark.parametrize("with_lookup", [False, True])
+@pytest.mark.parametrize("limit", [2, 6])
+def test_fastmcp_memory_recall_eliminates_rereads_and_outcome_updates(
+    inline_server, monkeypatch: pytest.MonkeyPatch, with_lookup: bool, limit: int,
+) -> None:
+    store = inline_server.memory_store
+    if with_lookup:
+        store.record_lookup_event(["NODE-04"], transport_session_id="ext")
+
+    counts = _trace_history_sql(store)
+    monkeypatch.setattr(storage_mod, "_decode_recall_results", lambda value: pytest.fail(
+        "map attachment decoded the selection just written"
+    ))
+
+    async def _call() -> list[dict]:
+        out = []
+        async with Client(inline_server) as client:
+            for q in ("alpha shared protocol telemetry", "beta shared protocol consensus"):
+                resp = await client.call_tool(
+                    "memory_recall",
+                    {
+                        "query": q,
+                        "scope": "project:mcp-inline",
+                        "max_results": limit,
+                        "view": "knowledge",
+                        "ambient_context": {"session_id": "mcp-s", "task": "mcp-task"},
+                    },
+                )
+                out.append(dict(resp.data))
+        return out
+
+    responses = asyncio.run(_call())
+    store.connection.set_trace_callback(None)
+
+    assert all(r["count"] == limit for r in responses)
+    assert counts["select_history_event_by_id"] == len(responses)
+    assert counts["update_delivery_outcomes"] == 0
+    assert counts["delete_history_results"] == 0
+    assert counts["insert_delivery_history"] > 0
+    for response in responses:
+        expected = {item["id"] for item in response["results"][3:]}
+        expected.update(c["medoid"]["node_id"] for c in response["recall_map"]["clusters"])
+        rows = _delivery_rows(store, response["recall_event_id"])
+        assert {row[0] for row in rows} == expected
+
+    lookups = {
+        row[0]
+        for row in store.connection.execute(
+            f"SELECT lookup_consumed FROM {RECALL_DELIVERY_HISTORY_TABLE}"
+        )
+    }
+    if with_lookup:
+        assert None not in lookups
+    else:
+        assert lookups == {None}

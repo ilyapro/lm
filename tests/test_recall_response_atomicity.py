@@ -220,7 +220,8 @@ def test_receipt_uses_current_selection_without_reading_it_back(runtime, empty):
         store.connection.set_trace_callback(None)
     sql = [" ".join(statement.upper().split()) for statement in statements]
     assert not any(s.startswith("SELECT RESULTS FROM RECALL_EVENTS WHERE ID") for s in sql)
-    assert sum(s.startswith("UPDATE RECALL_EVENTS SET RESULTS") for s in sql) == int(not empty)
+    assert sum(s.startswith("INSERT INTO RECALL_EVENTS ") for s in sql) == 1
+    assert not any(s.startswith("UPDATE RECALL_EVENTS SET RESULTS") for s in sql)
     event = store.get_recall_event(response["recall_event_id"])
     assert event.result_ids == ([] if empty else [node.id])
     if event.results:
@@ -230,8 +231,8 @@ def test_receipt_uses_current_selection_without_reading_it_back(runtime, empty):
 def test_optional_receipt_failure_keeps_formed_answer_eligible(runtime):
     store, node, correction, call = runtime
     store.connection.execute("""CREATE TEMP TRIGGER reject_receipt
-        BEFORE UPDATE OF results ON recall_events
-        BEGIN SELECT RAISE(ABORT, 'optional receipt unavailable'); END""")
+        AFTER INSERT ON recall_events WHEN json_type(NEW.results, '$[0].delivery') IS NOT NULL
+        BEGIN SELECT RAISE(FAIL, 'optional receipt unavailable'); END""")
     first = call()
     assert first["results"][0]["content"] == CONTENT
     assert store.recall_delivery_history("fixture-transport") == []
