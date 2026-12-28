@@ -19,27 +19,37 @@ from test_feedback_source_facts import CONTENT, CONTEXT, sources
 from test_lookup_credit import _edges, _lookup_events, _snapshot
 
 
+MOVED = "project:moved"
+
+
+@pytest.mark.parametrize("field", ["content", "scope"])
 @pytest.mark.parametrize("view", ["knowledge", "full"])
 @pytest.mark.parametrize("change", ["before", "after", "aba", "none"])
-def test_lookup_requires_read_delivery_and_writer_to_agree(runtime, monkeypatch, view, change):
+def test_lookup_requires_read_delivery_and_writer_to_agree(runtime, monkeypatch, field, view, change):
     mcp, store, full, snippet, event = runtime
+    initial = {"content": full.content} if field == "content" else {"context": {"scope": SCOPE}}
+    updated = {"content": BODIES[0]} if field == "content" else {"context": {"scope": MOVED}}
     with MemoryStore(store.db_path) as writer:
         if change in ("before", "aba"):
-            writer.update_node(full.id, content=BODIES[0])
+            writer.update_node(full.id, **updated)
         record = store.record_lookup_event
 
         def audit(*args, **kwargs):
             if change in ("after", "aba"):
-                writer.update_node(full.id, content=full.content if change == "aba" else BODIES[0])
+                writer.update_node(full.id, **(initial if change == "aba" else updated))
             return record(*args, **kwargs)
 
         monkeypatch.setattr(store, "record_lookup_event", audit)
         ids = [full.id, "missing", snippet.id]
-        reply = mcp.tools["memory_lookup"](node_ids=ids, view=view)
+        reply = mcp.tools["memory_lookup"](node_ids=ids, view=view, scope=MOVED)
     assert reply["missing"] == ["missing"]
+    changed_read = change in ("before", "aba")
     assert [r["content"] for r in reply["results"]] == [
-        BODIES[0] if change in ("before", "aba") else full.content, snippet.content,
+        BODIES[0] if field == "content" and changed_read else full.content, snippet.content,
     ]
+    assert [r["id"] for r in reply["scope_mismatches"]] == (
+        [snippet.id] if field == "scope" and changed_read else [full.id, snippet.id]
+    )
     assert sorted(row["node_id"] for row in _lookup_events(store)) == sorted(ids)
     expected = {snippet.id, full.id} if change == "none" else {snippet.id}
     assert store.credited_node_ids(event) == expected
@@ -48,20 +58,20 @@ def test_lookup_requires_read_delivery_and_writer_to_agree(runtime, monkeypatch,
     assert set(_edges(store, anchor.id)) == expected
 
 
+@pytest.mark.parametrize("update", [{"content": BODIES[0]}, {"context": {"scope": MOVED}}])
 @pytest.mark.parametrize("mixed", [False, True])
-def test_lookup_rechecks_optional_targets_after_numeric_commit(runtime, monkeypatch, mixed):
+def test_lookup_rechecks_optional_targets_after_numeric_commit(runtime, monkeypatch, mixed, update):
     mcp, store, full, snippet, event = runtime
     ids = [full.id, snippet.id] if mixed else [full.id]
     apply = feedback._apply_query_feedback
 
     def interleave(*args, **kwargs):
         with MemoryStore(store.db_path) as writer:
-            writer.update_node(full.id, content=BODIES[0])
+            writer.update_node(full.id, **update)
         return apply(*args, **kwargs)
 
     monkeypatch.setattr(feedback, "_apply_query_feedback", interleave)
     mcp.tools["memory_lookup"](node_ids=ids)
-    assert store.get_node(full.id).content == BODIES[0]
     assert store.credited_node_ids(event) == set(ids)
     if mixed:
         anchor, = store.list_query_anchors()
@@ -104,21 +114,22 @@ def test_changed_sources_close_without_learning_even_with_used(runtime, monkeypa
     assert _snapshot(store, ids) == before and _weights(store) == weights
 
 
+@pytest.mark.parametrize("update", [{"content": BODIES[3]}, {"context": {"scope": MOVED}}])
 @pytest.mark.parametrize("route", ["remember", "attest"])
-def test_changed_source_cannot_confirm_prior_lookup_or_cancel_negative(runtime, route):
+def test_changed_source_cannot_confirm_prior_lookup_or_cancel_negative(runtime, route, update):
     mcp, store, full, _, event = runtime
     mcp.tools["memory_lookup"](node_id=full.id)
     assert store.credited_node_ids(event) == {full.id}
     _recall(mcp)
     carry(mcp, irrelevant=[full.id])
-    store.update_node(full.id, content=BODIES[3])
+    changed = store.update_node(full.id, **update)
     negative, = list_query_irrelevance(store)
     assert negative["weight"] > 0
     before = _snapshot(store, [full.id])
     if route == "remember":
-        _remember(mcp, BODIES[3])
+        _remember(mcp, changed.content)
     else:
-        assert not attest_recall_usage(store, event, [BODIES[3]])["credited"]
+        assert not attest_recall_usage(store, event, [changed.content])["credited"]
     assert _snapshot(store, [full.id]) == before
     assert list_query_irrelevance(store) == [negative]
 
@@ -292,3 +303,93 @@ def test_feedback_on_selected_references(tmp_path, monkeypatch, kind, route, cha
     finally:
         mcp.auto_consolidation.close()
         store.close()
+
+
+@pytest.mark.parametrize("route", ["remember", "attest"])
+@pytest.mark.parametrize("during", [False, True])
+def test_scope_move_before_grading_or_during_preparation(runtime, monkeypatch, route, during):
+    mcp, store, full, snippet, event = runtime
+    calls = []
+
+    def move():
+        with MemoryStore(store.db_path) as writer:
+            for node in (full, snippet):
+                writer.update_node(node.id, context={"scope": MOVED})
+
+    def encode(texts):
+        calls.extend(texts)
+        move()
+        return [[1.0, 0.0] for _ in texts]
+
+    monkeypatch.setattr(feedback, "_anchor_embedder", lambda store: encode)
+    monkeypatch.setenv("LM_RECALL_CREDIT_POLICY", "grounded_negative")
+    if not during:
+        move()
+    before = _snapshot(store, [full.id, snippet.id]), _weights(store)
+    if route == "remember":
+        reply = _remember(mcp, full.content)
+        assert store.get_recall_event(event).feedback_trace_id == reply["node"]["id"]
+    else:
+        receipt = attest_recall_usage(store, event, [full.content])
+        assert not receipt["credited"] and not receipt["results"]
+    assert calls == ([QUERY] if during else [])
+    assert (_snapshot(store, [full.id, snippet.id]), _weights(store)) == before
+
+
+@pytest.mark.parametrize("route", ["used", "irrelevant", "lookup", "remember", "attest"])
+def test_broad_delivery_binds_each_result_to_its_own_scope(runtime, route):
+    mcp, store, full, snippet, old = runtime
+    for node in (full, snippet):
+        store.update_node(node.id, context={"scope": MOVED})
+    reply = mcp.tools["memory_recall"](QUERY, ambient_context=AMBIENT)
+    event = store.get_recall_event(reply["recall_event_id"])
+    assert event.scope not in (MOVED, SCOPE)
+    assert {r["scope"] for r in event.results} == {MOVED}
+    # The first delivery matches full again. Only the newest can authorize marks and lookup.
+    store.update_node(full.id, context={"scope": SCOPE})
+    ids = [full.id, snippet.id]
+    if route == "lookup":
+        reply = mcp.tools["memory_lookup"](node_ids=ids, scope=SCOPE)
+        assert reply["scope_mismatches"] == [{"id": snippet.id, "scope": MOVED}]
+    elif route == "remember":
+        _remember(mcp, snippet.content, context={"scope": "project:destination", **AMBIENT})
+    elif route == "attest":
+        verdict = attest_recall_usage(store, event.id, [full.content, snippet.content])
+        assert verdict["grounded_node_ids"] == [snippet.id]
+    else:
+        result = carry(mcp, **{route: ids})
+        assert result["feedback_marks"] == {"accepted": 1, "dropped": 1, "by_reason": {"scope_changed": 1}}
+        rejected, accepted = _marks(store)
+        assert rejected["recall_event_id"] == accepted["recall_event_id"] == event.id
+        assert rejected["rank"] == event.result_ids.index(full.id)
+    anchor, = store.list_query_anchors(scope=event.scope)
+    if route == "irrelevant":
+        assert [row["node_id"] for row in list_query_irrelevance(store)] == [snippet.id]
+        assert not _edges(store, anchor.id)
+    else:
+        assert set(_edges(store, anchor.id)) == {snippet.id}
+    if route != "remember":
+        assert not store.credited_node_ids(old)
+        assert store.get_node(full.id).usefulness_score == 0
+    assert store.credited_node_ids(event.id) == ({snippet.id} if route in ("used", "lookup", "remember") else set())
+
+
+@pytest.mark.parametrize("route", ["used", "lookup", "remember", "attest"])
+def test_legacy_scope_is_independent_of_missing_digest(runtime, route):
+    mcp, store, full, snippet, _ = runtime
+    event = store.record_recall_event(
+        query=QUERY, scope=SCOPE, ambient_context={"transport_session_id": TRANSPORT},
+        results=[{"node_id": full.id, "scope": MOVED}, {"node_id": snippet.id, "scope": None}],
+    )
+    ids = [full.id, snippet.id]
+    if route == "used":
+        assert carry(mcp, used=ids)["feedback_marks"]["by_reason"] == {"scope_changed": 1}
+    elif route == "lookup":
+        mcp.tools["memory_lookup"](node_ids=ids)
+    elif route == "remember":
+        _remember(mcp, full.content + " " + snippet.content)
+    else:
+        verdict = attest_recall_usage(store, event.id, [full.content, snippet.content])
+        assert verdict["grounded_node_ids"] == [snippet.id]
+        return
+    assert store.credited_node_ids(event.id) == {snippet.id}

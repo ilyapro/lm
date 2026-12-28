@@ -77,9 +77,13 @@ def test_changed_sources_keep_delivery_and_rank_without_learning(runtime, monkey
         assert not store.list_query_anchor_edges(anchor_id=anchor.id)
 
 
-def test_second_writer_after_resolution_cannot_redirect_marks(runtime, monkeypatch):
+@pytest.mark.parametrize("field", ["scope", "content"])
+def test_second_writer_after_resolution_cannot_redirect_marks(runtime, monkeypatch, field):
     mcp, store, full, _, first = runtime
-    store.update_node(full.id, content=QUERY + " replacement")
+    if field == "scope":
+        store.update_node(full.id, context={"scope": "global"})
+    else:
+        store.update_node(full.id, content=QUERY + " replacement")
     second = _recall(mcp)["recall_event_id"]
     apply = server.apply_explicit_marks
 
@@ -87,13 +91,13 @@ def test_second_writer_after_resolution_cannot_redirect_marks(runtime, monkeypat
         mark, = kwargs["resolved"]
         assert mark.accepted and mark.event.id == second
         with MemoryStore(store.db_path) as writer:
-            writer.update_node(full.id, content=full.content)
+            writer.update_node(full.id, content=full.content, context={"scope": SCOPE})
         return apply(*args, **kwargs)
 
     with monkeypatch.context() as patch:
         patch.setattr(server, "apply_explicit_marks", change_then_apply)
         result = carry(mcp, used=[full.id])
-    assert result["feedback_marks"]["by_reason"] == {"content_changed": 1}
+    assert result["feedback_marks"]["by_reason"] == {f"{field}_changed": 1}
     assert _marks(store)[0]["recall_event_id"] == second
     assert _explicit(store) == [] and store.list_query_anchors(scope=SCOPE) == []
     assert _usefulness(store, [full.id]) == [0]
