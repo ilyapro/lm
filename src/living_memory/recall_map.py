@@ -699,6 +699,9 @@ class _Group:
     members: list[_Member]
     #: Set only by stage 4, which is the only stage holding vectors.
     vectors: dict[str, list[float]] | None = None
+    #: Bounded TF order and corpus order for naming only, never cached in templates.
+    candidates: dict[str, int] | None = None
+    ranked: list[str] | None = None
 
 
 @dataclass(slots=True)
@@ -1401,7 +1404,7 @@ class RecallMapBuilder:
         #: build, so one read answers all of them.
         self._fts_total: int | None = None
         self._term_df: dict[str, int] = {}
-        self._content_terms: dict[str, list[str]] = {}
+        self._content_terms: dict[str, list[str] | None] = {}
         self._df_available = True
 
     # -- public API ----------------------------------------------------
@@ -1666,36 +1669,65 @@ class RecallMapBuilder:
     ) -> list[_Group]:
         """Run the four stages, each over what the previous one left."""
 
-        struct_ordered, struct_readables, remaining = self._partition_structural(pool)
-        path_ordered, remaining = self._partition_path(remaining)
-        anchor_groups, remaining = self._stage_anchor(remaining, anchor_assignment)
-        emb_buckets, emb_vectors, _remaining = self._embedding_membership(remaining)
+        structural, paths, remaining = self._topic_groups(pool)
+        anchors, remaining = self._stage_anchor(remaining, anchor_assignment)
+        buckets, vectors, _ = self._embedding_membership(remaining)
+        embeddings = [
+            _Group(
+                stage=STAGE_EMBEDDING,
+                signature=(STAGE_EMBEDDING, tuple(sorted(m.node.id for m in bucket))),
+                label="",
+                ask_hint="",
+                members=bucket,
+                vectors={m.node.id: vectors[m.node.id] for m in bucket},
+            )
+            for bucket in buckets
+        ]
+        groups = [*structural, *paths, *anchors, *embeddings]
 
-        # Pre-warm corpus document frequencies in one batch for all terms
-        # unconditionally needed across stages 1-4 (structural gate labels,
-        # path/embedding enrichment candidates, and anchor gate labels) without
-        # querying content terms of deliverable structural or non-colliding
-        # anchor groups.
-        if self._df_available:
-            prewarm: list[str] = []
-            for readable in struct_readables:
-                prewarm.extend(_terms(readable))
-            for topic, bucket in path_ordered:
-                prewarm.extend(_terms(normalize_key(topic[1])))
-                prewarm.extend(self._bucket_term_candidates(bucket)[1])
-            for group in anchor_groups:
-                prewarm.extend(_terms(group.label))
-            for bucket in emb_buckets:
-                prewarm.extend(self._bucket_term_candidates(bucket)[1])
-            if prewarm:
-                self._document_frequencies(prewarm)
+        self._prepare_terms(groups, initial=True)
+        rescue = [group for group in structural if not self._deliverable(group.label)]
+        self._prepare_terms(rescue)
+        for group in (*rescue, *paths):
+            group.label, group.ask_hint = self._enrich(group)
+        for group in embeddings:
+            group.label = group.ask_hint = self._ctfidf_label(group)
+        return self._disambiguate(groups)
+
+    def _topic_groups(
+        self, pool: list[_Member]
+    ) -> tuple[list[_Group], list[_Group], list[_Member]]:
+        structural: dict[tuple[str, ...], list[_Member]] = {}
+        paths: dict[tuple[str, ...], list[_Member]] = {}
+        rest: list[_Member] = []
+        # Only repeated texts can share tokens across members. Keep their
+        # extraction lazy, and release unique texts' tokens after counting.
+        seen: set[str] = set()
+        for member in pool:
+            text = member.node.content
+            if text in seen:
+                self._content_terms[text] = None
+            seen.add(text)
+            if member.topic[0] == STAGE_STRUCTURAL:
+                structural.setdefault(member.topic, []).append(member)
+            elif member.topic[0] == STAGE_PATH:
+                paths.setdefault(member.topic, []).append(member)
+            else:
+                rest.append(member)
 
         groups: list[_Group] = []
-        groups.extend(self._build_structural_groups(struct_ordered, struct_readables))
-        groups.extend(self._build_path_groups(path_ordered))
-        groups.extend(anchor_groups)
-        groups.extend(self._build_embedding_groups(emb_buckets, emb_vectors))
-        return self._disambiguate(groups)
+        for topic, bucket in sorted(structural.items()):
+            label = (
+                _phrase_from_content(bucket[0].node.content)
+                if _looks_unreadable(topic[2])
+                else normalize_key(topic[2])
+            )
+            groups.append(_Group(STAGE_STRUCTURAL, topic, label, label, bucket))
+        path_groups: list[_Group] = []
+        for topic, bucket in sorted(paths.items()):
+            head = normalize_key(topic[1])
+            path_groups.append(_Group(STAGE_PATH, topic, head, head, bucket))
+        return groups, path_groups, rest
 
     def _disambiguate(self, groups: list[_Group]) -> list[_Group]:
         """Make every label unique, because the map is a menu.
@@ -1723,17 +1755,16 @@ class RecallMapBuilder:
         """
 
         shortened = [_shorten(group.label, MAX_LABEL_CHARS) for group in groups]
-        counts = Counter(shortened)
-        colliding = [
-            group.members
-            for group, label in zip(groups, shortened, strict=True)
-            if not label or counts[label] > 1
-        ]
-        if colliding:
-            self._prewarm_bucket_terms(colliding)
-
         seen: set[str] = set()
-        for group in groups:
+        colliding: list[_Group] = []
+        for group, label in zip(groups, shortened, strict=True):
+            if not label or label in seen:
+                colliding.append(group)
+            seen.add(label)
+        self._prepare_terms(colliding)
+
+        seen.clear()
+        for group, label in zip(groups, shortened, strict=True):
             # An anchor's ask-hint is a query that already worked, and it is
             # never rewritten — not even though it starts out equal to the
             # label. Everywhere else a hint that *was* the label follows it,
@@ -1742,18 +1773,18 @@ class RecallMapBuilder:
             hint_followed_label = (
                 group.stage != STAGE_ANCHOR and group.ask_hint == group.label
             )
-            resolved = self._unique_label(group, seen)
+            resolved = self._unique_label(group, label, seen)
             seen.add(resolved)
             if hint_followed_label:
                 group.ask_hint = _followed_hint(group.stage, resolved, group.ask_hint)
             group.label = resolved
+            group.candidates = group.ranked = None
         return groups
 
-    def _unique_label(self, group: _Group, seen: set[str]) -> str:
-        label = _shorten(group.label, MAX_LABEL_CHARS)
+    def _unique_label(self, group: _Group, label: str, seen: set[str]) -> str:
         if label and label not in seen:
             return label
-        for term in self._ranked_terms(group.members):
+        for term in self._ranked_terms(group):
             if term in label.split():
                 continue
             # Make room for the term rather than overflowing the width, so the
@@ -1769,120 +1800,6 @@ class RecallMapBuilder:
             if candidate not in seen:
                 return candidate
             suffix += 1
-
-    @staticmethod
-    def _partition_structural(
-        members: list[_Member],
-    ) -> tuple[list[tuple[tuple[str, ...], list[_Member]]], list[str], list[_Member]]:
-        buckets: dict[tuple[str, ...], list[_Member]] = {}
-        rest: list[_Member] = []
-        for member in members:
-            if member.topic[0] != STAGE_STRUCTURAL:
-                rest.append(member)
-                continue
-            buckets.setdefault(member.topic, []).append(member)
-        ordered = sorted(buckets.items())
-        readables = [
-            _phrase_from_content(bucket[0].node.content)
-            if _looks_unreadable(topic[2])
-            else normalize_key(topic[2])
-            for topic, bucket in ordered
-        ]
-        return ordered, readables, rest
-
-    def _build_structural_groups(
-        self,
-        ordered: list[tuple[tuple[str, ...], list[_Member]]],
-        readables: list[str],
-    ) -> list[_Group]:
-        if readables:
-            self._document_frequencies(
-                [term for readable in readables for term in _terms(readable)]
-            )
-        needs_enrichment = [not self._deliverable(readable) for readable in readables]
-        self._prewarm_bucket_terms(
-            [
-                bucket
-                for (_, bucket), enrich in zip(ordered, needs_enrichment, strict=True)
-                if enrich
-            ]
-        )
-
-        groups: list[_Group] = []
-        for (topic, bucket), readable, enrich in zip(
-            ordered, readables, needs_enrichment, strict=True
-        ):
-            label, hint = readable, readable
-            if enrich:
-                # A structural value that is one house word is exactly as
-                # undeliverable as a bare directory segment — 6 of the 55
-                # ``server`` clusters in the field window were structural, not
-                # path — so it gets the same rescue. A value that already
-                # passes is left alone: ``cleanup commit invariant`` needs no
-                # help, and rewriting a key the corpus actually stores would
-                # throw away the one label form the control run proved works.
-                label, hint = self._enrich(readable, bucket)
-            groups.append(
-                _Group(
-                    stage=STAGE_STRUCTURAL,
-                    signature=topic,
-                    label=label,
-                    ask_hint=hint,
-                    members=bucket,
-                )
-            )
-        return groups
-
-    def _stage_structural(
-        self, members: list[_Member]
-    ) -> tuple[list[_Group], list[_Member]]:
-        ordered, readables, rest = self._partition_structural(members)
-        return self._build_structural_groups(ordered, readables), rest
-
-    @staticmethod
-    def _partition_path(
-        members: list[_Member],
-    ) -> tuple[list[tuple[tuple[str, ...], list[_Member]]], list[_Member]]:
-        buckets: dict[tuple[str, ...], list[_Member]] = {}
-        rest: list[_Member] = []
-        for member in members:
-            if member.topic[0] != STAGE_PATH:
-                rest.append(member)
-                continue
-            buckets.setdefault(member.topic, []).append(member)
-        return sorted(buckets.items()), rest
-
-    def _build_path_groups(
-        self, ordered: list[tuple[tuple[str, ...], list[_Member]]]
-    ) -> list[_Group]:
-        self._prewarm_bucket_terms([bucket for _topic, bucket in ordered])
-        groups: list[_Group] = []
-        for topic, bucket in ordered:
-            _, subsystem = topic
-            label, hint = self._enrich(normalize_key(subsystem), bucket)
-            groups.append(
-                _Group(
-                    stage=STAGE_PATH,
-                    signature=topic,
-                    label=label,
-                    ask_hint=hint,
-                    members=bucket,
-                )
-            )
-        return groups
-
-    def _stage_path(self, members: list[_Member]) -> tuple[list[_Group], list[_Member]]:
-        """Collapse paths to subsystems, then name the subsystem's own content.
-
-        The subsystem alone is a directory, and a directory is what the field
-        measured as the dominant failure of this map: enrichment is
-        unconditional here rather than gated on the score, because a path
-        segment is never the cluster's own vocabulary — it is where the files
-        happen to live.
-        """
-
-        ordered, rest = self._partition_path(members)
-        return self._build_path_groups(ordered), rest
 
     def _anchor_assignment(
         self, members: Sequence[_Member]
@@ -1944,38 +1861,6 @@ class RecallMapBuilder:
                 )
             )
         return groups, rest
-
-    def _build_embedding_groups(
-        self,
-        buckets: list[list[_Member]],
-        vectors: dict[str, list[float]],
-    ) -> list[_Group]:
-        self._prewarm_bucket_terms(buckets)
-        groups: list[_Group] = []
-        for bucket in buckets:
-            label = self._ctfidf_label(bucket)
-            groups.append(
-                _Group(
-                    stage=STAGE_EMBEDDING,
-                    signature=(
-                        STAGE_EMBEDDING,
-                        tuple(sorted(member.node.id for member in bucket)),
-                    ),
-                    label=label,
-                    ask_hint=label,
-                    members=bucket,
-                    vectors={member.node.id: vectors[member.node.id] for member in bucket},
-                )
-            )
-        return groups
-
-    def _stage_embedding(
-        self, members: list[_Member]
-    ) -> tuple[list[_Group], list[_Member]]:
-        """Label fresh embedding clusters for a cold or rebuilt map."""
-
-        buckets, vectors, rest = self._embedding_membership(members)
-        return self._build_embedding_groups(buckets, vectors), rest
 
     def _embedding_membership(
         self, members: list[_Member]
@@ -2136,44 +2021,45 @@ class RecallMapBuilder:
         unit = _normalize_vector(mean)
         return EncodedVector(unit, first.encoder_id) if unit is not None else None
 
-    def _terms_for(self, text: str) -> list[str]:
-        cached = self._content_terms.get(text)
-        if cached is None:
-            cached = _terms(text)
-            self._content_terms[text] = cached
-        return cached
-
-    def _bucket_term_candidates(
-        self, bucket: list[_Member]
-    ) -> tuple[Counter[str], list[str]]:
+    def _bucket_term_candidates(self, bucket: list[_Member]) -> dict[str, int]:
         counted: Counter[str] = Counter()
         for member in bucket:
-            counted.update(self._terms_for(member.node.content))
-        if not counted:
-            return counted, []
-        candidates = [
-            term
-            for term, _count in sorted(counted.items(), key=lambda item: (-item[1], item[0]))
-        ][:CTFIDF_TERM_BUDGET]
-        return counted, candidates
+            text = member.node.content
+            terms = self._content_terms.get(text)
+            if terms is None:
+                terms = _terms(text)
+                if text in self._content_terms:
+                    self._content_terms[text] = terms
+            counted.update(terms)
+        ordered = sorted(counted, key=lambda term: (-counted[term], term))
+        return {term: counted[term] for term in ordered[:CTFIDF_TERM_BUDGET]}
 
-    def _prewarm_bucket_terms(self, buckets: Sequence[list[_Member]]) -> None:
-        if not buckets or not self._df_available:
-            return
+    def _prepare_terms(self, groups: list[_Group], *, initial: bool = False) -> None:
+        """Batch the known labels and unconditional candidates first.
+
+        Paths name directories and embeddings have no head, so both need
+        content immediately. Other groups wait for a gate refusal or collision.
+        """
         terms: list[str] = []
-        for bucket in buckets:
-            _counted, candidates = self._bucket_term_candidates(bucket)
-            terms.extend(candidates)
-        if terms:
+        for group in groups:
+            if initial:
+                if group.label:
+                    terms.extend(_terms(group.label))
+                if group.stage not in (STAGE_PATH, STAGE_EMBEDDING):
+                    continue
+            if group.candidates is None:
+                group.candidates = self._bucket_term_candidates(group.members)
+                terms.extend(group.candidates)
+        if terms and self._df_available:
             self._document_frequencies(terms)
 
-    def _ctfidf_label(self, bucket: list[_Member]) -> str:
-        terms = self._ranked_terms(bucket)
+    def _ctfidf_label(self, group: _Group) -> str:
+        terms = self._ranked_terms(group)
         if not terms:
-            return _phrase_from_content(bucket[0].node.content)
+            return _phrase_from_content(group.members[0].node.content)
         return " ".join(terms[:CTFIDF_LABEL_TERMS])
 
-    def _ranked_terms(self, bucket: list[_Member]) -> list[str]:
+    def _ranked_terms(self, group: _Group) -> list[str]:
         """This cluster's terms, most distinguishing first.
 
         ``tf * log(N / (1 + df))``: c-TF-IDF, with the cluster standing in for
@@ -2192,23 +2078,28 @@ class RecallMapBuilder:
         frequency rather than to nothing.
         """
 
-        counted, candidates = self._bucket_term_candidates(bucket)
-        if not candidates:
+        # A suffix can itself collide with a later, initially unique label.
+        if group.candidates is None:
+            self._prepare_terms([group])
+        counts = group.candidates
+        if not counts:
             return []
 
-        frequencies = self._document_frequencies(candidates)
         total = self._document_count()
+        # A later batch can fail after enrichment. Resolve collisions using
+        # the original TF order whenever corpus statistics become unavailable.
+        if total <= 1 or not self._df_available:
+            return list(counts)
+        if group.ranked is None:
 
-        scored: list[tuple[float, str]] = []
-        for term in candidates:
-            weight = float(counted[term])
-            if total > 1 and frequencies is not None:
-                weight *= log(total / (1.0 + float(frequencies.get(term, 0))))
-            scored.append((weight, term))
-        scored.sort(key=lambda item: (-item[0], item[1]))
-        return [term for _weight, term in scored]
+            def score(term: str) -> tuple[float, str]:
+                weight = counts[term] * log(total / (1.0 + self._term_df[term]))
+                return -weight, term
 
-    def _enrich(self, head: str, bucket: list[_Member]) -> tuple[str, str]:
+            group.ranked = sorted(counts, key=score)
+        return group.ranked
+
+    def _enrich(self, group: _Group) -> tuple[str, str]:
         """A multi-word label for a bucket that only knows one word for itself.
 
         Stages 1 and 2 name a cluster after a thing the corpus stores — a
@@ -2233,11 +2124,11 @@ class RecallMapBuilder:
         widening it further would retune the curtail rule as a side effect.
         """
 
-        head = _collapse(head)
+        head = _collapse(group.label)
         head_tokens = head.split()
         taken = set(head_tokens)
         extra: list[str] = []
-        for term in self._ranked_terms(bucket):
+        for term in self._ranked_terms(group):
             if term in taken:
                 continue
             extra.append(term)

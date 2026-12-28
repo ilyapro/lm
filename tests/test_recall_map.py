@@ -768,6 +768,61 @@ def test_anchor_queries_sharing_a_long_prefix_stay_distinguishable(
     ]
 
 
+@pytest.mark.parametrize("fail_collision_read", [False, True])
+def test_build_selects_terms_once_only_for_groups_needing_them(
+    store: MemoryStore, monkeypatch: pytest.MonkeyPatch, fail_collision_read: bool,
+) -> None:
+    monkeypatch.setattr(recall_map, "MAX_RESPONSE_CHARS", 10_000)
+    structural = make_node(store, "unused content", topic="glacier-survey")
+    rescue = make_node(store, "alpine yellow", topic="ledger")
+    path = make_node(store, "garden fork", file="src/router/core.py")
+    prefix = "shared deployment pipeline verification checklist "
+    anchors = []
+    for word, month in (("zeppelin", "august"), ("barometer", "september")):
+        node = make_node(store, word)
+        anchors.append((seed_anchor(store, prefix + month, [node]).id, node))
+    first, second = [node for _, node in sorted(anchors)]
+    text = "ledger ledger ledger cobalt cobalt orbit orbit prism prism quartz"
+    left, right = make_node(store, text, agent="left"), make_node(store, text, agent="right")
+    embed(store, left, [1.0, 0.0])
+    embed(store, right, [0.0, 1.0])
+    results = pool([structural, rescue, path, first, second, left, right])
+
+    batches = []
+    read = store.term_document_frequencies
+
+    def frequencies(terms):
+        batches.append(terms)
+        if fail_collision_read and second.content in terms:
+            raise sqlite3.OperationalError("vocabulary unavailable")
+        return read(terms)
+
+    monkeypatch.setattr(store, "term_document_frequencies", frequencies)
+    builder = RecallMapBuilder(store, max_clusters=len(results))
+    with (
+        patch.object(builder, "_bucket_term_candidates", wraps=builder._bucket_term_candidates) as select,
+        patch.object(recall_map, "_terms", wraps=recall_map._terms) as extract,
+    ):
+        built = builder.build(results, scope=SCOPE, task="mixed")
+        assert built is not None
+        labels = {cluster.medoid.node_id: cluster.label for cluster in built.clusters}
+        assert labels[left.id] == "cobalt orbit prism"
+        # A failed later batch switches even previously ranked groups to TF.
+        suffix = "ledger" if fail_collision_read else "quartz"
+        assert labels[right.id] == f"cobalt orbit prism {suffix}"
+        assert sorted(call.args[0][0].node.id for call in select.call_args_list) == sorted([
+            path.id, left.id, right.id, rescue.id, second.id,
+        ])
+        assert [call.args[0] for call in extract.call_args_list].count(text) == 1
+        assert first.content not in {term for batch in batches for term in batch}
+        assert batches[1:3] == [["alpine", "yellow"], [second.content]]
+        select.reset_mock()
+        warm = builder.build(results, scope=SCOPE, task="mixed")
+        assert builder.last_cache_hit
+        assert warm == built
+        select.assert_not_called()
+
+
 @pytest.mark.parametrize("row_type", [list, tuple])
 def test_a_cached_build_agrees_with_a_cold_one_on_embedding_clusters(
     store: MemoryStore, monkeypatch: pytest.MonkeyPatch, row_type,
