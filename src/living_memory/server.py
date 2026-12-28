@@ -62,7 +62,6 @@ from living_memory.delivery import (
     full_node_diet_enabled_from_env,
     knowledge_node,
     provenance_value_max_chars_from_env,
-    recall_delivery_records,
     select_recall_bodies,
     session_dedup_enabled_from_env,
     shape_recall_results,
@@ -1746,6 +1745,15 @@ def _register_tools(
                     snippet_ladder=snippet_ladder, snippet_max_chars=snippet_max_chars,
                     read_passages=store.get_chunk_passages, resolve_nodes=resolve_nodes, twins=twins,
                 )
+                try:
+                    selection.receipts = [
+                        body.receipt(result.node.content, delivery_history.digest)
+                        for result, body in zip(selected, bodies, strict=True)
+                    ]
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        "could not prepare recall delivery receipts", exc_info=True,
+                    )
                 if recall_map_enabled:
                     # Capture projected map metadata in the same read_snapshot as
                     # selection without hydrating full residual Nodes.
@@ -1842,18 +1850,6 @@ def _register_tools(
                         "could not deliver optional recall map for event %s",
                         recall_service.last_recall_event_id,
                         exc_info=True,
-                    )
-            if selection.summaries and recall_service.last_recall_event_id is not None:
-                try:
-                    store.record_recall_delivery(
-                        recall_service.last_recall_event_id,
-                        recall_delivery_records(results, shaped, digest=delivery_history.digest),
-                        event_results=selection.summaries,
-                    )
-                except Exception:
-                    logging.getLogger(__name__).warning(
-                        "could not record recall delivery for event %s",
-                        recall_service.last_recall_event_id, exc_info=True,
                     )
             return response, [
                 result for result, entry in zip(results, shaped, strict=True)

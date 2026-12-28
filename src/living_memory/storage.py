@@ -14,6 +14,7 @@ from threading import RLock
 from typing import Any, Literal, TypeVar
 import hashlib
 import json
+import logging
 import math
 import re
 import secrets
@@ -1558,8 +1559,10 @@ class RecallSelection:
     summaries: list[dict[str, Any]] = field(default_factory=list)
     encoded: str = "[]"
     node_ids: list[str] = field(default_factory=list)
+    receipts: list[dict[str, str]] = field(default_factory=list)
 
     def clear(self) -> None:
+        self.receipts.clear()
         self.summaries.clear()
         self.encoded = "[]"
         self.node_ids.clear()
@@ -5472,38 +5475,59 @@ class MemoryStore:
             if not log_event:
                 event: RecallEvent | str | None = None
             else:
-                encoded_results = _json_dumps(normalized_results)
-                result_ids = _recall_result_node_ids(normalized_results)
-                self._conn.execute(
-                    """
-                    INSERT INTO recall_events (
-                        id, query, scope, requested_scope, resolved_scopes, ambient_context,
-                        depth, max_results, results, agent, task, session_id,
-                        transport_session_id, feedback_applied,
-                        feedback_trace_id, feedback_applied_at, created_at, recall_map,
-                        task_pattern
+                def insert(summaries: list[dict[str, Any]]) -> str:
+                    encoded_results = _json_dumps(summaries)
+                    self._conn.execute(
+                        """
+                        INSERT INTO recall_events (
+                            id, query, scope, requested_scope, resolved_scopes, ambient_context,
+                            depth, max_results, results, agent, task, session_id,
+                            transport_session_id, feedback_applied,
+                            feedback_trace_id, feedback_applied_at, created_at, recall_map,
+                            task_pattern
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, ?, ?)
+                        """,
+                        (
+                            event_id,
+                            query,
+                            scope,
+                            requested_scope or scope,
+                            _json_dumps(list(resolved_scopes or (scope,))),
+                            _json_dumps(ambient),
+                            None if depth is None else str(depth),
+                            int(max_results),
+                            encoded_results,
+                            agent,
+                            task,
+                            session_id,
+                            transport_session_id,
+                            now,
+                            encoded_recall_map,
+                            task_pattern,
+                        ),
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, ?, ?)
-                    """,
-                    (
-                        event_id,
-                        query,
-                        scope,
-                        requested_scope or scope,
-                        _json_dumps(list(resolved_scopes or (scope,))),
-                        _json_dumps(ambient),
-                        None if depth is None else str(depth),
-                        int(max_results),
-                        encoded_results,
-                        agent,
-                        task,
-                        session_id,
-                        transport_session_id,
-                        now,
-                        encoded_recall_map,
-                        task_pattern,
-                    ),
-                )
+                    return encoded_results
+
+                result_ids = _recall_result_node_ids(normalized_results)
+                if selection is not None and selection.receipts:
+                    try:
+                        delivered = [
+                            {**item, "delivery": receipt}
+                            for item, receipt in zip(normalized_results, selection.receipts, strict=True)
+                        ]
+                        with self.transaction():
+                            encoded_results = insert(delivered)
+                    except Exception:
+                        logging.getLogger(__name__).warning(
+                            "could not record recall delivery for event %s", event_id, exc_info=True,
+                        )
+                        encoded_results = insert(normalized_results)
+                    else:
+                        normalized_results = delivered
+                    selection.receipts.clear()
+                else:
+                    encoded_results = insert(normalized_results)
                 self._conn.execute(
                     "INSERT INTO recall_map_observations(action, event_id) VALUES ('recall', ?)",
                     (event_id,),
@@ -6620,21 +6644,21 @@ class MemoryStore:
         self, event_id: str, deliveries: Mapping[str, Mapping[str, str]],
         *, event_results: list[dict[str, Any]] | None = None,
     ) -> None:
-        """Attach the shaper's final bodies without replacing selection history.
+        """Attach explicit delivery evidence to an existing event.
 
-        This atomic optional write occurs after response construction. A missing
-        receipt permits re-delivery; it must not make memory unavailable. It
-        records a formed response, not acknowledgment by the network recipient.
-        The forming caller can supply the same selection summaries it inserted.
+        A supplied selection must still match in full. Changed events keep
+        their current results and any receipts they already carry.
         """
         with self.transaction():
+            row = self._conn.execute(
+                "SELECT results FROM recall_events WHERE id = ?", (event_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(event_id)
             if event_results is None:
-                row = self._conn.execute(
-                    "SELECT results FROM recall_events WHERE id = ?", (event_id,)
-                ).fetchone()
-                if row is None:
-                    raise KeyError(event_id)
                 event_results = _json_loads(row["results"], [])
+            elif row["results"] != _json_dumps(event_results):
+                return
             results = []
             for result in event_results:
                 receipt = deliveries.get(str(result.get("node_id", "")), {"kind": "omitted"})

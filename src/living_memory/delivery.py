@@ -333,14 +333,8 @@ def recall_delivery_records(
     for entry in shaped:
         node = entry.get("node", entry)
         node_id = node["id"]
-        record = {"kind": entry["delivery"]}
-        if entry["delivery"] in (DELIVERY_FULL, DELIVERY_SNIPPET):
-            source = sources[node_id]
-            record["content_sha256"] = digest(source)
-            record["delivered_sha256"] = (
-                record["content_sha256"] if node["content"] is source else digest(node["content"])
-            )
-        records[node_id] = record
+        body = RecallBody(entry["delivery"], node.get("content", ""))
+        records[node_id] = body.receipt(sources[node_id], digest)
     return records
 
 
@@ -349,6 +343,15 @@ class RecallBody:
     delivery: str
     content: str
     duplicate_of: str | None = None
+
+    def receipt(self, source: str, digest: Callable[[str], str]) -> dict[str, str]:
+        record = {"kind": self.delivery}
+        if self.delivery in (DELIVERY_FULL, DELIVERY_SNIPPET):
+            record["content_sha256"] = digest(source)
+            record["delivered_sha256"] = (
+                record["content_sha256"] if self.content is source else digest(self.content)
+            )
+        return record
 
 
 def select_recall_bodies(
