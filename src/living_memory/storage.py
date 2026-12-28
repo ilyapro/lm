@@ -203,7 +203,40 @@ class _ReverseOrder:
 _REVERSE_CONNECTION_TYPES: dict[str, _ReverseOrder] = {
     conn_type: _ReverseOrder(conn_type) for conn_type in CONNECTION_TYPES
 }
-_MAP_PROVENANCE_KEYS = ("kind", "type", "lesson_kind", "record_kind")
+#: Context fields consulted by recall-map stage 1, in precedence order.
+RECALL_MAP_STRUCTURAL_FIELDS: tuple[str, ...] = (
+    "procedure_id",
+    "lesson_kind",
+    "type",
+    "topic",
+    "task_pattern",
+)
+#: Context fields recall-map stage 2 reads paths out of.
+RECALL_MAP_PATH_FIELDS: tuple[str, ...] = (
+    "files",
+    "file",
+    "paths",
+    "path",
+    "files_seen",
+    "files_owned",
+    "files_read",
+    "files_evidence",
+)
+#: Context and provenance keys consulted for machine-journal classification.
+RECALL_MAP_JOURNAL_KEYS: tuple[str, ...] = (
+    "kind",
+    "type",
+    "lesson_kind",
+    "record_kind",
+)
+RECALL_MAP_CONTEXT_KEYS: tuple[str, ...] = tuple(
+    dict.fromkeys((
+        *RECALL_MAP_STRUCTURAL_FIELDS,
+        *RECALL_MAP_PATH_FIELDS,
+        *RECALL_MAP_JOURNAL_KEYS,
+    ))
+)
+RECALL_MAP_PROVENANCE_KEYS: tuple[str, ...] = RECALL_MAP_JOURNAL_KEYS
 _SESSION_SCOPE_PREFIX = "session:"
 _SESSION_SCOPE_UPPER = "session;"
 
@@ -1582,12 +1615,33 @@ _RECALL_CANDIDATE_SELECT_SQL = (
     r" CASE WHEN instr(context, 'is_rejected_alternative') OR instr(context, '\u')"
     " THEN context ELSE NULL END"
 )
+
+
+def _json_path_sql_literal(key: str) -> str:
+    encoded = json.dumps(key, ensure_ascii=True)[1:-1].replace(r'\"', r'\u0022').replace("'", "''")
+    return f"""'$."{encoded}"'"""
+
+
+def _recall_map_json_projection_sql(column: str, keys: tuple[str, ...]) -> str:
+    paths = ", ".join(_json_path_sql_literal(key) for key in keys)
+    empty_array = "[" + ",".join(["null"] * len(keys)) + "]"
+    # SQLite JSON path matching truncates keys at NUL (\u0000), aliasing a
+    # NUL-containing key to its prefix; fall back to full Python decoding only
+    # when a row contains \u0000, non-strict/invalid JSON, or raw BLOB bytes.
+    return (
+        f"CASE WHEN {column} IS NULL OR {column} = '' OR {column} = '{{}}' THEN NULL"
+        f" WHEN typeof({column}) = 'text' THEN CASE"
+        rf" WHEN instr({column}, '\u0000') OR NOT json_valid({column}) THEN 'R' || {column}"
+        f" ELSE NULLIF(json_extract({column}, {paths}), '{empty_array}') END"
+        f" WHEN typeof({column}) = 'blob' THEN {column}"
+        " ELSE NULL END"
+    )
+
+
 _RECALL_MAP_META_SELECT_SQL = (
-    "SELECT id, context,"
-    r" CASE WHEN (instr(provenance, 'kind') OR instr(provenance, 'type') OR instr(provenance, '\u'))"
-    " AND json_valid(provenance)"
-    " THEN json_extract(provenance, '$.kind', '$.type', '$.lesson_kind', '$.record_kind')"
-    " ELSE NULL END"
+    "SELECT id, "
+    f"{_recall_map_json_projection_sql('context', RECALL_MAP_CONTEXT_KEYS)}, "
+    f"{_recall_map_json_projection_sql('provenance', RECALL_MAP_PROVENANCE_KEYS)}"
 )
 _SCHEMA_DEDUP_SELECT_SQL = (
     "SELECT id,"
@@ -1635,28 +1689,42 @@ def _collect_recall_candidate_rows(
     return prev_nid, is_sorted
 
 
+def _decode_recall_map_metadata_field(
+    raw: Any, keys: tuple[str, ...],
+) -> dict[str, Any]:
+    if isinstance(raw, str) and raw.startswith("["):
+        return {
+            key: value
+            for key, value in zip(keys, json.loads(raw))
+            if value is not None
+        }
+    payload = raw[1:] if isinstance(raw, str) and raw.startswith("R") else raw
+    try:
+        parsed = _json_loads(payload, {})
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {
+        key: value
+        for key in keys
+        if (value := parsed.get(key)) is not None
+    }
+
+
 def _collect_recall_map_meta_rows(
     cursor: sqlite3.Cursor,
     out: dict[str, tuple[dict[str, Any], dict[str, Any]]],
 ) -> None:
     for node_id, raw_context, raw_prov in cursor:
-        if not raw_context or raw_context == "{}":
-            ctx: dict[str, Any] = {}
-        else:
-            try:
-                parsed_ctx = _json_loads(raw_context, {})
-            except (TypeError, ValueError):
-                parsed_ctx = {}
-            ctx = parsed_ctx if isinstance(parsed_ctx, dict) else {}
-        if raw_prov is None or raw_prov == "[null,null,null,null]":
-            prov: dict[str, Any] = {}
-        else:
-            values = json.loads(raw_prov)
-            prov = {
-                key: value
-                for key, value in zip(_MAP_PROVENANCE_KEYS, values)
-                if value is not None
-            }
+        ctx = (
+            {} if raw_context is None
+            else _decode_recall_map_metadata_field(raw_context, RECALL_MAP_CONTEXT_KEYS)
+        )
+        prov = (
+            {} if raw_prov is None
+            else _decode_recall_map_metadata_field(raw_prov, RECALL_MAP_PROVENANCE_KEYS)
+        )
         out[node_id if type(node_id) is str else str(node_id)] = (ctx, prov)
 
 
@@ -3112,7 +3180,7 @@ class MemoryStore:
     def get_recall_map_metadata(
         self, node_ids: Iterable[str],
     ) -> dict[str, tuple[dict[str, Any], dict[str, Any]]]:
-        """Read only the context and journal-kind provenance keys needed by RecallMapBuilder."""
+        """Read only the structural, path, and journal-classification keys needed by RecallMapBuilder."""
         metadata: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
         meta = self._get_active_node_meta()
         missing_ids: Iterable[str] = node_ids

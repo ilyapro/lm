@@ -334,10 +334,12 @@ class _ResidualList(list["RecallResult"]):
     """Ranked tail that defers full Node hydration until full elements are read.
 
     ``bool()`` and ``len()`` inspect the underlying list without SQL.
-    :meth:`for_recall_map` fetches only the context and journal-kind metadata
-    that :class:`living_memory.recall_map.RecallMapBuilder` consumes, leaving
-    large ``provenance``, ``source_traces``, ``corrections``, and ``embedding``
-    payloads unread unless a caller iterates, indexes, or compares the list.
+    :meth:`for_recall_map` fetches only the structural, path, and
+    journal-classification metadata that
+    :class:`living_memory.recall_map.RecallMapBuilder` consumes, leaving
+    unrelated ``context`` (such as ``procedure``), ``provenance``,
+    ``source_traces``, ``corrections``, and ``embedding`` payloads unread
+    unless a caller iterates, indexes, or compares the list.
     """
 
     __slots__ = ("_service", "_plan", "_full_hydrated", "_map_cache")
@@ -2499,7 +2501,7 @@ class MemoryRecallService:
         return resolved
 
     def _prepare_residual_for_map(self, results: list[RecallResult]) -> list[RecallResult]:
-        """Populate only context and journal-kind provenance keys needed by RecallMapBuilder."""
+        """Populate only the structural, path, and journal-classification keys needed by RecallMapBuilder."""
         reader = getattr(self.store, "get_recall_map_metadata", None)
         if reader is None:
             return results

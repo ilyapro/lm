@@ -45,6 +45,9 @@ from living_memory.scope import GLOBAL_SCOPE, normalize_scope
 from living_memory.score_gate import QueryRelevance
 from living_memory.storage import (
     MemoryStore,
+    RECALL_MAP_JOURNAL_KEYS,
+    RECALL_MAP_PATH_FIELDS,
+    RECALL_MAP_STRUCTURAL_FIELDS,
     RecallWork,
 )
 
@@ -298,25 +301,10 @@ CURTAIL_DECAY_SKIP_MAX = 8
 CURTAIL_POOL_DIGEST_CHARS = 16
 
 #: Context fields consulted by stage 1, in precedence order.
-STRUCTURAL_FIELDS: tuple[str, ...] = (
-    "procedure_id",
-    "lesson_kind",
-    "type",
-    "topic",
-    "task_pattern",
-)
+STRUCTURAL_FIELDS: tuple[str, ...] = RECALL_MAP_STRUCTURAL_FIELDS
 
 #: Context fields stage 2 reads paths out of.
-_PATH_FIELDS: tuple[str, ...] = (
-    "files",
-    "file",
-    "paths",
-    "path",
-    "files_seen",
-    "files_owned",
-    "files_read",
-    "files_evidence",
-)
+_PATH_FIELDS: tuple[str, ...] = RECALL_MAP_PATH_FIELDS
 
 #: Directory segments that name a *container*, not a subsystem. Stage 2 starts
 #: reading after the last one it sees, which is what turns
@@ -370,7 +358,7 @@ _JOURNAL_KINDS = frozenset(
         "goal_tree_journal",
     }
 )
-_JOURNAL_METADATA_KEYS = ("kind", "type", "lesson_kind", "record_kind")
+_JOURNAL_METADATA_KEYS: tuple[str, ...] = RECALL_MAP_JOURNAL_KEYS
 
 
 # ----------------------------------------------------------------------
