@@ -680,3 +680,30 @@ def test_selection_counts_only_surviving_text_and_keeps_first_sample_per_reason(
         assert wire["x"] == [0, 0, 0, 0, 4, 4, 0]
         assert wire.get("q", []) == [["sj", "雪 🪶"], ["lr", "Ж" * 22 + "…"]][:limit]
         assert wire["o"] == 4 - limit
+
+
+@pytest.mark.parametrize(("node_id", "content"), [
+    ("a", ""),
+    ("a", "a" * 4096),
+    ("aba", "ababa"),
+    ("aba", "aba" * 4096 + "雪"),
+    ("a b", "a\u2003b\t a\u00a0b"),
+    ("x", "\u3000" * 4096 + "x"),
+    ("x", "字" + "x" * 4096),
+    ("🔑", "🔑" * 4096 + "  " + "word " * 10),
+    ("key", "x" * 23 + "key" + "y" * 2),
+])
+def test_exclusion_sample_and_count_match_full_text(node_id, content):
+    normalized = " ".join(content.split())
+    remaining = " ".join(normalized.replace(node_id, "").split())
+    expected = remaining if len(remaining) <= 24 else remaining[:23].rstrip() + "…"
+
+    ledger = recall_map_module._SelectionLedger(inspected=3)
+    node = SimpleNamespace(id=node_id, content=content)
+    ledger.exclude("lr", ordinal=0, node=node)
+    ledger.exclude("lr", ordinal=1, node=SimpleNamespace(id="other", content="sample"))
+    ledger.exclude("lr", ordinal=2, node=node)
+    selection = ledger.freeze(0)
+    assert selection.sampleable == 1 + 2 * bool(remaining)
+    sample, = selection.samples
+    assert (sample.ordinal, sample.gist) == ((0, expected) if remaining else (1, "sample"))

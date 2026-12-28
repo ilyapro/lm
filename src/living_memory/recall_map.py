@@ -653,7 +653,7 @@ class _SelectionLedger:
         if reason not in _SAMPLEABLE_REASONS or node is None:
             return
         needs_sample = reason not in self.first_samples
-        gist = _selection_gist(node, SELECTION_SAMPLE_GIST_CHARS if needs_sample else 1)
+        gist = _selection_gist(node, needs_sample=needs_sample)
         if gist:
             self.sampleable += 1
             if needs_sample:
@@ -1089,12 +1089,16 @@ def _below_usefulness(node: Any, floor: float) -> bool:
     return score < floor
 
 
-def _selection_gist(node: Any, limit: int) -> str:
+def _selection_gist(node: Any, *, needs_sample: bool) -> str:
     """Return a bounded identity-free gist; one character suffices to count it."""
 
     text = str(getattr(node, "content", ""))
     identity = getattr(node, "id", None)
     node_id = identity if isinstance(identity, str) else ""
+    # A leading non-space that cannot start the ID survives both collapses and removal.
+    if not needs_sample and text and not text[0].isspace() and text[0] != node_id[:1]:
+        return text[0]
+    limit = SELECTION_SAMPLE_GIST_CHARS if needs_sample else 1
     probe = 2 * (limit + len(node_id) + 1)
     content = _collapse(text[:probe])
     # Enough normalized lookahead rules out even an ID crossing the cut.
