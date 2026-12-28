@@ -8333,67 +8333,85 @@ class MemoryStore:
             return self._replace_node_chunks(node_id, chunks, content_fingerprint)
 
     def refresh_pending_chunks(
-        self, selected: Node, embed: Callable[[str], Sequence[float]], *,
+        self, selected: Node | str, embed: Callable[[str], Sequence[float]], *,
+        plan: ScopePlan | None = None,
         encoder_id: str | None = None,
         embed_batch: ChunkEmbedder | None = None,
         guard: Callable[[], AbstractContextManager[Any]] = nullcontext,
+        deferred_errors: list[str] | None = None,
     ) -> bool:
-        """Prepare a complete pending index and apply it only to the same source.
+        """Prepare a pending index and apply it only to the same source and index.
 
-        Model work uses immutable text outside the shared-store guard and any
-        transaction. Current source, representative and index identities decide
-        whether the prepared replacement still belongs to this node.
+        Recall supplies a discovered id and plan. A caller supplying a Node
+        also requires that particular source and representative to be current.
         """
+        node_id = selected.id if isinstance(selected, Node) else selected
+
         def identity(node: Node) -> tuple[Any, ...]:
             return (node.content, node.scope, node.level, node.decayed,
                     node.materializer, node.derivation_identity,
                     tuple(node.embedding or ()))
 
-        def chunk_ids() -> tuple[str, ...]:
-            return tuple(row[0] for row in self._conn.execute(
-                f"SELECT id FROM {CHUNK_EMBEDDING_TABLE} WHERE node_id = ? ORDER BY id",
-                (selected.id,),
-            ))
+        def chunk_state() -> list[sqlite3.Row]:
+            return self._conn.execute(
+                f"""SELECT c.id, c.encoder_id,
+                           n.content_fingerprint != '' AND
+                           c.content_fingerprint = n.content_fingerprint AS fresh
+                    FROM {CHUNK_EMBEDDING_TABLE} c JOIN nodes n ON n.id = c.node_id
+                    WHERE c.node_id = ? ORDER BY c.id""",
+                (node_id,),
+            ).fetchall()
 
-        with guard():
-            current = self.get_node(selected.id)
-            if (current is None or current.decayed or identity(current) != identity(selected)
-                    or self.node_chunks_are_current(selected.id, encoder_id=encoder_id)):
-                return False
-            before = chunk_ids()
-            source = identity(current)
-            content = current.content
-            space_change = encoder_id is not None and self.node_chunks_are_current(selected.id)
-            representative = bool(
-                current.materializer in ("cluster", "cross-scope-promotion") and current.embedding
+        current = None
+        try:
+            with guard(), self.read_snapshot():
+                current = self.get_node(node_id)
+                if current is None or current.decayed or (plan and not plan.allows(current.scope)):
+                    return False
+                source = identity(current)
+                if isinstance(selected, Node) and identity(selected) != source:
+                    return False
+                before = chunk_state()
+                space_change = bool(before) and all(row["fresh"] for row in before)
+                if space_change and (encoder_id is None or all(row["encoder_id"] == encoder_id for row in before)):
+                    return False
+                content = current.content
+                representative = bool(
+                    current.materializer in ("cluster", "cross-scope-promotion") and current.embedding
+                )
+
+            embedding = None if representative or space_change else copy_vector(embed(content))
+            pairs = self._chunk_embeddings_for(
+                content, embedding, require_complete=True,
+                embed_batch=embed_batch if space_change else None,
             )
-
-        embedding = None if representative or space_change else copy_vector(embed(content))
-        pairs = self._chunk_embeddings_for(
-            content, embedding, require_complete=True,
-            embed_batch=embed_batch if space_change else None,
-        )
-        if space_change and not all(
-            isinstance(v, EncodedVector) and v.encoder_id == encoder_id for _, v in pairs
-        ):
+            if space_change and not all(
+                isinstance(v, EncodedVector) and v.encoder_id == encoder_id for _, v in pairs
+            ):
+                return False
+            if not pairs:
+                raise ValueError("pending index requires a complete nonempty chunk set")
+            with guard(), self.transaction(immediate=True):
+                latest = self.get_node(node_id)
+                if latest is None or identity(latest) != source or chunk_state() != before:
+                    return False
+                fingerprint = _content_fingerprint(content)
+                self._conn.execute(
+                    "UPDATE nodes SET content_fingerprint = ? WHERE id = ? AND content_fingerprint IS NOT ?",
+                    (fingerprint, node_id, fingerprint),
+                )
+                self._replace_node_chunks(node_id, pairs, fingerprint)
+                if embedding is not None and self._node_embedding_column_present():
+                    self._conn.execute("UPDATE nodes SET embedding = ?, updated_at = ? WHERE id = ?",
+                                       (_json_dumps(embedding), _utc_now(), node_id))
+            return True
+        except Exception as error:
+            # Only malformed data is recoverable during the primary read.
+            # Once hydrated, indexing failures are local to this source.
+            if deferred_errors is None or (current is None and not isinstance(error, (TypeError, ValueError))):
+                raise
+            deferred_errors.append(type(error).__name__)
             return False
-        if not pairs:
-            raise ValueError("pending index requires a complete nonempty chunk set")
-        with guard(), self.transaction(immediate=True):
-            current = self.get_node(selected.id)
-            if (current is None or identity(current) != source or chunk_ids() != before
-                    or self.node_chunks_are_current(selected.id, encoder_id=encoder_id)):
-                return False
-            fingerprint = _content_fingerprint(content)
-            self._conn.execute(
-                "UPDATE nodes SET content_fingerprint = ? WHERE id = ? AND content_fingerprint IS NOT ?",
-                (fingerprint, selected.id, fingerprint),
-            )
-            self._replace_node_chunks(selected.id, pairs, fingerprint)
-            if embedding is not None and self._node_embedding_column_present():
-                self._conn.execute("UPDATE nodes SET embedding = ?, updated_at = ? WHERE id = ?",
-                                   (_json_dumps(embedding), _utc_now(), selected.id))
-        return True
 
     def refresh_legacy_chunks(
         self, node_id: str, content: str, scored_chunk_id: str, *,

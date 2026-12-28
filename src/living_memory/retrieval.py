@@ -1950,19 +1950,8 @@ class MemoryRecallService:
             self._share_embedder_with_store()
         deferred_errors: list[str] = []
         for node_id in selected:
-            try:
-                with guard():
-                    node = self.store.get_node(node_id)
-            except (TypeError, ValueError) as error:
-                # Malformed source data is local; storage read failures remain
-                # explicit, just like failures in pending discovery.
-                deferred_errors.append(type(error).__name__)
-                continue
-            try:
-                if node is not None and not node.decayed and plan.allows(node.scope):
-                    self._rechunk_node(node, guard=guard, encoder_id=encoder_id)
-            except Exception as error:
-                deferred_errors.append(type(error).__name__)
+            self._rechunk_node(node_id, plan=plan, guard=guard, encoder_id=encoder_id,
+                               deferred_errors=deferred_errors)
         if deferred_errors:
             logging.getLogger(__name__).warning(
                 "lazy chunk indexing deferred for %d/%d nodes (first error: %s); using available index",
@@ -3572,16 +3561,20 @@ class MemoryRecallService:
                     queue.append((neighbor_id, next_score, depth, path))
 
     def _rechunk_node(
-        self, node: Node, *, encoder_id: str | None = None,
+        self, node: Node | str, *, plan: ScopePlan | None = None,
+        encoder_id: str | None = None,
         guard: Callable[[], AbstractContextManager[Any]] = nullcontext,
+        deferred_errors: list[str] | None = None,
     ) -> None:
         """Refresh content search without overwriting a cluster representative."""
 
-        with guard():
-            self._share_embedder_with_store()
+        if not self._store_embedder_shared:
+            with guard():
+                self._share_embedder_with_store()
         self.store.refresh_pending_chunks(
-            node, self.embedder.embed, encoder_id=encoder_id,
+            node, self.embedder.embed, plan=plan, encoder_id=encoder_id,
             embed_batch=getattr(self.embedder, "embed_batch", None), guard=guard,
+            deferred_errors=deferred_errors,
         )
 
     def _share_embedder_with_store(self) -> None:
