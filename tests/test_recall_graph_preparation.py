@@ -216,6 +216,28 @@ def test_frontier_dependent_ties_keep_the_bulk_readers_neighbors(tmp_path, monke
         assert service.evidence["a"][1] == 1
 
 
+@pytest.mark.parametrize("source_only", [False, True])
+@pytest.mark.parametrize("hub", [False, True])
+def test_warm_source_keeps_the_independent_low_degree_frontier(tmp_path, monkeypatch, source_only, hub):
+    monkeypatch.setattr(storage, "_RECALL_CONNECTION_INDEX_EXCESS", 1)
+    with MemoryStore(tmp_path / "graph.sqlite3") as store:
+        with store.transaction():
+            for name in "acdefg":
+                node(store, name)
+            store.create_connection("c", "d", "related")
+            store.create_connection("a", "c", "related")
+            if hub:
+                for i, leaf in enumerate("efg", 1):
+                    store.create_connection("a", leaf, "related", weight=i / 4)
+            store.connection.execute("UPDATE connections SET created_at = '2000-01-01'")
+        store._list_recall_graph_edges(["a"], limit=3, source_only=source_only)
+        expected = store.list_recall_connections(["a", "c"], limit=3, source_only=source_only)
+        actual = store._list_recall_graph_edges(["a", "c"], limit=3, source_only=source_only)
+        assert [edge[:2] for edge in actual["c"]] == [
+            (edge.source_id, edge.target_id) for edge in expected["c"]
+        ]
+
+
 class GraphViews(MemoryRecallService):
     def _walk_graph(self, *args, neighbors_for_nodes, source_pass=False, **kwargs):
         def capture(ids):
