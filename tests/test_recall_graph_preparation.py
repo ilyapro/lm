@@ -76,6 +76,34 @@ def test_reader_preserves_bulk_order_ties_self_edges_and_batch_boundaries(tmp_pa
         assert store.list_recall_connections([], limit=limit) == {}
 
 
+def test_read_work_stays_bounded_as_hub_grows(tmp_path):
+    with MemoryStore(tmp_path / "hub.sqlite3") as store, store.transaction():
+        node(store, "hub")
+
+        def read_steps():
+            steps = 0
+
+            def progress():
+                nonlocal steps
+                steps += 1
+                return 0
+
+            store.connection.set_progress_handler(progress, 1)
+            try:
+                edges = store.list_recall_connections(["hub"], limit=1)
+            finally:
+                store.connection.set_progress_handler(None, 0)
+            assert [edge.source_id for edge in edges["hub"]] == ["0"]
+            return steps
+
+        for i in range(640):
+            node(store, str(i))
+            store.create_connection(str(i), "hub", "related", weight=1 - i / 1000)
+            if i == 63:
+                small = read_steps()
+        assert read_steps() < 2 * small
+
+
 def test_hub_bound_precedes_materialization_and_traversal_filters(tmp_path, monkeypatch):
     with MemoryStore(tmp_path / "graph.sqlite3") as store:
         with store.transaction():
@@ -239,7 +267,7 @@ def test_raw_degree_controls_tied_neighbor_at_variable_limit(tmp_path, degree, w
         compact = store._list_recall_graph_edges(ids, limit=1, plan=plan)
         assert [(e.source_id, e.target_id) for e in full["c"]] == [winner]
         assert [e[:2] for e in compact["c"]] == [winner]
-        assert full["z"] == compact["missing"] == []
+        assert full["z"] == full["missing"] == compact["z"] == compact["missing"] == []
 
 
 @pytest.mark.parametrize("source_only", [False, True])
