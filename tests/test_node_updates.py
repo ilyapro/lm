@@ -166,3 +166,68 @@ def test_json_updates_preserve_value_types(node_store, field):
     store.update_node(node.id, **{field: {"value": 1}})
     updated = store.update_node(node.id, **{field: {"value": True}})
     assert getattr(updated, field)["value"] is True
+
+
+def test_correction_conflict_preserves_committed_peer_and_retry_appends(node_store, monkeypatch):
+    store, node = node_store
+    with MemoryStore(store.db_path) as peer:
+        read = store.get_node
+        committed = []
+
+        def interleave(node_id):
+            original = read(node_id)
+            monkeypatch.setattr(store, "get_node", read)
+            committed.append(peer.add_correction(node_id, old="prior", new="peer", by="reviewer"))
+            return original
+
+        monkeypatch.setattr(store, "get_node", interleave)
+        with pytest.raises(sqlite3.OperationalError) as conflict:
+            store.add_correction(node.id, old="prior", new="local", by="author")
+        assert conflict.value.sqlite_errorcode == sqlite3.SQLITE_BUSY_SNAPSHOT
+        assert not store.connection.in_transaction
+        assert committed == [read(node.id)]
+
+        updated = store.add_correction(node.id, old="prior", new="local", by="author")
+        assert updated == peer.get_node(node.id)
+        assert updated.corrections[:-1] == committed[0].corrections
+        assert [item["new"] for item in updated.corrections[-2:]] == ["peer", "local"]
+
+
+def test_correction_preserves_unrelated_json_and_rolls_back_with_outer_write(node_store, monkeypatch):
+    store, node = node_store
+    with pytest.raises(KeyError, match="missing"):
+        store.add_correction("missing", old="x", new="y", by="author")
+    with store.transaction():
+        store.connection.execute(
+            """UPDATE nodes SET context = ' ' || context, provenance = ' ' || provenance,
+               source_traces = ' ' || source_traces, temporal_hint = 'recent' WHERE id = ?""",
+            (node.id,),
+        )
+
+    def stored_json():
+        return tuple(store.connection.execute(
+            "SELECT context, provenance, source_traces, embedding FROM nodes WHERE id = ?", (node.id,),
+        ).fetchone())
+
+    before = stored_json()
+    original = store.get_node(node.id)
+    now = "2030-01-01T00:00:00Z"
+    monkeypatch.setattr(storage, "_utc_now", lambda: now)
+    with pytest.raises(RuntimeError, match="abort"):
+        with store.transaction():
+            updated = store.add_correction(
+                node.id, old="prior", new="current", by="author",
+                stats={"unique_agents": "1", "last_accessed": 123, "access_count": "7"},
+            )
+            assert updated == store.get_node(node.id)
+            assert updated.corrections == [
+                *original.corrections, {"old": "prior", "new": "current", "by": "author", "timestamp": now},
+            ]
+            assert updated.provenance == {**original.provenance, "corrections": updated.corrections}
+            assert updated.stats == {
+                **original.stats, "unique_agents": 1, "confidence": 0.5,
+                "last_accessed": "123", "access_count": 7,
+            }
+            assert stored_json() == before
+            raise RuntimeError("abort")
+    assert store.get_node(node.id) == original

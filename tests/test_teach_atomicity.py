@@ -10,6 +10,7 @@ import sys
 import pytest
 
 import living_memory.server as server
+from living_memory import storage
 from test_lookup import FakeMCP
 
 
@@ -141,14 +142,14 @@ def test_teach_guard_preserves_explicit_presence_without_loading_body(mcp, monke
     original = store.append_trace(CONTENTS[0], CONTEXT, node_id="1")
     if decayed:
         store.soft_delete_node(original.id)
-    get_node, get_endpoints = store.get_node, store.get_node_endpoints
-    guard_reads, body_readers = [], []
+    decode, get_endpoints = storage._node_from_row, store.get_node_endpoints
+    guard_reads, body_reads = [], []
 
-    def read_node(node_id):
-        caller = inspect.currentframe().f_back.f_code
-        assert not (caller.co_filename == server.__file__ and caller.co_name == "memory_teach")
-        body_readers.append(caller.co_name)
-        return get_node(node_id)
+    def read_node(row, **kwargs):
+        node = decode(row, **kwargs)
+        if node.id == original.id:
+            body_reads.append((store.connection.in_transaction, len(node.corrections)))
+        return node
 
     def read_endpoints(node_ids):
         caller = inspect.currentframe().f_back.f_code
@@ -157,7 +158,7 @@ def test_teach_guard_preserves_explicit_presence_without_loading_body(mcp, monke
             guard_reads.append(node_ids)
         return get_endpoints(node_ids)
 
-    monkeypatch.setattr(store, "get_node", read_node)
+    monkeypatch.setattr(storage, "_node_from_row", read_node)
     monkeypatch.setattr(store, "get_node_endpoints", read_endpoints)
     arguments = {
         None: {}, "used_empty": {"used": []}, "irrelevant_empty": {"irrelevant": []},
@@ -166,8 +167,7 @@ def test_teach_guard_preserves_explicit_presence_without_loading_body(mcp, monke
     result = mcp.tools["memory_teach"](1, CORRECTION, context=CONTEXT, **arguments)
     assert guard_reads == ([] if marks is None else [[1]])
     assert ("feedback_marks" in result) == (marks is not None)
-    assert "prepare_teach" not in body_readers
-    assert body_readers.count("memory_teach") == 1
+    assert body_reads == [(True, 0), (True, 1)]
     assert result["original"]["id"] == original.id
     assert store.get_node(original.id).decayed == decayed
     assert store.get_node(result["corrective_trace"]["id"]).content == CORRECTION
