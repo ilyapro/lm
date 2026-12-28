@@ -6,6 +6,7 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 import heapq
 import json
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from typing import Any
 import pytest
 
 from living_memory import health_audit, resources
+from living_memory.config import MemoryConfig
 from living_memory.health_audit import (
     ReadOnlyAuditStore,
     _ratio,
@@ -96,8 +98,8 @@ def _insert_node(
         )
 
 
-def _mixed_store(path: Path) -> MemoryStore:
-    store = MemoryStore(path)
+def _mixed_store(config: Path | MemoryConfig) -> MemoryStore:
+    store = MemoryStore(config)
 
     def ago(**kwargs: float) -> str:
         return (_NOW - timedelta(**kwargs)).isoformat().replace("+00:00", "Z")
@@ -429,12 +431,11 @@ def _queries(store: MemoryStore, call) -> list[str]:
     return statements
 
 
+_NODES_READ = re.compile(r"\b(?:from|join)\s+nodes\b", re.IGNORECASE)
+
+
 def _nodes_queries(store: MemoryStore, call) -> list[str]:
-    return [
-        statement for statement in _queries(store, call)
-        if "from nodes" in " ".join(statement.lower().split())
-        or "join nodes" in " ".join(statement.lower().split())
-    ]
+    return [sql for sql in _queries(store, call) if _NODES_READ.search(sql)]
 
 
 def test_scoped_population_across_index_upgrade(tmp_path, fixed_now):
@@ -502,15 +503,16 @@ def test_population_seeks_even_if_statistics_only_know_one_scope(tmp_path):
 
 
 def test_consolidated_node_query_counts(tmp_path, fixed_now):
-    with _mixed_store(tmp_path / "counts.sqlite3") as store:
+    # Retrieval floors probe nodes independently for vector and graph evidence.
+    config = MemoryConfig(db_path=tmp_path / "counts.sqlite3", retrieval_policy_floors={})
+    with _mixed_store(config) as store:
         with store.connection:
             store.connection.execute(
                 "UPDATE nodes SET level = 'schema' WHERE id = 'unknown-level'"
             )
-        # Two passes cover the population and active trace stream; stale details
-        # are one additional primary-key lookup only when requested.
-        for scope in ("project:alpha", None):
+        for scope in ("project:alpha", None, "project:absent"):
             for top_stale in (0, 5):
+                details = top_stale > 0 and scope != "project:absent"
                 queries = [
                     " ".join(statement.lower().split())
                     for statement in _queries(
@@ -518,18 +520,19 @@ def test_consolidated_node_query_counts(tmp_path, fixed_now):
                         lambda: memory_health(store, scope=scope, top_stale=top_stale),
                     )
                 ]
-                assert sum("as remember_window" in query for query in queries) == 1
+                nodes = [query for query in queries if _NODES_READ.search(query)]
+                assert len(nodes) == 2 + details
+                assert sum("as remember_window" in query for query in nodes) == 1
                 assert not any("confidence" in query for query in queries)
                 assert sum(
                     "from recall_events" in query and "created_at" in query for query in queries
                 ) == 1
                 assert sum(
-                    "last_accessed, rowid, content from nodes" in query for query in queries
+                    "last_accessed, rowid, content from nodes" in query for query in nodes
                 ) == 1
                 assert sum(
-                    "from json_each" in query and "join nodes" in query
-                    for query in queries
-                ) == int(top_stale > 0)
+                    "join nodes on nodes.id = selected.value" in query for query in nodes
+                ) == int(details)
         assert len(_nodes_queries(
             store, lambda: memory_status(store, "project:alpha")
         )) == 2
