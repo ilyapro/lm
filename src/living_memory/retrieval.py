@@ -3239,7 +3239,7 @@ class MemoryRecallService:
         )
 
         def incoming_ties(
-            node_id: str, edges: list[RecallGraphEdge] | list[Connection], frontier: frozenset[str],
+            node_id: str, edges: Sequence[Any], frontier: frozenset[str],
         ) -> tuple[tuple[str, bool], ...]:
             if use_fast_graph_reader:
                 return _tied_incoming_frontier(node_id, edges, frontier)
