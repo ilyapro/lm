@@ -299,6 +299,80 @@ def test_pending_discovery_and_hydration_sql_read_errors_still_raise(mcp, column
     assert not store.connection.in_transaction
 
 
+def test_native_pending_reads_one_source_before_encoding_and_one_under_writer_lock(mcp, monkeypatch):
+    store = mcp.memory_store
+    node = store.append_trace(CONTENT, {"scope": SCOPE})
+    steps = []
+    encode = retrieval.LocalEmbeddingModel.embed
+
+    def observe(model, text):
+        if text == CONTENT:
+            steps.append(("encode", mcp.runtime_lock._is_owned(), store.connection.in_transaction))
+        return encode(model, text)
+
+    def trace(sql):
+        if sql.startswith("SELECT * FROM nodes WHERE id =") and node.id in sql:
+            steps.append(("read", mcp.runtime_lock._is_owned(), store.connection.in_transaction))
+        elif sql == "BEGIN IMMEDIATE":
+            steps.append("writer")
+
+    async def scenario():
+        async with Client(mcp) as client:
+            for pending in (True, False):
+                steps.clear()
+                store.connection.set_trace_callback(trace)
+                try:
+                    response = await recall(client)
+                finally:
+                    store.connection.set_trace_callback(None)
+                assert body(response)["id"] == node.id
+                if pending:
+                    first = steps.index(("read", True, True))
+                    assert steps[first:first + 4] == [
+                        ("read", True, True), ("encode", False, False), "writer", ("read", True, True),
+                    ]
+                    assert steps.count(("read", True, True)) == 2
+                else:
+                    assert all(step == "writer" for step in steps)
+                chunk, = store.list_node_chunks(node.id)
+                assert chunk.embedding == pytest.approx(retrieval.LocalEmbeddingModel().embed(CONTENT))
+
+    monkeypatch.setattr(retrieval.LocalEmbeddingModel, "embed", observe)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("change", ["replace", "relabel"])
+def test_pending_space_repair_preserves_peer_index_and_retries(mcp, monkeypatch, change):
+    store = mcp.memory_store
+    service = MemoryRecallService(store)
+    model = service.embedder
+    node = store.create_node(level="concept", content=CONTENT, embedding=[1.0, 0.0])
+    encode = model.embed_batch
+    with MemoryStore(store.db_path) as writer:
+        def replace(texts):
+            assert not store.connection.in_transaction
+            if change == "replace":
+                writer.update_node(node.id, embedding=[0.0, 1.0])
+            else:
+                with writer.transaction():
+                    writer.connection.execute(
+                        "UPDATE node_chunk_embeddings SET encoder_id = 'peer' WHERE node_id = ?", (node.id,),
+                    )
+            return encode(texts)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(model, "embed_batch", replace)
+            service.refresh_pending_chunks(encoder_id=model.encoder_id())
+        peer, = store.list_node_chunks(node.id)
+        assert peer.encoder_id == (None if change == "replace" else "peer")
+        assert peer.embedding == ([0.0, 1.0] if change == "replace" else [1.0, 0.0])
+        service.refresh_pending_chunks(encoder_id=model.encoder_id())
+        repaired, = store.list_node_chunks(node.id)
+        assert repaired.id != peer.id and repaired.encoder_id == model.encoder_id()
+        assert repaired.embedding == pytest.approx(model.embed(CONTENT))
+        assert store.get_node(node.id).embedding == peer.embedding
+
+
 @pytest.mark.parametrize("change", ["content", "scope", "decay", "delete", "index"])
 def test_pending_hydration_uses_current_source_after_discovery(mcp, change):
     store = mcp.memory_store
