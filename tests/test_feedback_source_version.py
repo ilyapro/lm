@@ -4,7 +4,7 @@ import hashlib
 
 import pytest
 
-from living_memory import feedback
+from living_memory import feedback, grounding
 from living_memory.attestation import attest_recall_usage
 from living_memory.irrelevance import list_query_irrelevance
 from living_memory.storage import MemoryStore
@@ -141,9 +141,16 @@ def test_fresh_delivery_and_recorded_attestation_remain_independent(runtime):
 
 @pytest.mark.parametrize("route", ["remember", "attest"])
 @pytest.mark.parametrize("support", [True, False])
-def test_only_matching_occurrences_contribute_to_idf_and_rank(sources, route, support):
+def test_only_matching_occurrences_contribute_to_idf_and_rank(sources, route, support, monkeypatch):
     mcp, (a, b, c, _) = sources
     store = mcp.memory_store
+    tokenize = grounding.token_set
+
+    def check_corpus(text):
+        assert text != a.content
+        return tokenize(text)
+
+    monkeypatch.setattr(grounding, "token_set", check_corpus)
     # b alone falls below threshold. Adding c lifts it to 0.25, adding a
     # as well drops it below threshold. The version of each rank matters.
     stale = {"content_sha256": "a" * 64}
@@ -206,3 +213,15 @@ def test_pending_events_validate_same_id_separately(runtime):
     assert store.credited_node_ids(fresh) == {full.id}
     anchor, = store.list_query_anchors()
     assert _edges(store, anchor.id)[full.id][1] == 1
+
+
+def test_lookup_does_not_fall_back_to_older_matching_delivery(runtime):
+    mcp, store, full, _, _ = runtime
+    store.update_node(full.id, content=QUERY + " replacement")
+    current = _recall(mcp)
+    assert full.id in [entry["id"] for entry in current["results"]]
+    store.update_node(full.id, content=full.content)
+    before = _snapshot(store, [full.id]), _weights(store)
+    assert mcp.tools["memory_lookup"](node_id=full.id)["results"][0]["content"] == full.content
+    assert (_snapshot(store, [full.id]), _weights(store)) == before
+    assert len(_lookup_events(store)) == 1

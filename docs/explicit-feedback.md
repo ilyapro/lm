@@ -124,7 +124,15 @@ source digest. Missing or unusable source evidence leaves delivery eligibility
 unchanged. A mismatch keeps the original event and rank without trying older
 events. The rejected mark cannot claim credit, reinforce a query edge, create
 a negative or cancel one. A later delivery of the new text is independently
-eligible. Lookup credit retains its separate read semantics.
+eligible.
+
+Lookup credit compares the actual response with the selected source and
+checks the response against current content in each numeric transaction
+and again when writing anchor edges. Request audit includes misses and
+survives skipped credit. Implicit learning and new attestations exclude
+mismatched occurrences before building the event's IDF index. This preserves
+the original ranks of eligible results and leaves closure and provenance
+independent of learning.
 
 Each preparation, guarded revalidation and application reads current facts.
 Only matching result JSON and event/query/scope/claim facts reach preparation;
