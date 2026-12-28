@@ -7168,9 +7168,9 @@ class MemoryStore:
         # Keep one extra contender to detect ties across the cutoff.
         cap = limit + 1
         groups: dict[str | None, list[_ContentHit]] = {scope: [] for scope in scopes}
-        unnamed = None
         if include_unnamed:
-            unnamed = groups[None] = []
+            groups[None] = []
+        unnamed = groups.get(None)
         params: tuple[Any, ...] = (match,)
         if active_meta is not None:
             self._conn.create_function(
@@ -7194,8 +7194,9 @@ class MemoryStore:
         cutoff = float("inf")
         with closing(self._conn.cursor()) as cursor:
             cursor.row_factory = None
+            cursor.arraysize = 64
             cursor.execute(sql, params)
-            while batch := cursor.fetchmany(128):
+            while batch := cursor.fetchmany():
                 try:
                     for row in batch:
                         score = row[1]
@@ -7208,16 +7209,20 @@ class MemoryStore:
                         group = groups.get(scope, unnamed)
                         if group is None:
                             continue
-                        if len(group) < cap:
-                            heappush(group, (-score, confidence, usefulness, node_id, rowid))
-                        elif not score > -group[0][0]:
+                        if len(group) == cap:
+                            if score > -group[0][0]:
+                                continue
                             heappushpop(group, (-score, confidence, usefulness, node_id, rowid))
+                        else:
+                            heappush(group, (-score, confidence, usefulness, node_id, rowid))
                 except TypeError:
                     # Mixed legacy keys need SQLite ordering. Finish the scan
                     # first so an engine failure still takes precedence.
                     for _ in cursor:
                         pass
                     raise
+                if len(batch) < cursor.arraysize:
+                    break
                 # Heap cutoffs can only tighten, so a batch-old bound is safe.
                 if all(len(group) == cap for group in groups.values()):
                     cutoff = max(-group[0][0] for group in groups.values())
