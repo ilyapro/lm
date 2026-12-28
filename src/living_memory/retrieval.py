@@ -23,6 +23,7 @@ from collections import ChainMap, Counter, OrderedDict, defaultdict, deque
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
+from functools import cache
 from heapq import heappush, heapreplace, nlargest, nsmallest
 from itertools import groupby, pairwise, zip_longest
 from operator import itemgetter
@@ -1255,19 +1256,22 @@ class _PromptDiscovery:
 
     plan: ScopePlan
     by_limit: dict[int, dict[str, _Candidate]]
-    coverage: dict[str, float]
+    seed_coverage: dict[str, float | None]
     matcher: _LexicalMatcher
-
-    seed_versions: dict[str, str] = field(default_factory=dict)
-
-    def source_version(self, content: str) -> str:
-        return self.seed_versions.get(content) or _content_fingerprint(content)
+    other_coverage: dict[str, float] = field(default_factory=dict)
 
     def lexical_support(self, content: str) -> float:
-        version = self.source_version(content)
-        if version not in self.coverage:
-            self.coverage[version] = self.matcher.support(content)
-        return self.coverage[version]
+        # Only bounded seeds already own their text. Keep compact keys for
+        # additional sources read during trigger collection and graph walks.
+        if content in self.seed_coverage:
+            score = self.seed_coverage[content]
+            if score is None:
+                score = self.seed_coverage[content] = self.matcher.support(content)
+            return score
+        version = _content_fingerprint(content)
+        if version not in self.other_coverage:
+            self.other_coverage[version] = self.matcher.support(content)
+        return self.other_coverage[version]
 
 
 _VectorMatch = tuple[float, int, str, str | None, str]
@@ -1748,9 +1752,8 @@ class MemoryRecallService:
     ) -> _PreparedQuery:
         """Prepare bounded seeds for the active selectors within their shared snapshot."""
         groups: dict[int, dict[str, _Candidate]] = {}
-        matched_by_version: dict[str, set[str]] = {}
+        matched_by_content: dict[str, set[str]] = {}
         matcher = _LexicalMatcher(_lexical_terms(query.text))
-        prompt = _PromptDiscovery(plan, groups, {}, matcher)
         scope_limits = {limit: _bm25_scope_limit(limit) for limit in limits}
         shared_nodes: dict[str, Node] | None = {} if len(scope_limits) > 1 else None
         rows = {}
@@ -1761,23 +1764,29 @@ class MemoryRecallService:
         for limit, per_scope in scope_limits.items():
             candidates = groups[limit] = {}
             self._collect_bm25(query.text, plan, candidates, max_results=limit,
-                               matched_by_version=matched_by_version, rows=rows.get(per_scope),
-                               shared_nodes=shared_nodes, prompt=prompt)
+                               matched_by_content=matched_by_content, rows=rows.get(per_scope),
+                               shared_nodes=shared_nodes, matcher=matcher)
         del rows
+        term_count = matcher.term_count
+        coverage: dict[str, float | None] = {
+            content: len(matched) / term_count for content, matched in matched_by_content.items()
+        }
+        del matched_by_content
         if query.encoder_id is not None:
             lexical_ids = set().union(*(group.keys() for group in groups.values()))
             discovery, lexical = self._vector_winners(
                 query.embedding, plan, query.encoder_id, _vector_keep_n(plan, max(limits)), lexical_ids,
             )
+            fingerprint = _content_fingerprint
             if len(groups) > 1:
                 discovery.sort(reverse=True)
+                fingerprint = cache(fingerprint)
             for limit, candidates in groups.items():
                 keep = _vector_keep_n(plan, limit)
                 winners = discovery[:keep] if keep < len(discovery) else discovery
-                self._admit_vector(plan, candidates, winners, lexical, shared_nodes=shared_nodes, prompt=prompt)
-        term_count = matcher.term_count
-        prompt.coverage.update((version, len(matched) / term_count) for version, matched in matched_by_version.items())
-        return replace(query, prompt_discovery=prompt)
+                self._admit_vector(plan, candidates, winners, lexical, shared_nodes=shared_nodes,
+                                   fingerprint=fingerprint, seed_coverage=coverage)
+        return replace(query, prompt_discovery=_PromptDiscovery(plan, groups, coverage, matcher))
 
     def _select_recall(
         self, prepared: _PreparedQuery, *, scope: str | None,
@@ -2643,14 +2652,11 @@ class MemoryRecallService:
         candidates: dict[str, _Candidate],
         *,
         max_results: int,
-        matched_by_version: dict[str, set[str]] | None = None,
+        matched_by_content: dict[str, set[str]] | None = None,
         rows: Iterable[tuple[str, float]] | None = None,
         shared_nodes: dict[str, Node] | None = None,
         matcher: _LexicalMatcher | None = None,
-        prompt: _PromptDiscovery | None = None,
     ) -> None:
-        if prompt is not None:
-            matcher = prompt.matcher
         if matcher is None:
             matcher = _LexicalMatcher(_lexical_terms(query))
         term_count = matcher.term_count
@@ -2681,13 +2687,12 @@ class MemoryRecallService:
             candidate.lexical_score = 0.0
             if term_count:
                 content = candidate.node.content
-                if matched_by_version is None:
+                if matched_by_content is None:
                     matched = matcher.matched_terms(content)
                 else:
-                    version = prompt.seed_versions[content] = prompt.source_version(content)
-                    if version not in matched_by_version:
-                        matched_by_version[version] = matcher.matched_terms(content)
-                    matched = matched_by_version[version]
+                    if content not in matched_by_content:
+                        matched_by_content[content] = matcher.matched_terms(content)
+                    matched = matched_by_content[content]
                 candidate.lexical_score = len(matched) / term_count
                 if candidate.node.task:
                     matched = matched.union(matcher.matched_terms(candidate.node.task))
@@ -2734,9 +2739,11 @@ class MemoryRecallService:
     def _admit_vector(
         self, plan: ScopePlan, candidates: dict[str, _Candidate],
         discovery: list[_VectorMatch], lexical: list[_VectorMatch],
-        *, shared_nodes: dict[str, Node] | None = None, prompt: _PromptDiscovery | None = None,
+        *, shared_nodes: dict[str, Node] | None = None,
+        fingerprint: Callable[[str], str] | None = None,
+        seed_coverage: dict[str, float | None] | None = None,
     ) -> None:
-        fingerprint = prompt.source_version if prompt is not None else _content_fingerprint
+        fingerprint = fingerprint or _content_fingerprint
         # Keep vector evidence for this selector's lexical tail, including
         # winners below its discovery cutoff, before current-source admission.
         kept = [item for item in discovery if item[2] not in candidates]
@@ -2757,10 +2764,10 @@ class MemoryRecallService:
             # bounded winners, using the version from the scored block.
             if node is None or fingerprint(node.content) != version:
                 continue
-            if prompt is not None:
-                prompt.seed_versions[node.content] = version
             if existing is None:
                 existing = candidates[node_id] = _Candidate(node=node)
+                if seed_coverage is not None:
+                    seed_coverage.setdefault(node.content, None)
             if similarity > existing.vector_score:
                 existing.vector_score = similarity
                 existing.chunk_id = chunk_id
