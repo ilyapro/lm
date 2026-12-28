@@ -4012,21 +4012,20 @@ class MemoryStore:
         return self.update_node(node_id, provenance=provenance, stats=stats)
 
     def soft_delete_node(self, node_id: str, reason: str | None = None) -> Node:
-        existing = self.get_node(node_id)
-        if existing is None:
-            raise KeyError(node_id)
-        now = _utc_now()
         with self.transaction():
-            self._conn.execute(
+            row = self._conn.execute(
                 """
                 UPDATE nodes
                 SET decayed = 1, decay_reason = ?, updated_at = ?
                 WHERE id = ?
+                RETURNING *
                 """,
-                (reason, now, node_id),
-            )
+                (reason, _utc_now(), node_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError(node_id)
             self._delete_derived_embeddings(node_id)
-        return self.get_node(node_id)  # type: ignore[return-value]
+            return _node_from_row(row)
 
     def delete_node(self, node_id: str, reason: str | None = None) -> Node:
         return self.soft_delete_node(node_id, reason)
