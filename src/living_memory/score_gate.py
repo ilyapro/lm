@@ -284,8 +284,11 @@ class QueryRelevance:
         passed = self._passes(result)
         # Extend only the contiguous ranked prefix. A replacement can revisit
         # a reject or supply a different result with the same node id.
-        if (isinstance(self._eligible, set) and self._checked < len(self.ranked)
-                and self.ranked[self._checked] is result):
+        if (
+            isinstance(self._eligible, set)
+            and self._checked < len(self.ranked)
+            and self.ranked[self._checked] is result
+        ):
             if passed:
                 self._eligible.add(result.node.id)
             self._checked += 1
@@ -300,10 +303,10 @@ class QueryRelevance:
             result = self.ranked[index]
             if self._passes(result, _trigger_by_name=by_name):
                 eligible.add(result.node.id)
-        # Edges follow rank order and point strictly towards earlier ranks.
-        for original, corrections in reversed(self._present_edges.items()):
-            if original in eligible:
-                eligible.update(corrections)
+        if edges := self._present_edges:
+            for result in reversed(self.ranked):
+                if result.node.id in eligible:
+                    eligible.update(edges.get(result.node.id, ()))
         self._eligible = frozenset(eligible)
         return self._eligible
 

@@ -25,6 +25,7 @@ from living_memory.retrieval import MemoryRecallService, RecallResult
 from living_memory.score_gate import (
     GATE_FORM_ENV,
     MIN_SCORE_ENV,
+    QueryRelevance,
     REFERENCE_WEIGHTS,
     SCHEMA_TRIGGER_GATE_MIN,
     WITHHELD_BELOW_THRESHOLD,
@@ -523,6 +524,48 @@ def test_withheld_content_reaches_same_session_when_it_becomes_relevant(tmp_path
     assert second["results"][0]["delivery"] == "full"
     assert "NIGHTJAR" in second["results"][0]["content"]
     assert recall("Harbour OMEGA NIGHTJAR")["results"][0]["delivery"] == "session_duplicate"
+
+
+@pytest.mark.parametrize(("form", "checked"), [("drop", 4), ("stub", 3)])
+def test_map_continues_from_the_ranked_cut(monkeypatch, form, checked):
+    from living_memory import retrieval
+
+    monkeypatch.setenv(GATE_FORM_ENV, form)
+    evidence = QueryRelevance(RANKED, threshold=0.3, corrections_by_superseded={})
+    inspected = []
+    passes = evidence._passes
+
+    def observe(result, **kwargs):
+        inspected.append(result.node.id)
+        return passes(result, **kwargs)
+
+    monkeypatch.setattr(evidence, "_passes", observe)
+    monkeypatch.setattr(retrieval, "_Candidate", lambda **kw: pytest.fail("rebuilt candidate"))
+    apply_score_gate(RANKED, 3, relevance=evidence)
+    assert inspected == ids(RANKED[:checked])
+    assert evidence.eligible_ids() == {"a", "b", "d"}
+    assert inspected == ids(RANKED)
+
+
+def test_replacement_does_not_qualify_the_ranked_source_by_id():
+    evidence = QueryRelevance(RANKED, threshold=0.3, corrections_by_superseded={})
+    apply_score_gate(RANKED, 2, relevance=evidence)
+    assert evidence.passes(replace(RANKED[2], lexical_score=1.0))
+    assert evidence.eligible_ids() == {"a", "b", "d"}
+
+
+def test_only_unspecified_edges_use_ranked_correction_ids():
+    ranked = [
+        make_result("new", 0.0),
+        make_result("middle", 0.0, correction_ids=("new",)),
+        make_result("source", 1.0, correction_ids=("middle",)),
+    ]
+    inferred = QueryRelevance(ranked, threshold=0.3)
+    empty = QueryRelevance(ranked, threshold=0.3, corrections_by_superseded={})
+    assert apply_score_gate(ranked, 1, relevance=inferred)[0] == ranked[:1]
+    assert apply_score_gate(ranked, 1, relevance=empty)[0] == ranked[-1:]
+    assert inferred.eligible_ids() == {"new", "middle", "source"}
+    assert empty.eligible_ids() == {"source"}
 
 
 def test_unused_tail_qualification_stays_outside_required_selection(monkeypatch):
