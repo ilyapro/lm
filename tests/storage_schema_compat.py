@@ -23,6 +23,7 @@ RETIRED_RECALL_INDEXES = {
     "idx_recall_events_fingerprint_created",
     "idx_recall_events_session_pending_created",
     "idx_recall_events_requested_scope_pending_created",
+    "idx_recall_events_scope_pending_created",
     "idx_recall_pending_transport",
     "idx_recall_pending_session",
 }
@@ -62,6 +63,8 @@ ADDITIVE_OBJECTS = _ADDITIVE_TABLES | PENDING_RECALL_INDEXES | {
     "idx_recall_events_session_created",
     "idx_recall_events_created",
     "idx_recall_events_id_created",
+    "idx_recall_pending_scope",
+    "idx_recall_feedback_time_scope",
 }
 
 
@@ -186,6 +189,8 @@ def prepare_pre_ledger_schema(db_path: Path) -> dict[str, str]:
             WHERE feedback_applied = 0""")
         conn.execute("""CREATE INDEX idx_recall_events_session_pending_created
             ON recall_events(session_id, feedback_applied, created_at DESC)""")
+        conn.execute("""CREATE INDEX idx_recall_events_scope_pending_created
+            ON recall_events(scope, feedback_applied, created_at DESC)""")
         conn.execute("""CREATE INDEX idx_recall_events_requested_scope_pending_created
             ON recall_events(requested_scope, feedback_applied, created_at DESC)""")
         conn.execute("""CREATE INDEX idx_recall_pending_transport

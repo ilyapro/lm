@@ -150,6 +150,7 @@ _RETIRED_RECALL_EVENT_INDEXES: tuple[str, ...] = (
     "idx_recall_events_fingerprint_created",
     "idx_recall_events_session_pending_created",
     "idx_recall_events_requested_scope_pending_created",
+    "idx_recall_events_scope_pending_created",
     "idx_recall_pending_transport",
     "idx_recall_pending_session",
 )
@@ -170,6 +171,16 @@ _RECALL_EVENT_CANONICAL_INDEXES: tuple[tuple[str, str], ...] = (
     (
         "idx_recall_events_session_created",
         "CREATE INDEX idx_recall_events_session_created ON recall_events(session_id, created_at)",
+    ),
+    # One entry per event: count open events by scope, read closed results by application time.
+    (
+        "idx_recall_pending_scope",
+        "CREATE INDEX idx_recall_pending_scope ON recall_events(scope) WHERE feedback_applied = 0",
+    ),
+    (
+        "idx_recall_feedback_time_scope",
+        "CREATE INDEX idx_recall_feedback_time_scope "
+        "ON recall_events(feedback_applied_at, scope) WHERE feedback_applied = 1",
     ),
     (
         "idx_recall_pending_task_session",
@@ -11994,9 +12005,6 @@ class MemoryStore:
 
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_nodes_id_decayed
                     ON nodes(id, decayed);
-
-                CREATE INDEX IF NOT EXISTS idx_recall_events_scope_pending_created
-                    ON recall_events(scope, feedback_applied, created_at DESC);
 
                 -- The curtail rule's delivery window, keyed the way the map
                 -- itself is keyed: equality on (scope, task_pattern), so

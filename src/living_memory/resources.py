@@ -894,7 +894,9 @@ def _recent_feedback_pressure(
     clauses = ["feedback_applied = 1", "feedback_applied_at >= ?"]
     params: list[Any] = [cutoff]
     if scope is not None:
-        clauses.append("scope = ?")
+        # Keep scope as a filter inside the time range. Otherwise SQLite can
+        # prefer a scope equality probe over the entire history of the scope.
+        clauses.append("+scope = ?")
         params.append(scope)
 
     rows = store.connection.execute(
