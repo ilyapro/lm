@@ -264,11 +264,11 @@ def test_active_node_meta_parity_freshness_transactions_and_recall_preservation(
         assert node0 is not None
         _nodes, event_id = store.record_recall(
             nodes=[node0], query="harbor alpha", scope="project:hot",
+            selection=storage.RecallSelection(receipts=[{"kind": "full"}]),
             results=[{"node_id": node0.id}], event_id_only=True,
         )
         assert isinstance(event_id, str)
         store.attach_recall_map(event_id, {"clusters": [], "pool": 0, "covered": 0, "more": 0})
-        store.record_recall_delivery(event_id, {node0.id: {"kind": "full"}})
         store.record_access(node0.id)
         stats0 = store.get_node_feedback_stats(node0.id)
         assert stats0 is not None

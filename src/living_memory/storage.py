@@ -6623,36 +6623,6 @@ class MemoryStore:
         finally:
             cursor.close()
 
-    def record_recall_delivery(
-        self, event_id: str, deliveries: Mapping[str, Mapping[str, str]],
-        *, event_results: list[dict[str, Any]] | None = None,
-    ) -> None:
-        """Attach explicit delivery evidence to an existing event.
-
-        A supplied selection must still match in full. Changed events keep
-        their current results and any receipts they already carry.
-        """
-        with self.transaction():
-            row = self._conn.execute(
-                "SELECT results FROM recall_events WHERE id = ?", (event_id,)
-            ).fetchone()
-            if row is None:
-                raise KeyError(event_id)
-            if event_results is None:
-                event_results = _json_loads(row["results"], [])
-            elif row["results"] != _json_dumps(event_results):
-                return
-            results = []
-            for result in event_results:
-                receipt = deliveries.get(str(result.get("node_id", "")), {"kind": "omitted"})
-                results.append({**result, "delivery": dict(receipt)})
-            updated = self._conn.execute(
-                "UPDATE recall_events SET results = ? WHERE id = ?",
-                (_json_dumps(results), event_id),
-            )
-            if updated.rowcount == 0:
-                raise KeyError(event_id)
-
     def pending_recall_events(
         self,
         *,

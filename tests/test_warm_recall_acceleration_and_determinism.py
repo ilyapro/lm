@@ -179,11 +179,11 @@ def test_supersedes_index_parity_freshness_transactions_and_readonly(tmp_path: P
         assert node is not None
         _nodes, event_id = store.record_recall(
             nodes=[node], query="harbor", scope="project:accel",
+            selection=storage.RecallSelection(receipts=[{"kind": "full"}]),
             results=[{"node_id": node.id}], event_id_only=True,
         )
         assert isinstance(event_id, str)
         store.attach_recall_map(event_id, {"clusters": [], "pool": 0, "covered": 0, "more": 0})
-        store.record_recall_delivery(event_id, {node.id: {"kind": "full"}})
         store.record_access(node.id)
         stats = store.get_node_feedback_stats(node.id)
         assert stats is not None

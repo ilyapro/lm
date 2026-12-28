@@ -439,15 +439,38 @@ def test_fastmcp_keeps_peer_selection_and_attributes_current_tail(inline_server,
     assert {row[0] for row in _delivery_rows(store, event_id)} == expected
 
 
-def test_explicit_receipt_requires_complete_selection(tmp_path):
-    with MemoryStore(tmp_path / "selection.sqlite3") as store:
-        results = [{"node_id": "same", "score": 1}]
-        event = store.record_recall_event(query="q", scope="global", results=results)
-        receipt = {"same": {"kind": "full"}}
-        store.record_recall_delivery(event.id, receipt, event_results=[{"node_id": "same", "score": 2}])
-        assert store.get_recall_event(event.id).results == results
-        store.record_recall_delivery(event.id, receipt, event_results=results)
-        assert store.get_recall_event(event.id).results == [{**results[0], "delivery": receipt["same"]}]
+def test_fastmcp_keeps_each_events_receipts_for_the_next_recall(tmp_path, monkeypatch):
+    monkeypatch.setenv("LM_RECALL_MAP", "0")
+    monkeypatch.setenv("LM_DELIVERY_SESSION_DEDUP", "1")
+    server = create_mcp_server(tmp_path / "receipts.sqlite3")
+    store = server.memory_store
+    args = {"query": "cobalt routing approval", "depth": 0, "max_results": 2}
+
+    async def scenario():
+        async with Client(server) as client:
+            first = (await client.call_tool("memory_recall", args)).data
+            assert {r["id"]: r["delivery"] for r in first["results"]} == {"A": "full", "B": "full"}
+            event = store.get_recall_event(first["recall_event_id"])
+            only_a = store.record_recall_event(
+                query=event.query, scope=event.scope, ambient_context=event.ambient_context,
+                results=[r for r in event.results if r["node_id"] == "A"],
+            )
+            assert only_a.result_ids == ["A"]
+            assert store.recall_delivery_history(event.transport_session_id) == only_a.results + event.results
+            second = (await client.call_tool("memory_recall", args)).data
+            assert {r["id"]: r["delivery"] for r in second["results"]} == {
+                "A": "session_duplicate", "B": "session_duplicate",
+            }
+            assert store.get_recall_event(event.id).results == event.results
+            assert store.get_recall_event(only_a.id).results == only_a.results
+
+    try:
+        for node_id in ("A", "B"):
+            store.create_node(node_id=node_id, content=f"Cobalt routing approval {node_id}", level="trace")
+        asyncio.run(scenario())
+    finally:
+        server.auto_consolidation.close()
+        store.close()
 
 
 @pytest.mark.parametrize("with_lookup", [False, True])

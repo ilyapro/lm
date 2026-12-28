@@ -1394,18 +1394,15 @@ def test_lookup_column_leaves_the_frozen_ledger_byte_identical(
 
 def test_recall_delivery_history_is_bounded_and_isolated(tmp_path: Path) -> None:
     with MemoryStore(tmp_path / "memory.sqlite3") as store:
-        events = []
-        for index in range(5):
-            event = store.record_recall_event(
+        receipt = {"kind": "full", "content_sha256": "source", "delivered_sha256": "source"}
+        events = [
+            store.record_recall_event(
                 query="alpha", scope="project:alpha",
                 ambient_context={"transport_session_id": "transport-1"},
-                results=[{"node_id": f"NODE-{index}", "score": 0.5}],
+                results=[{"node_id": f"NODE-{index}", "score": 0.5, "delivery": receipt}],
             )
-            store.record_recall_delivery(event.id, {
-                f"NODE-{index}": {"kind": "full", "content_sha256": "source",
-                                  "delivered_sha256": "source"},
-            })
-            events.append(event)
+            for index in range(5)
+        ]
         store.record_recall_event(
             query="other", scope="project:other",
             ambient_context={"transport_session_id": "transport-2"},

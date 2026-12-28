@@ -93,8 +93,9 @@ def test_domain_revisions_survive_feedback_trace_and_maintenance_writes(
         live_a = ids["project:hot:3"]
         live_b = ids["project:hot:4"]
         _ = store._list_recall_graph_edges([live_a], limit=10, plan=plan)
-        ev = store.record_recall_event(
-            query="alpha harbor signal",
+        _, ev = store.record_recall(
+            query="alpha harbor signal", log_access=False,
+            selection=storage.RecallSelection(receipts=[{"kind": "full"}, {"kind": "omitted"}]),
             scope="project:hot",
             requested_scope="project:hot",
             ambient_context={"transport_session_id": "ts-1"},
@@ -104,7 +105,6 @@ def test_domain_revisions_survive_feedback_trace_and_maintenance_writes(
             ],
         )
         store.attach_recall_map(ev.id, {"clusters": [], "pool": 0, "covered": 0, "more": 0})
-        store.record_recall_delivery(ev.id, {live_a: {"kind": "full"}})
         store.record_access(live_a)
         store.record_lookup_event([live_a], transport_session_id="ts-1")
         store.term_document_frequencies(["alpha", "harbor"])
