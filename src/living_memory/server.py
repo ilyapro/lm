@@ -1689,7 +1689,7 @@ def _register_tools(
                     r.node_id: r.node for r in selected
                     if isinstance(r.node, RecallCandidateNode) and r.node_id not in hydrated_nodes
                 }
-                validity = store.get_node_knowledge(candidates, validity_only=True)
+                validity = store.get_node_knowledge(candidates, for_recall=True)
                 for key, node in candidates.items():
                     fields = validity[key]
                     hydrated_nodes[key] = Node(

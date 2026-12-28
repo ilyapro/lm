@@ -3448,16 +3448,28 @@ class MemoryStore:
 
     def get_node_knowledge(
         self, node_ids: Iterable[str], *, context_key: str | None = None,
-        validity_only: bool = False,
+        for_recall: bool = False,
     ) -> dict[str, dict[str, Any]]:
         """Read exact content and stored validity without materializing Nodes.
 
         Ordinary context fields are projected in SQLite. Raw JSON preserves
         null, booleans and large integers. Relation validity and correction-text
         shaping remain the readers' shared work. Recall already has content
-        and identity from the same snapshot.
+        and identity from the same snapshot. Its selected records must still
+        reject malformed sources and vectors before recording consumption.
         """
-        identity = "" if validity_only else "level, content, scope, decayed,"
+        columns = "level, content, scope, decayed,"
+        supersedes = "provenance -> '$.supersedes'"
+        if for_recall:
+            columns = (
+                "CASE WHEN NOT json_valid(source_traces) THEN source_traces END AS invalid_sources,"
+                " CASE WHEN NOT json_valid(embedding) THEN embedding END AS invalid_vector,"
+            )
+            supersedes = (
+                "CASE WHEN json_valid(provenance) AND json_type(provenance) = 'object'"
+                rf" AND NOT instr(provenance, '\u0000') THEN {supersedes}"
+                " ELSE 'R' || provenance END"
+            )
         context_column = ""
         params: tuple[str | None, ...] = ()
         if context_key is not None:
@@ -3474,26 +3486,28 @@ class MemoryStore:
         for chunk in _node_read_batches(node_ids):
             placeholders = ",".join("?" for _ in chunk)
             rows = self._conn.execute(
-                f"SELECT id, {identity} decay_reason, corrections,"
-                r" CASE WHEN json_valid(provenance) AND json_type(provenance) = 'object'"
-                r" AND NOT instr(provenance, '\u0000') THEN provenance -> '$.supersedes'"
-                " ELSE 'R' || provenance END AS supersedes"
+                f"SELECT id, {columns} decay_reason, corrections, {supersedes} AS supersedes"
                 f"{context_column} FROM nodes WHERE id IN ({placeholders}) ORDER BY id",
                 (*params, *chunk),
             ).fetchall()
             for row in rows:
+                if for_recall:
+                    if row["invalid_sources"] is not None:
+                        _json_loads(row["invalid_sources"], [])
+                    if row["invalid_vector"] is not None:
+                        _json_loads(row["invalid_vector"], None)
                 # Preserve explicit null, exact keys and the full reader's
                 # object contract even when SQLite cannot project the field.
                 value = row["supersedes"]
                 if value is not None and value.startswith("R"):
                     provenance = _json_loads(value[1:], {})
                     if isinstance(provenance, dict):
-                        provenance = {k: provenance[k] for k in ("supersedes",) if k in provenance}
+                        provenance = {"supersedes": provenance["supersedes"]} if "supersedes" in provenance else {}
                 else:
                     provenance = {} if value is None else {"supersedes": _json_loads(value, None)}
                 provenance["corrections"] = _json_loads(row["corrections"], [])
                 node = {"id": str(row["id"])}
-                if not validity_only:
+                if not for_recall:
                     node.update(level=row["level"], content=str(row["content"]),
                                 scope=str(row["scope"]), decayed=bool(row["decayed"]))
                 node.update(decay_reason=row["decay_reason"], provenance=provenance)

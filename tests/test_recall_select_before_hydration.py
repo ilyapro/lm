@@ -173,7 +173,7 @@ def test_unique_winners_need_full_nodes_only_for_full_view(
         assert payload["recall_map"]["pool"] == 15
     assert eager_stats[0]["node_calls"] == 1
     assert len(eager_stats[0]["node_ids"]) == 10
-    expected = {"id", "decay_reason", "corrections", "provenance"}
+    expected = {"id", "decay_reason", "corrections", "provenance", "embedding", "source_traces"}
     assert columns == (expected if view == "knowledge" else set())
     assert lazy_stats[0]["node_calls"] == int(view == "full")
     delivered_ids = sorted(entry.get("node", entry)["id"] for entry in payload["results"])
