@@ -896,6 +896,19 @@ def test_scored_paragraph_fits_after_picking_bridge() -> None:
         assert entry["node"]["content"] == expected + omission
 
 
+def test_joining_final_paragraph_requotes_successor_at_exact_budget() -> None:
+    heading = "Evidence: sample\n"
+    label = "- 01SYNTHETICSOURCE0000000001: "
+    lead = "Примечание к проверке статуса."
+    anchor = "- Status checked."
+    content = heading + "---\n" + label + lead + "\n \t\n" + anchor
+    joined = heading + label + lead + "\n \t\n> " + anchor
+    partial = heading + label + anchor + "\n[Context omitted]"
+
+    for limit, expected in [(len(joined) - 1, partial), (len(joined), joined)]:
+        assert delivery._relevant_excerpt(content, limit, "status checked") == expected
+
+
 def test_query_finds_relevant_passage_inside_one_long_record() -> None:
     source = "01M" + "7" * 23
     content = (

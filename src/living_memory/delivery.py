@@ -667,64 +667,74 @@ def _relevant_excerpt(
                     adjacent_groups.append(paragraphs[adjacent])
     adjacent_indices = {index for index in range(len(units)) if paragraphs[index] in adjacent_groups}
 
-    # Keep the original separators for consecutive units of the same record.
-    gaps = [
-        content[spans[i - 1][1]:spans[i][0]] if i and units[i - 1][2] == unit[2] else ""
-        for i, unit in enumerate(units)
-    ]
+    # Give each run a leading newline, replacing the first with the header.
+    header = heading + "\n" if heading else ""
+    picked: dict[int, tuple[str, str]] = {}
+    size = len(header) - 1
+    missing = len(adjacent_indices)
+    notice = ""
 
-    def excerpt_parts(selected: set[int]) -> list[str]:
-        parts = [heading, "\n"] if heading else []
-        previous = None
-        for index in sorted(selected):
-            prefix, passage, record = units[index]
-            if previous is not None:
-                if previous + 1 == index and units[previous][2] == record:
-                    prefix = gaps[index]
-                else:
-                    parts.append("\n")
-            # Quote embedded list lines even when adjoining passages are joined.
+    def include(indices: set[int]) -> bool:
+        nonlocal size, missing, notice
+        added = {i for i in indices if i not in picked}
+        if not added:
+            return True
+
+        remaining = missing - len(added & adjacent_indices)
+        marker = ""
+        if len(picked) + len(added) < len(units):
+            marker = "\n[Incomplete source context]" if remaining else "\n[Context omitted]"
+
+        limit = budget - len(marker)
+
+        # Joining runs can replace a successor's label with a shorter gap.
+        # Remove every such contribution before testing the growing candidate.
+        successors = {i + 1 for i in added if i + 1 in picked}
+        candidate = size
+        for i in successors:
+            separator, text = picked[i]
+            candidate -= len(separator) + len(text)
+        replacements = {}
+        for i in added | successors:
+            prefix, passage, record = units[i]
+            separator = "\n"
+            if (i - 1 in picked or i - 1 in added) and units[i - 1][2] == record:
+                separator = ""
+                prefix = content[spans[i - 1][1]:spans[i][0]]
+            # Quote embedded list lines, including across the original gap.
             if heading:
-                parts.append((prefix + passage).replace("\n- ", "\n> - "))
+                passage = (prefix + passage).replace("\n- ", "\n> - ")
             else:
-                parts.extend((prefix, passage))
-            previous = index
-        # Keep the omission marker last, including when the excerpt is complete.
-        notice = ""
-        if len(selected) < len(units):
-            notice = ("\n[Incomplete source context]" if adjacent_indices - selected
-                      else "\n[Context omitted]")
-        parts.append(notice)
+                separator += prefix
+            candidate += len(separator) + len(passage)
+            if picked and candidate > limit:
+                return False
+            replacements[i] = separator, passage
+
+        # Keep the mandatory source even when it needs truncation.
+        picked.update(replacements)
+        size, missing, notice = candidate, remaining, marker
+        return size <= limit
+
+    def excerpt_parts() -> list[str]:
+        parts = [part for i in sorted(picked) for part in picked[i]]
+        parts[0] = header
         return parts
 
-    picked = required.copy()
-    parts = excerpt_parts(picked)
-    if sum(map(len, parts)) > budget:
+    if not include(required):
         # Only the beginning of the mandatory source can enter the truncated result.
         notice = "\n[Incomplete passage]"
-        label_chars = len(heading) + (1 if heading else 0) + len(units[min(picked)][0])
+        label_chars = len(header) + len(units[min(picked)][0])
         if budget <= label_chars + len(notice) + len(ELLIPSIS):
             notice = ""
         remaining = max(0, budget - len(notice) - len(ELLIPSIS))
-        parts.pop()
         prefix_parts = []
-        for part in parts:
+        for part in excerpt_parts():
             if not remaining:
                 break
             prefix_parts.append(part[:remaining])
             remaining -= len(prefix_parts[-1])
         return _truncate_at_boundary("".join(prefix_parts), budget - len(notice)) + notice
-
-    def include(indices: set[int]) -> bool:
-        nonlocal parts
-        if indices <= picked:
-            return True
-        candidate = excerpt_parts(picked | indices)
-        if sum(map(len, candidate)) > budget:
-            return False
-        picked.update(indices)
-        parts = candidate
-        return True
 
     # Prefer complete enclosing paragraphs, then immediate source neighbours.
     # Every addition is tested together with the mandatory source and labels.
@@ -752,7 +762,7 @@ def _relevant_excerpt(
             )):
                 include(indices)
     if len(picked) == len(units):
-        return "".join(parts)
+        return "".join(excerpt_parts()) + notice
     paragraph_members: dict[tuple[int, int], set[int]] = {}
     for index, paragraph in enumerate(paragraphs):
         paragraph_members.setdefault(paragraph, set()).add(index)
@@ -766,7 +776,7 @@ def _relevant_excerpt(
             rejected.clear()
         else:
             rejected.add(paragraph)
-    return "".join(parts)
+    return "".join(excerpt_parts()) + notice
 
 
 def _bearer_budget(
