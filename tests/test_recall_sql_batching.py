@@ -22,7 +22,6 @@ from living_memory.scope import resolve_scope
 from living_memory.server import create_mcp_server
 from living_memory.storage import (
     RECALL_DELIVERY_HISTORY_TABLE,
-    RECALL_HISTORY_RESULT_TABLE,
     MemoryStore,
     _scope_family,
     _weights_from_row,
@@ -478,7 +477,6 @@ def test_mcp_memory_recall_reduces_all_three_sql_hotspots_preserving_payload(
             counts = _count_sql(store)
             responses = {}
             async with Client(server) as client:
-                # Transport matching requires a strictly later recall in both arms.
                 for second, view in enumerate(("knowledge", "full"), start=1):
                     now = f"2026-01-01T00:00:0{second}Z"
                     resp = await client.call_tool(
@@ -512,17 +510,11 @@ def test_mcp_memory_recall_reduces_all_three_sql_hotspots_preserving_payload(
                     "SELECT scope, requested_scope, resolved_scopes, query, results, recall_map FROM recall_events ORDER BY rowid"
                 )
             ]
-            history_results = [
-                (row["node_id"],)
-                for row in store.connection.execute(
-                    f"SELECT node_id FROM {RECALL_HISTORY_RESULT_TABLE} ORDER BY recall_event_id, node_id"
-                )
-            ]
             deliveries = [
-                (row["node_id"], row["scope"], row["task"], row["transport_matched"])
+                (row["node_id"], row["scope"], row["task"], row["lookup_consumed"])
                 for row in store.connection.execute(
                     f"""
-                    SELECT d.node_id, d.scope, d.task, d.transport_matched
+                    SELECT d.node_id, d.scope, d.task, d.lookup_consumed
                     FROM {RECALL_DELIVERY_HISTORY_TABLE} d
                     JOIN recall_events e ON e.id = d.delivery_event_id
                     ORDER BY e.rowid, d.node_id
@@ -533,7 +525,6 @@ def test_mcp_memory_recall_reduces_all_three_sql_hotspots_preserving_payload(
                 "responses": responses,
                 "counts": counts,
                 "events": events,
-                "history_results": history_results,
                 "deliveries": deliveries,
             }
         finally:
@@ -545,7 +536,6 @@ def test_mcp_memory_recall_reduces_all_three_sql_hotspots_preserving_payload(
 
     assert batched["responses"] == oracle["responses"]
     assert batched["events"] == oracle["events"]
-    assert len(batched["history_results"]) == len(oracle["history_results"]) > 0
     assert batched["deliveries"] == oracle["deliveries"]
 
     # 2 recall calls ("knowledge" + "full"):

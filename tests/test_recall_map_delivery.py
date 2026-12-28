@@ -444,9 +444,9 @@ def test_a_lookup_of_a_delivered_medoid_is_the_only_outcome_that_moves(
     # Delivered into a database that has never seen a lookup: unknown, not
     # absent. Nothing about this delivery is a verdict yet.
     assert ledger() == {
-        "transport_matched": 0,
-        "transport_consumed": 0,
-        "fallback_consumed": 0,
+        "transport_matched": None,
+        "transport_consumed": None,
+        "fallback_consumed": None,
         "lookup_consumed": None,
     }
 
@@ -454,9 +454,9 @@ def test_a_lookup_of_a_delivered_medoid_is_the_only_outcome_that_moves(
     assert mcp.tools["memory_lookup"](node_id=medoid_id)["count"] == 1
 
     assert ledger() == {
-        "transport_matched": 0,
-        "transport_consumed": 0,
-        "fallback_consumed": 0,
+        "transport_matched": None,
+        "transport_consumed": None,
+        "fallback_consumed": None,
         "lookup_consumed": 1,
     }
 

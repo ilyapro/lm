@@ -34,15 +34,10 @@ def _trace_history_sql(store: MemoryStore) -> Counter[str]:
             and "recall_event_id = '" in norm
         ):
             counts["select_history_event_by_id"] += 1
-        elif (
-            f"UPDATE {RECALL_DELIVERY_HISTORY_TABLE} SET transport_matched =" in norm
-            and "fallback_consumed =" in norm
-        ):
+        elif norm.startswith(f"UPDATE {RECALL_DELIVERY_HISTORY_TABLE} "):
             counts["update_delivery_outcomes"] += 1
-        elif (
-            f"DELETE FROM {RECALL_HISTORY_RESULT_TABLE} WHERE recall_event_id =" in norm
-        ):
-            counts["delete_history_results"] += 1
+        elif RECALL_HISTORY_RESULT_TABLE in norm.split():
+            counts["result_table_access"] += 1
         elif (
             f"DELETE FROM {RECALL_DELIVERY_HISTORY_TABLE} WHERE delivery_event_id =" in norm
         ):
@@ -68,9 +63,7 @@ def _delivery_rows(store: MemoryStore, event_id: str | None = None) -> list[tupl
         for row in store.connection.execute(
             f"""
             SELECT node_id, delivered_at, outcome_end,
-                   transport_session_id, scope, task,
-                   transport_matched, transport_consumed,
-                   fallback_consumed, lookup_consumed
+                   transport_session_id, scope, task, lookup_consumed
             FROM {RECALL_DELIVERY_HISTORY_TABLE}
             {where}
             ORDER BY delivered_at, node_id
@@ -98,16 +91,16 @@ def test_fresh_recall_inlines_delivery_outcomes_without_reread_update_or_empty_d
 
         assert counts["select_history_event_by_id"] == 0
         assert counts["update_delivery_outcomes"] == 0
-        assert counts["delete_history_results"] == 0
+        assert counts["result_table_access"] == 0
         assert counts["delete_delivery_history"] == 0
         assert counts["insert_delivery_history"] == 3
         assert _delivery_rows(store, ev1) == [
-            ("N-A", "2026-06-01T00:00:00.000000Z", "2026-06-02T00:00:00.000000Z", "T1", "project:inline", "task-1", 0, 0, 0, None),
-            ("N-B", "2026-06-01T00:00:00.000000Z", "2026-06-02T00:00:00.000000Z", "T1", "project:inline", "task-1", 0, 0, 0, None),
-            ("N-C", "2026-06-01T00:00:00.000000Z", "2026-06-02T00:00:00.000000Z", "T1", "project:inline", "task-1", 0, 0, 0, None),
+            ("N-A", "2026-06-01T00:00:00.000000Z", "2026-06-02T00:00:00.000000Z", "T1", "project:inline", "task-1", None),
+            ("N-B", "2026-06-01T00:00:00.000000Z", "2026-06-02T00:00:00.000000Z", "T1", "project:inline", "task-1", None),
+            ("N-C", "2026-06-01T00:00:00.000000Z", "2026-06-02T00:00:00.000000Z", "T1", "project:inline", "task-1", None),
         ]
 
-        # Fresh recall with inline recall_map and same transport consumes N-A on ev1.
+        # Repeating N-A leaves the first delivery untouched.
         monkeypatch.setattr(storage_mod, "_utc_now", lambda: "2026-06-01T01:00:00.000000Z")
         counts = _trace_history_sql(store)
         _, ev2 = store.record_recall(
@@ -123,18 +116,18 @@ def test_fresh_recall_inlines_delivery_outcomes_without_reread_update_or_empty_d
 
         assert counts["select_history_event_by_id"] == 0
         assert counts["update_delivery_outcomes"] == 0
-        assert counts["delete_history_results"] == 0
+        assert counts["result_table_access"] == 0
         assert counts["delete_delivery_history"] == 0
         assert counts["insert_delivery_history"] == 3
         assert _delivery_rows(store, ev1) == [
-            ("N-A", "2026-06-01T00:00:00.000000Z", "2026-06-02T00:00:00.000000Z", "T1", "project:inline", "task-1", 1, 1, 1, None),
-            ("N-B", "2026-06-01T00:00:00.000000Z", "2026-06-02T00:00:00.000000Z", "T1", "project:inline", "task-1", 1, 0, 0, None),
-            ("N-C", "2026-06-01T00:00:00.000000Z", "2026-06-02T00:00:00.000000Z", "T1", "project:inline", "task-1", 1, 0, 0, None),
+            ("N-A", "2026-06-01T00:00:00.000000Z", "2026-06-02T00:00:00.000000Z", "T1", "project:inline", "task-1", None),
+            ("N-B", "2026-06-01T00:00:00.000000Z", "2026-06-02T00:00:00.000000Z", "T1", "project:inline", "task-1", None),
+            ("N-C", "2026-06-01T00:00:00.000000Z", "2026-06-02T00:00:00.000000Z", "T1", "project:inline", "task-1", None),
         ]
         assert _delivery_rows(store, ev2) == [
-            ("N-A", "2026-06-01T01:00:00.000000Z", "2026-06-02T01:00:00.000000Z", "T1", "project:inline", "task-1", 0, 0, 0, None),
-            ("N-D", "2026-06-01T01:00:00.000000Z", "2026-06-02T01:00:00.000000Z", "T1", "project:inline", "task-1", 0, 0, 0, None),
-            ("N-MAP", "2026-06-01T01:00:00.000000Z", "2026-06-02T01:00:00.000000Z", "T1", "project:inline", "task-1", 0, 0, 0, None),
+            ("N-A", "2026-06-01T01:00:00.000000Z", "2026-06-02T01:00:00.000000Z", "T1", "project:inline", "task-1", None),
+            ("N-D", "2026-06-01T01:00:00.000000Z", "2026-06-02T01:00:00.000000Z", "T1", "project:inline", "task-1", None),
+            ("N-MAP", "2026-06-01T01:00:00.000000Z", "2026-06-02T01:00:00.000000Z", "T1", "project:inline", "task-1", None),
         ]
 
         # Once a lookup exists, new observable deliveries start with lookup_consumed = 0.
@@ -153,11 +146,11 @@ def test_fresh_recall_inlines_delivery_outcomes_without_reread_update_or_empty_d
 
         assert counts["select_history_event_by_id"] == 0
         assert counts["update_delivery_outcomes"] == 0
-        assert counts["delete_history_results"] == 0
+        assert counts["result_table_access"] == 0
         assert counts["delete_delivery_history"] == 0
         assert counts["insert_delivery_history"] == 1
         assert _delivery_rows(store, ev3) == [
-            ("N-E", "2026-06-01T03:00:00.000000Z", "2026-06-02T03:00:00.000000Z", "T2", "project:inline", "task-2", 0, 0, 0, 0),
+            ("N-E", "2026-06-01T03:00:00.000000Z", "2026-06-02T03:00:00.000000Z", "T2", "project:inline", "task-2", 0),
         ]
 
 
@@ -193,7 +186,7 @@ def test_late_attach_recall_map_reads_event_once_and_inlines_outcomes(
             event_id_only=True,
         )
 
-        # Late attach on event with existing deliveries deletes once, reads event once, 0 updates.
+        # Extending a tail preserves its existing delivery.
         counts = _trace_history_sql(store)
         store.attach_recall_map(
             ev_tail,
@@ -203,12 +196,12 @@ def test_late_attach_recall_map_reads_event_once_and_inlines_outcomes(
 
         assert counts["select_history_event_by_id"] == 1
         assert counts["update_delivery_outcomes"] == 0
-        assert counts["delete_delivery_history"] == 1
-        assert counts["insert_delivery_history"] == 3
+        assert counts["delete_delivery_history"] == 0
+        assert counts["insert_delivery_history"] == 2
         assert _delivery_rows(store, ev_tail) == [
-            ("N-A", "2026-06-01T00:00:00.000000Z", "2026-06-02T00:00:00.000000Z", "T1", "project:inline", "task-1", 1, 0, 0, None),
-            ("N-MEDOID", "2026-06-01T00:00:00.000000Z", "2026-06-02T00:00:00.000000Z", "T1", "project:inline", "task-1", 1, 1, 1, None),
-            ("N-MISS", "2026-06-01T00:00:00.000000Z", "2026-06-02T00:00:00.000000Z", "T1", "project:inline", "task-1", 1, 0, 0, None),
+            ("N-A", "2026-06-01T00:00:00.000000Z", "2026-06-02T00:00:00.000000Z", "T1", "project:inline", "task-1", None),
+            ("N-MEDOID", "2026-06-01T00:00:00.000000Z", "2026-06-02T00:00:00.000000Z", "T1", "project:inline", "task-1", None),
+            ("N-MISS", "2026-06-01T00:00:00.000000Z", "2026-06-02T00:00:00.000000Z", "T1", "project:inline", "task-1", None),
         ]
 
         # Late attach on head-only recall (0 existing deliveries) skips DELETE too.
@@ -224,7 +217,7 @@ def test_late_attach_recall_map_reads_event_once_and_inlines_outcomes(
         assert counts["delete_delivery_history"] == 0
         assert counts["insert_delivery_history"] == 1
         assert _delivery_rows(store, ev_head) == [
-            ("N-MEDOID", "2026-06-01T00:10:00.000000Z", "2026-06-02T00:10:00.000000Z", "T1", "project:inline", "task-1", 1, 1, 1, None),
+            ("N-MEDOID", "2026-06-01T00:10:00.000000Z", "2026-06-02T00:10:00.000000Z", "T1", "project:inline", "task-1", None),
         ]
 
         # Clearing the map on head-only recall removes the previously inserted delivery row.
@@ -271,13 +264,13 @@ def test_on_conflict_out_of_order_backfill_and_rebuild(
 
         assert counts["select_history_event_by_id"] == 0
         assert counts["update_delivery_outcomes"] == 0
-        assert counts["delete_history_results"] == 0
+        assert counts["result_table_access"] == 0
         assert counts["delete_delivery_history"] == 0
         assert counts["insert_delivery_history"] == 3
         assert _delivery_rows(store, ev_early) == [
-            ("N-CONSUMED", "2026-06-05T01:00:00.000000Z", "2026-06-06T01:00:00.000000Z", "T1", "project:inline", "task-1", 1, 1, 1, 0),
-            ("N-LOOKED", "2026-06-05T01:00:00.000000Z", "2026-06-06T01:00:00.000000Z", "T1", "project:inline", "task-1", 1, 0, 0, 1),
-            ("N-NEITHER", "2026-06-05T01:00:00.000000Z", "2026-06-06T01:00:00.000000Z", "T1", "project:inline", "task-1", 1, 0, 0, 0),
+            ("N-CONSUMED", "2026-06-05T01:00:00.000000Z", "2026-06-06T01:00:00.000000Z", "T1", "project:inline", "task-1", 0),
+            ("N-LOOKED", "2026-06-05T01:00:00.000000Z", "2026-06-06T01:00:00.000000Z", "T1", "project:inline", "task-1", 1),
+            ("N-NEITHER", "2026-06-05T01:00:00.000000Z", "2026-06-06T01:00:00.000000Z", "T1", "project:inline", "task-1", 0),
         ]
 
         # Window closed entirely before first lookup (2026-06-01..02 < 2026-06-05) stays NULL.
@@ -291,10 +284,10 @@ def test_on_conflict_out_of_order_backfill_and_rebuild(
             event_id_only=True,
         )
         assert _delivery_rows(store, ev_old) == [
-            ("N-OLD", "2026-06-01T00:00:00.000000Z", "2026-06-02T00:00:00.000000Z", "T-OLD", "project:inline", "task-old", 0, 0, 0, None),
+            ("N-OLD", "2026-06-01T00:00:00.000000Z", "2026-06-02T00:00:00.000000Z", "T-OLD", "project:inline", "task-old", None),
         ]
 
-        # ON CONFLICT overwrite on ev_early updates event row, replaces result/delivery rows,
+        # ON CONFLICT overwrite on ev_early updates event row, reconciles deliveries,
         # skips redundant event rereads and outcome UPDATEs.
         counts = _trace_history_sql(store)
         with store.transaction():
@@ -311,27 +304,17 @@ def test_on_conflict_out_of_order_backfill_and_rebuild(
 
         assert counts["select_history_event_by_id"] == 0
         assert counts["update_delivery_outcomes"] == 0
-        assert counts["delete_history_results"] == 1
+        assert counts["result_table_access"] == 0
         assert counts["delete_delivery_history"] == 1
         assert counts["insert_delivery_history"] == 3
         assert _delivery_rows(store, ev_early) == [
-            ("N-CONSUMED", "2026-06-05T01:30:00.000000Z", "2026-06-06T01:30:00.000000Z", "T1", "project:inline", "task-1", 1, 1, 1, 0),
-            ("N-LOOKED", "2026-06-05T01:30:00.000000Z", "2026-06-06T01:30:00.000000Z", "T1", "project:inline", "task-1", 1, 0, 0, 1),
-            ("N-NEW", "2026-06-05T01:30:00.000000Z", "2026-06-06T01:30:00.000000Z", "T1", "project:inline", "task-1", 1, 0, 0, 0),
+            ("N-CONSUMED", "2026-06-05T01:30:00.000000Z", "2026-06-06T01:30:00.000000Z", "T1", "project:inline", "task-1", 0),
+            ("N-LOOKED", "2026-06-05T01:30:00.000000Z", "2026-06-06T01:30:00.000000Z", "T1", "project:inline", "task-1", 1),
+            ("N-NEW", "2026-06-05T01:30:00.000000Z", "2026-06-06T01:30:00.000000Z", "T1", "project:inline", "task-1", 0),
         ]
-        result_nodes = [
-            row[0]
-            for row in store.connection.execute(
-                f"SELECT node_id FROM {RECALL_HISTORY_RESULT_TABLE} WHERE recall_event_id = ? ORDER BY node_id",
-                (ev_early,),
-            )
-        ]
-        assert result_nodes == ["HEAD-0", "HEAD-1", "HEAD-2", "N-CONSUMED", "N-NEW"]
-
         # Full rebuild from recall_events performs 0 event rereads, 0 outcome UPDATEs, 0 per-event DELETEs.
         for table in (
             RECALL_DELIVERY_HISTORY_TABLE,
-            RECALL_HISTORY_RESULT_TABLE,
             RECALL_HISTORY_EVENT_TABLE,
             RECALL_DELIVERY_HISTORY_STATE_TABLE,
         ):
@@ -345,18 +328,18 @@ def test_on_conflict_out_of_order_backfill_and_rebuild(
 
         assert counts["select_history_event_by_id"] == 0
         assert counts["update_delivery_outcomes"] == 0
-        assert counts["delete_history_results"] == 0
+        assert counts["result_table_access"] == 0
         assert counts["delete_delivery_history"] == 0
         assert _delivery_rows(store, ev_old) == [
-            ("N-OLD", "2026-06-01T00:00:00.000000Z", "2026-06-02T00:00:00.000000Z", "T-OLD", "project:inline", "task-old", 0, 0, 0, None),
+            ("N-OLD", "2026-06-01T00:00:00.000000Z", "2026-06-02T00:00:00.000000Z", "T-OLD", "project:inline", "task-old", None),
         ]
         assert _delivery_rows(store, ev_early) == [
-            ("N-CONSUMED", "2026-06-05T01:00:00.000000Z", "2026-06-06T01:00:00.000000Z", "T1", "project:inline", "task-1", 1, 1, 1, 0),
-            ("N-LOOKED", "2026-06-05T01:00:00.000000Z", "2026-06-06T01:00:00.000000Z", "T1", "project:inline", "task-1", 1, 0, 0, 1),
-            ("N-NEITHER", "2026-06-05T01:00:00.000000Z", "2026-06-06T01:00:00.000000Z", "T1", "project:inline", "task-1", 1, 0, 0, 0),
+            ("N-CONSUMED", "2026-06-05T01:00:00.000000Z", "2026-06-06T01:00:00.000000Z", "T1", "project:inline", "task-1", 0),
+            ("N-LOOKED", "2026-06-05T01:00:00.000000Z", "2026-06-06T01:00:00.000000Z", "T1", "project:inline", "task-1", 1),
+            ("N-NEITHER", "2026-06-05T01:00:00.000000Z", "2026-06-06T01:00:00.000000Z", "T1", "project:inline", "task-1", 0),
         ]
         assert _delivery_rows(store, ev_later) == [
-            ("N-CONSUMED", "2026-06-05T02:00:00.000000Z", "2026-06-06T02:00:00.000000Z", "T1", "project:inline", "task-1", 0, 0, 0, 0),
+            ("N-CONSUMED", "2026-06-05T02:00:00.000000Z", "2026-06-06T02:00:00.000000Z", "T1", "project:inline", "task-1", 0),
         ]
 
 
@@ -510,7 +493,7 @@ def test_fastmcp_memory_recall_eliminates_rereads_and_outcome_updates(
     assert all(r["count"] == limit for r in responses)
     assert counts["select_history_event_by_id"] == len(responses)
     assert counts["update_delivery_outcomes"] == 0
-    assert counts["delete_history_results"] == 0
+    assert counts["result_table_access"] == 0
     assert counts["insert_delivery_history"] > 0
     for response in responses:
         expected = {item["id"] for item in response["results"][3:]}
