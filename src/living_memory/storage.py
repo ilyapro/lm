@@ -1880,7 +1880,9 @@ def _collect_schema_dedup_rows(
 
 
 def _tied_incoming_frontier(
-    node_id: str, edges: Sequence[RecallGraphEdge], frontier: set[str],
+    node_id: str,
+    edges: Sequence[tuple[str, str, object, float, str, *tuple[object, ...]]],
+    frontier: set[str] | frozenset[str],
 ) -> tuple[tuple[str, bool], ...]:
     """Return ``(src, src in frontier)`` for incoming edges in any ``(weight, created_at)`` tie."""
     n = len(edges)
