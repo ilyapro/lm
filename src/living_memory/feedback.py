@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -1162,12 +1162,18 @@ def _lookup_instant(value: str | datetime | Any) -> datetime | None:
     return parsed.replace(microsecond=0)
 
 
+def _query_key(query: str, scope: str) -> tuple[str, str]:
+    scope = normalize_scope(scope)
+    return scope, recall_fingerprint(query, scope)
+
+
 def _feedback_queries(
     store: MemoryStore, *, used: Sequence[Any] | None, irrelevant: Sequence[Any] | None,
     transport_session_id: str | None, occurred_at: str | datetime | None,
     lookup_ids: Sequence[str] | None, trace_content: str | None,
     trace_context: Mapping[str, Any] | None,
     context: Mapping[str, Any] | None,
+    prepared: Container[tuple[str, str]] = (),
 ) -> dict[tuple[str, str], str]:
     """Read possible anchor inputs; never reserve events, claims or targets."""
     queries: dict[tuple[str, str], str] = {}
@@ -1175,8 +1181,7 @@ def _feedback_queries(
     def add(query: str, scope: str, *, negative: bool = False) -> None:
         query = query.strip() if negative else query
         if query.strip():
-            scope = normalize_scope(scope)
-            queries.setdefault((scope, recall_fingerprint(query, scope)), query)
+            queries.setdefault(_query_key(query, scope), query)
 
     if ((_lookup_credit_policy() != "off" and lookup_ids is not None)
             or (_explicit_feedback_policy() == "credit" and has_explicit_marks(used, irrelevant))):
@@ -1198,21 +1203,26 @@ def _feedback_queries(
     if trace_content is not None and _recall_credit_policy() != "all":
         context = dict(trace_context or {})
         scope = normalize_scope(str(context.get("scope") or store.config.default_scope))
-        events = [
-            event for event in store.pending_recall_query_inputs(
-                scope=scope, context=context, limit=_DEFAULT_PENDING_RECALL_LIMIT,
-            )
-            if not store.has_query_anchor(event.scope, recall_fingerprint(event.query, event.scope))
-        ]
-        sources = store.get_node_contents(node_id for event in events for node_id in event.result_ids)
-        observed_grounding = _ObservedGrounding(trace_content, (event.result_ids for event in events))
-        for event_index, event in enumerate(events):
+        events = []
+        for event in store.pending_recall_query_inputs(
+            scope=scope, context=context, limit=_DEFAULT_PENDING_RECALL_LIMIT,
+        ):
+            if not event.result_ids or not event.query.strip():
+                continue
+            key = _query_key(event.query, event.scope)
+            if key not in prepared and key not in queries and not store.has_query_anchor(*key):
+                events.append((key, event))
+        if not events:
+            return queries
+        sources = store.get_node_contents(node_id for _, event in events for node_id in event.result_ids)
+        observed_grounding = _ObservedGrounding(trace_content, (event.result_ids for _, event in events))
+        for event_index, (key, event) in enumerate(events):
             verdicts = observed_grounding.ground(
                 event_index, {node_id: sources[node_id].content for node_id in event.result_ids
                               if node_id in sources},
             )
             if any(verdict.grounded for verdict in verdicts.values()):
-                add(event.query, event.scope)
+                queries.setdefault(key, event.query)
     return queries
 
 
@@ -1228,9 +1238,9 @@ def prepared_feedback(
 ) -> Iterator[Mapping[tuple[str, str], Sequence[float]]]:
     """Enter authoritative feedback work with current inputs already prepared.
 
-    Only operation-owned query vectors cross the unlocked boundary. Every pass reads
-    current delivery, grounding and claim eligibility; callers resolve them
-    again while holding the yielded guard and their required transaction.
+    Only operation-owned query vectors cross the unlocked boundary. Each pass
+    reads current candidates and grounds only unresolved implicit queries.
+    Callers resolve eligibility and credit in their required transaction.
     Existing anchors need no inference. One further preparation handles new
     inputs or an anchor removed during encoding. Continued churn fails before
     authoritative feedback work, leaving claims and closure for a caller retry.
@@ -1247,8 +1257,9 @@ def prepared_feedback(
                 store, used=used, irrelevant=irrelevant, transport_session_id=transport_session_id,
                 occurred_at=occurred_at, lookup_ids=lookup_ids,
                 trace_content=trace_content, trace_context=trace_context,
-                context=context,
+                context=context, prepared=vectors,
             )
+            # An independent writer can create an anchor during grounding.
             missing = {key: query for key, query in queries.items()
                        if key not in vectors and not store.has_query_anchor(*key)}
             if not missing:
@@ -1332,11 +1343,7 @@ def _apply_query_feedback(
             event.query if targets or confirmed else event.query.strip()
             for event, targets, confirmed, _irrelevant in items
         ]
-        keys: list[tuple[str, str]] = []
-        for (event, *_), query in zip(items, queries, strict=True):
-            scope = normalize_scope(event.scope)
-            key = (scope, recall_fingerprint(query, scope))
-            keys.append(key)
+        keys = [_query_key(query, event.scope) for (event, *_), query in zip(items, queries, strict=True)]
         missing: dict[tuple[str, str], str] = {}
         if preparation is None:
             for key, query in zip(keys, queries, strict=True):
