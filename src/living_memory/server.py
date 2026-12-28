@@ -1664,7 +1664,6 @@ def _register_tools(
         ) -> tuple[dict[str, Any], list[RecallResult]]:
             delivery_history = DeliveryHistory()
             correction_refs: dict[str, list[str]] = {}
-
             hydrated_nodes: dict[str, Node] = {}
 
             def resolve_nodes(nodes: Sequence[Any]) -> list[Node]:
@@ -1723,7 +1722,9 @@ def _register_tools(
                     resolve_nodes=resolve_nodes,
                 )
                 if hydrated_nodes:
-                    selected, residual = resolved(selected), resolved(residual)
+                    if view == "full":
+                        selected = resolved(selected)
+                    residual = resolved(residual)
                 correction_refs = correction_references(
                     store, {result.node_id: result.correction_ids for result in selected}, relevance.plan,
                 )

@@ -3476,25 +3476,27 @@ class MemoryStore:
             rows = self._conn.execute(
                 f"SELECT id, {identity} decay_reason, corrections,"
                 r" CASE WHEN instr(provenance, '\u0000') OR NOT json_valid(provenance)"
-                " THEN provenance END AS raw_provenance,"
-                " CASE WHEN json_valid(provenance) THEN provenance -> '$.supersedes' END AS supersedes"
+                " THEN 'R' || provenance ELSE provenance -> '$.supersedes' END AS supersedes"
                 f"{context_column} FROM nodes WHERE id IN ({placeholders}) ORDER BY id",
                 (*params, *chunk),
             ).fetchall()
             for row in rows:
                 provenance = {"corrections": _json_loads(row["corrections"], [])}
-                if row["raw_provenance"] is not None:
-                    raw = _json_loads(row["raw_provenance"], {})
-                    if "supersedes" in raw:
-                        provenance["supersedes"] = raw["supersedes"]
-                elif row["supersedes"] is not None:
-                    provenance["supersedes"] = _json_loads(row["supersedes"], None)
-                node = {
-                    "id": str(row["id"]), "decay_reason": row["decay_reason"], "provenance": provenance,
-                }
+                # Keep explicit JSON null distinct from a missing key. As in map
+                # projections, decode the raw object for possible NUL aliases.
+                value = row["supersedes"]
+                if value is not None:
+                    if value.startswith("R"):
+                        raw = _json_loads(value[1:], {})
+                        if "supersedes" in raw:
+                            provenance["supersedes"] = raw["supersedes"]
+                    else:
+                        provenance["supersedes"] = _json_loads(value, None)
+                node = {"id": str(row["id"])}
                 if not validity_only:
                     node.update(level=row["level"], content=str(row["content"]),
                                 scope=str(row["scope"]), decayed=bool(row["decayed"]))
+                node.update(decay_reason=row["decay_reason"], provenance=provenance)
                 if context_key is not None and row["nul_context"] is not None:
                     context = _json_loads(row["nul_context"], {})
                     node["context"] = {context_key: context[context_key]} if context_key in context else {}
