@@ -550,7 +550,7 @@ def test_density_batches_distant_repeats_and_checks_exact_text(
                                   timestamp, created_at, updated_at)
                 VALUES (?, 'trace', ?, ?, 'project:alpha', '2025-01-01', '', '')
                 """,
-                ((str(i), text, str(i // len(texts))) for i, text in enumerate(texts * 6)),
+                ((str(i), text, str(i // len(texts))) for i, text in enumerate(texts * 12)),
             )
         store.connection.execute("PRAGMA query_only = ON")
         for scope in (None, "project:alpha"):
@@ -558,6 +558,7 @@ def test_density_batches_distant_repeats_and_checks_exact_text(
             assert memory_health(store, scope=scope) == expected
             assert duplicate_density(store, scope=scope) == expected["dedup"]
             queries = _nodes_queries(store, lambda: duplicate_density(store, scope=scope))
+            # Further cycles through the same texts must stop rereading them.
             assert len(queries) < 20
 
 
@@ -565,10 +566,12 @@ def test_density_batches_distant_repeats_and_checks_exact_text(
 @pytest.mark.parametrize("failure", [False, True])
 def test_density_finishes_in_the_scan_snapshot(tmp_path, report, failure):
     path = tmp_path / "snapshot.sqlite3"
-    with MemoryStore(path) as writer, health_audit.open_read_only_store(path) as reader:
+    with MemoryStore(path) as writer, ReadOnlyAuditStore.open_path(path) as reader:
         assert writer.connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         for i, text in enumerate(("a", "b", "a")):
-            writer.create_node(node_id=str(i), level="trace", content=text * 200, context={"agent": str(i)})
+            writer.create_node(
+                node_id=str(i), level="trace", content=text * 200, context={"agent": str(i)},
+            )
         conn = reader.connection
         conn.execute("PRAGMA query_only = ON")
         scanned = 0

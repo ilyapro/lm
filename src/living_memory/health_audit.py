@@ -140,25 +140,20 @@ class _TraceDensity:
                 if keep:
                     self.first[hash(content)] = content
                 self.pending.pop(content, None)
-        # Each first text is counted once by first. Only true hash collisions remain.
+        # The first text per hash is already counted. Only true collisions remain.
         self.exact.update(self.pending)
         self.pending.clear()
 
     def result(self) -> dict[str, Any]:
         self._compare()
-        return _duplicate_density_result(self.total, len(self.first) + len(self.exact))
-
-
-def _duplicate_density_result(total_traces: int, distinct_contents: int) -> dict[str, Any]:
-    duplicate_excess = max(0, total_traces - distinct_contents)
-    return {
-        "total_traces": total_traces,
-        "distinct_contents": distinct_contents,
-        "duplicate_excess": duplicate_excess,
-        "duplicate_density": (
-            duplicate_excess / total_traces if total_traces > 0 else 0.0
-        ),
-    }
+        distinct = len(self.first) + len(self.exact)
+        excess = self.total - distinct
+        return {
+            "total_traces": self.total,
+            "distinct_contents": distinct,
+            "duplicate_excess": excess,
+            "duplicate_density": excess / self.total if self.total else 0.0,
+        }
 
 
 def feedback_metrics(store: MemoryStore, *, scope: str | None = None) -> dict[str, Any]:
