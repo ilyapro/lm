@@ -3475,23 +3475,23 @@ class MemoryStore:
             placeholders = ",".join("?" for _ in chunk)
             rows = self._conn.execute(
                 f"SELECT id, {identity} decay_reason, corrections,"
-                r" CASE WHEN instr(provenance, '\u0000') OR NOT json_valid(provenance)"
-                " THEN 'R' || provenance ELSE provenance -> '$.supersedes' END AS supersedes"
+                r" CASE WHEN json_valid(provenance) AND json_type(provenance) = 'object'"
+                r" AND NOT instr(provenance, '\u0000') THEN provenance -> '$.supersedes'"
+                " ELSE 'R' || provenance END AS supersedes"
                 f"{context_column} FROM nodes WHERE id IN ({placeholders}) ORDER BY id",
                 (*params, *chunk),
             ).fetchall()
             for row in rows:
-                provenance = {"corrections": _json_loads(row["corrections"], [])}
-                # Keep explicit JSON null distinct from a missing key. As in map
-                # projections, decode the raw object for possible NUL aliases.
+                # Preserve explicit null, exact keys and the full reader's
+                # object contract even when SQLite cannot project the field.
                 value = row["supersedes"]
-                if value is not None:
-                    if value.startswith("R"):
-                        raw = _json_loads(value[1:], {})
-                        if "supersedes" in raw:
-                            provenance["supersedes"] = raw["supersedes"]
-                    else:
-                        provenance["supersedes"] = _json_loads(value, None)
+                if value is not None and value.startswith("R"):
+                    provenance = _json_loads(value[1:], {})
+                    if isinstance(provenance, dict):
+                        provenance = {k: provenance[k] for k in ("supersedes",) if k in provenance}
+                else:
+                    provenance = {} if value is None else {"supersedes": _json_loads(value, None)}
+                provenance["corrections"] = _json_loads(row["corrections"], [])
                 node = {"id": str(row["id"])}
                 if not validity_only:
                     node.update(level=row["level"], content=str(row["content"]),
