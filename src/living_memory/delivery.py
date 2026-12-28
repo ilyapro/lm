@@ -359,18 +359,18 @@ def select_recall_bodies(
     twins: Mapping[str, str] | None = None,
 ) -> tuple[list[RecallBody], dict[str, SourcePassage]]:
     """Choose ordered bodies and retain the resolved passages for legacy maintenance."""
-    eligible = [result for result in results if not result.withheld]
     if twins is None:
+        eligible = [result for result in results if not result.withheld]
         bearers = duplicate_bearers((r.node for r in eligible), resolve=resolve_nodes)
         twins = {r.node_id: bearer for r, bearer in zip(eligible, bearers, strict=True) if bearer is not None}
     recipe_bearers = set()
-    for result in eligible:
-        node = result.node
-        bearer = twins.get(node.id)
+    for result in results:
+        if result.withheld:
+            continue
         if result.current_schema or result.has_recipe_twin:
-            recipe_bearers.add(bearer or node.id)
-        elif node.level == "schema" and bearer is None:
-            recipe_bearers.add(node.id)
+            recipe_bearers.add(twins.get(result.node_id, result.node_id))
+        elif result.node.level == "schema" and result.node_id not in twins:
+            recipe_bearers.add(result.node_id)
     bodies: list[RecallBody] = []
     pending: list[tuple[int, int, Collection[str]]] = []
     passages: dict[str, SourcePassage] = {}

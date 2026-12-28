@@ -290,6 +290,7 @@ def test_rejected_group_leader_cannot_bear_a_selected_session_repeat():
     )
     assert selected == [rows[0], rows[4], repeat]
     assert residual == rows[1:4]
+    assert twins == {"5": "4"}
     bodies, _ = select_recall_bodies(
         selected, twins=twins, delivery_history=history, session_dedup=True,
         snippet_ladder=None, snippet_max_chars=1000, query=None,

@@ -1718,8 +1718,8 @@ def _register_tools(
                             "could not read recall delivery history", exc_info=True,
                         )
                         delivery_history = DeliveryHistory()
-                if pool is not limited:
-                    twins = {}
+                # Without replacements, delivery makes the first comparison.
+                twins = None if pool is limited else {}
                 selected, residual = _select_distinct_results(
                     limited, residual, limit, delivery_history, relevance=relevance,
                     resolve_nodes=resolve_nodes, pool=pool, twins=twins,
@@ -2356,15 +2356,16 @@ def _select_distinct_results(
             continue
         # A group can start with a rejected candidate. Its first selected
         # member bears every later twin, including any ranked filler.
-        if not result.withheld:
-            first = selected_groups.setdefault(bearer or node.id, node.id)
-            if first != node.id:
-                if twins is not None:
-                    twins[node.id] = first
-                if not delivery_history.has_content(node):
-                    if index < len(limited) and result.current_schema:
-                        recipe_bearers.add(first)
-                    continue
+        first = selected_groups.get(bearer) if bearer is not None else None
+        if first is not None:
+            if twins is not None:
+                twins[node.id] = first
+            if not delivery_history.has_content(node):
+                if index < len(limited) and result.current_schema:
+                    recipe_bearers.add(first)
+                continue
+        elif not result.withheld:
+            selected_groups[bearer or node.id] = node.id
         selected.append(result)
         if len(selected) == max_results:
             break
@@ -2374,6 +2375,9 @@ def _select_distinct_results(
         fillers = [result for result in limited if result.node.id not in selected_ids]
         selected_ids.update(result.node.id for result in fillers[:max_results - len(selected)])
         selected = [result for result in pool if result.node.id in selected_ids]
+    if twins:
+        for node_id in twins.keys() - selected_ids:
+            del twins[node_id]
     if selected_ids == {result.node.id for result in limited}:
         return limited, residual
     if recipe_bearers:
