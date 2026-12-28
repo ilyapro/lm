@@ -309,7 +309,7 @@ def _seed_schema_row(
     return node.id
 
 
-def test_schema_dedup_projection_matches_full_node_on_nul_strategy_and_group_keys() -> None:
+def test_schema_dedup_projection_matches_full_node_on_ambiguous_strategy_and_group_keys() -> None:
     store = MemoryStore(":memory:")
     try:
         src = store.append_trace("Shared derivation source", {"scope": "project:alpha"})
@@ -350,7 +350,21 @@ def test_schema_dedup_projection_matches_full_node_on_nul_strategy_and_group_key
             confidence=0.85,
         )
 
-        # Provenance strategy NUL aliasing + key ordering.
+        repeated_groups = [
+            _seed_schema_row(
+                store,
+                content="Procedure: release gate\n1. verify checksum",
+                context={},
+                provenance={"strategy": "procedural", "source_traces": [src.id]},
+                raw_update=(raw_ctx, '{"strategy":"procedural"}'),
+                confidence=0.84 - idx * 0.01,
+            )
+            for idx, raw_ctx in enumerate((
+                r'{"procedure_key":"common","procedure_\u006bey":"independent"}',
+                r'{"procedure_\u006bey":"independent","procedure_key":"common"}',
+            ))
+        ]
+
         strat_nul_a = _seed_schema_row(
             store,
             content="Procedure: fake strategy\n1. step",
@@ -375,6 +389,8 @@ def test_schema_dedup_projection_matches_full_node_on_nul_strategy_and_group_key
                 confidence=0.82 - idx * 0.01,
             )
             for idx, raw_prov in enumerate((
+                '{"strategy":"procedural","strategy":"other"}',
+                '{"strategy":"other","strategy":"procedural"}',
                 '{"strategy\\u0000else":"procedural","strategy":"other"}',
                 '{"strategy":"other","strategy\\u0000else":"procedural"}',
                 '{"strategy\\u0000else":"other","strategy":"procedural"}',
@@ -488,7 +504,7 @@ def test_schema_dedup_projection_matches_full_node_on_nul_strategy_and_group_key
         )
 
         all_ids = [
-            repro_common, repro_dup, repro_nul,
+            repro_common, repro_dup, repro_nul, *repeated_groups,
             strat_nul_a, strat_nul_b, *strat_orders,
             prov_pk_exact, prov_pk_nul,
             tp_exact, tp_nul,
@@ -515,7 +531,8 @@ def test_schema_dedup_projection_matches_full_node_on_nul_strategy_and_group_key
         assert oracle_identities[repro_nul][1][1] == "second"
         assert repro_common in {r.node_id for r in oracle_kept}
         assert repro_nul in {r.node_id for r in oracle_kept}
-        assert repro_dup in {r.node_id for r in oracle_collapsed}
+        assert repeated_groups[0] in {r.node_id for r in oracle_kept}
+        assert {repro_dup, repeated_groups[1]} <= {r.node_id for r in oracle_collapsed}
         assert {strat_nul_a, strat_nul_b} <= {r.node_id for r in oracle_kept}
         assert {prov_pk_exact, prov_pk_nul, tp_exact, tp_nul, pid_exact, pid_nul} <= {
             r.node_id for r in oracle_kept

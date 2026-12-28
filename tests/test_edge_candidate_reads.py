@@ -290,10 +290,15 @@ def test_file_owner_does_not_rescan_context_for_each_occurrence(tmp_path):
             scans.append(part)
             return text.find(part) + 1
 
+        def valid(text):
+            scans.append("json_valid")
+            return 1
+
         store.connection.create_function("instr", 2, instr, deterministic=True)
+        store.connection.create_function("json_valid", 1, valid, deterministic=True)
         key = "project:edges\0src/a"
         assert ed._file_citation_candidates(store, [key]) == {key: []}
-        assert scans == [r"\u0000"]
+        assert scans == [r"\u0000", "json_valid"]
 
 
 def test_grouped_files_bound_each_file_before_selected_json(tmp_path, monkeypatch):
@@ -383,6 +388,22 @@ def test_nul_alias_peers_do_not_match_or_consume_limit(kind, key, value, counts)
             assert len(edges) == 1
             assert {edges[0].source_id, edges[0].target_id} == {first.id, second.id}
             assert store.list_connections() == edges
+
+
+@pytest.mark.parametrize("field", ['"commit":"abc1234"', '"files":["shared"]'])
+def test_repeated_rejection_marker_matches_full_peers(field):
+    with storage.MemoryStore(":memory:") as store:
+        context = {"scope": "project:edges", **json.loads("{" + field + "}")}
+        for first, last in [("true", "false"), ("false", "true")]:
+            peer = store.append_trace(first, context)
+            _set_raw_context(
+                store, peer.id,
+                f'{{{field},"is_rejected_alternative":{first},"is_rejected_alternative":{last}}}',
+            )
+        source = store.append_trace("Source", {**context, "is_rejected_alternative": True})
+        expected_ids = {n.id for n in store.list_nodes() if not ed.is_rejected_alternative(n)}
+        edges = ed.derive_edges_for_new_trace(store, source)
+        assert {e.source_id if e.target_id == source.id else e.target_id for e in edges} == expected_ids
 
 
 def test_r4a_nul_coexistence_both_orders_ra_decay_and_pure_rule_parity():

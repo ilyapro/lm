@@ -90,7 +90,7 @@ _COMMIT_PROJECTION_SQL = _json_object_projection_sql("context", _COMMIT_CONTEXT_
 _EXACT_COMMIT_SQL = _json_exact_value_sql("context", "commit")
 _FILE_OWNER_NO_NUL_SQL = _json_object_projection_sql("n.context", FILE_OWNER_CONTEXT_KEYS, has_nul=False)
 _FILE_OWNER_NUL_SQL = _json_object_projection_sql("n.context", FILE_OWNER_CONTEXT_KEYS, has_nul=True)
-_FILE_REJECTED_PROJECTION_SQL = _json_object_projection_sql("n.context", _FILE_CANDIDATE_CONTEXT_KEYS)
+_FILE_REJECTED_PROJECTION_SQL = _json_object_projection_sql("candidate.context", _FILE_CANDIDATE_CONTEXT_KEYS)
 
 
 def _candidate_from_row(row: sqlite3.Row | Mapping[str, Any]) -> _RuleCandidate:
@@ -434,33 +434,36 @@ def _file_citation_candidates(
 
         store.connection.create_function("_lm_file_citation_admit", 3, admit)
         try:
+            # Stream one owner projection per node before expanding its files.
+            # LIMIT -1 prevents flattening the subquery into the join.
             rows = store.connection.execute(
                 f"""
-                SELECT n.id, n.decayed, entry.value, n.scope,
-                       {_FILE_OWNER_NO_NUL_SQL} AS owner_fields,
+                SELECT candidate.id, candidate.decayed, entry.value, candidate.scope,
+                       candidate.owner_fields,
                        {_FILE_REJECTED_PROJECTION_SQL} AS is_rejected_alternative
-                FROM nodes AS n, json_each(n.context, '$.files') AS entry
-                WHERE json_extract(n.context, '$.files') IS NOT NULL
-                  AND n.decayed = 0
-                  AND instr(n.context, '\\u0000') = 0
-                  AND json_type(n.context, '$.files') = 'array'
-                  AND entry.type = 'text'
-                  AND _lm_file_citation_admit(entry.value, n.scope, {_FILE_OWNER_NO_NUL_SQL})
-                UNION ALL
-                SELECT n.id, n.decayed, entry.value, n.scope,
-                       {_FILE_OWNER_NUL_SQL} AS owner_fields,
-                       {_FILE_REJECTED_PROJECTION_SQL} AS is_rejected_alternative
-                FROM nodes AS n,
-                     json_each(
-                         (SELECT CASE WHEN f.type = 'array' THEN f.value END
-                          FROM json_each(n.context) AS f
-                          WHERE f.key = 'files' LIMIT 1)
-                     ) AS entry
-                WHERE instr(n.context, '\\u0000') > 0
-                  AND n.decayed = 0
-                  AND json_type(n.context) = 'object'
-                  AND entry.type = 'text'
-                  AND _lm_file_citation_admit(entry.value, n.scope, {_FILE_OWNER_NUL_SQL})
+                FROM (
+                    SELECT n.id, n.decayed, n.scope, n.context,
+                           {_FILE_OWNER_NO_NUL_SQL} AS owner_fields,
+                           json_extract(n.context, '$.files') AS files
+                    FROM nodes AS n
+                    WHERE json_extract(n.context, '$.files') IS NOT NULL
+                      AND n.decayed = 0
+                      AND instr(n.context, '\\u0000') = 0
+                      AND json_type(n.context, '$.files') = 'array'
+                    UNION ALL
+                    SELECT n.id, n.decayed, n.scope, n.context,
+                           {_FILE_OWNER_NUL_SQL},
+                           (SELECT CASE WHEN f.type = 'array' THEN f.value END
+                            FROM json_each(n.context) AS f
+                            WHERE f.key = 'files' LIMIT 1)
+                    FROM nodes AS n
+                    WHERE instr(n.context, '\\u0000') > 0
+                      AND n.decayed = 0
+                      AND json_type(n.context) = 'object'
+                    LIMIT -1
+                ) AS candidate CROSS JOIN json_each(candidate.files) AS entry
+                WHERE entry.type = 'text'
+                  AND _lm_file_citation_admit(entry.value, candidate.scope, candidate.owner_fields)
                 LIMIT ?
                 """,
                 (len(batch) * (MAX_FILE_FANOUT + 1),),
