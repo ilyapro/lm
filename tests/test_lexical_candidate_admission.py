@@ -482,6 +482,63 @@ def test_scoped_prefix_checks_score_ties_inside_and_across_limit(tmp_path, monke
         assert calls == [6, 3, 4]
 
 
+@pytest.mark.parametrize("method", ["ids", "nodes", "iter", "limits"])
+def test_standalone_lexical_scope_and_match_share_snapshot(tmp_path, monkeypatch, method):
+    monkeypatch.setattr(storage, "_ACTIVE_NODE_META_MIN_NODES", 0)
+    path = tmp_path / "scope.sqlite3"
+    other = "project:other"
+    with MemoryStore(path) as writer:
+        writer.create_node(node_id="sample", level="concept", content="bronze", context={"scope": SCOPE})
+        writer.create_node(node_id="background", level="trace", content="silver")
+        with open_read_only_store(path) as reader:
+            def search(scope):
+                if method == "ids":
+                    return reader.search_content_ids("amber", scope=scope)
+                if method == "nodes":
+                    return [(n.id, score) for n, score in reader.search_content("amber", scope=scope)]
+                plan = ScopePlan(scope, (scope, "global"))
+                if method == "iter":
+                    return list(reader.iter_recall_content_ids("amber", plan, limit=2))
+                return reader.recall_content_ids_by_limit("amber", plan, (1, 2))[2]
+
+            assert search(SCOPE) == []
+            get_meta = reader._get_active_node_meta
+
+            def move_after_read():
+                meta = get_meta()
+                assert meta is not None
+                writer.update_node("sample", content="amber", context={"scope": other})
+                return meta
+
+            with monkeypatch.context() as patch:
+                patch.setattr(reader, "_get_active_node_meta", move_after_read)
+                assert search(SCOPE) == []
+            assert not reader.connection.in_transaction
+            assert search(SCOPE) == []
+            expected = writer.search_content_ids("amber", scope=other)
+            assert [key for key, _ in expected] == ["sample"]
+            assert search(other) == expected
+            assert reader.connection.total_changes == 0
+
+
+def test_standalone_lexical_iterator_releases_snapshot_before_yield(tmp_path):
+    path = tmp_path / "iterator.sqlite3"
+    plan = ScopePlan(SCOPE, (SCOPE, "global"))
+    with MemoryStore(path) as writer:
+        put(writer, "first")
+        # A tie in the second scope requires a separate SQLite selection.
+        for key in ("left", "right"):
+            put(writer, key, scope="global")
+        with open_read_only_store(path) as reader:
+            expected = reader.search_content_ids("amber", scope="global", limit=1)
+            rows = reader.iter_recall_content_ids("amber", plan, limit=1)
+            assert next(rows)[0] == "first"
+            assert not reader.connection.in_transaction
+            writer.update_node(expected[0][0], content="bronze")
+            assert list(rows) == expected
+            assert reader.search_content_ids("amber", scope="global", limit=1) != expected
+
+
 def test_warm_content_limits_follow_sqlite_across_snapshots(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "_ACTIVE_NODE_META_MIN_NODES", 0)
     path = tmp_path / "limits.sqlite3"
