@@ -1652,25 +1652,14 @@ def _json_object_projection_sql(column: str, keys: tuple[str, ...]) -> str:
 def _json_exact_value_sql(column: str, key: str) -> str:
     """SQLite expression extracting one exact top-level JSON object member value.
 
-    Uses ``json_extract`` on strict text JSON without ``\\u0000`` and falls back
-    to exact decoded member matching via ``json_each`` when a row contains
-    ``\\u0000``, non-strict/invalid JSON, or non-text values, preserving SQLite
-    value types, truthiness, first-key precedence, and malformed-JSON errors.
+    Reads decoded member names via ``json_each`` so NUL-suffixed keys cannot
+    alias ``key``, while preserving SQLite value types, truthiness, first-key
+    precedence, and malformed-JSON errors across text, JSON5, BLOB, and JSONB.
     """
     if "\x00" in key:
         raise ValueError("JSON exact value key must not contain NUL")
-    path = _json_path_sql_literal(key)
     key_literal = "'" + key.replace("'", "''") + "'"
-    return (
-        f"CASE WHEN {column} IS NULL OR {column} = '{{}}' THEN NULL"
-        f" WHEN typeof({column}) = 'text'"
-        rf" AND instr({column}, '\u0000') = 0"
-        f" AND json_valid({column})"
-        f" THEN JSON_EXTRACT({column}, {path})"
-        f" WHEN json_type({column}) = 'object'"
-        f" THEN (SELECT value FROM json_each({column}) WHERE key = {key_literal} LIMIT 1)"
-        " ELSE NULL END"
-    )
+    return f"(SELECT value FROM json_each({column}) WHERE key = {key_literal} LIMIT 1)"
 
 
 _SCHEMA_TRIGGER_SQL = _json_exact_value_sql("nodes.context", "trigger")
@@ -1684,11 +1673,16 @@ def _schema_triggers_query(
     include_provenance: bool = False,
 ) -> tuple[str, list[Any]]:
     """Build the single exact-trigger SQL query shared by cache and direct reads."""
-    columns = ["nodes.id", _SCHEMA_TRIGGER_SQL]
+    inner_columns = ["nodes.id AS id", f"{_SCHEMA_TRIGGER_SQL} AS trigger"]
+    outer_columns = ["matched.id", "matched.trigger"]
     if include_scope:
-        columns.append("nodes.scope")
+        inner_columns.append("nodes.scope AS scope")
+        outer_columns.append("matched.scope")
     if include_provenance:
-        columns.append("nodes.provenance")
+        inner_columns.append("nodes.rowid AS _rid")
+        outer_columns.append(
+            "(SELECT p.provenance FROM nodes AS p WHERE p.rowid = matched._rid)"
+        )
     source = "nodes"
     filters = ["nodes.level IN ('schema', 'concept')", "nodes.decayed = 0"]
     params: list[Any] = []
@@ -1703,8 +1697,16 @@ def _schema_triggers_query(
     if scope is not None:
         filters.append("nodes.scope = ?")
         params.append(scope)
-    filters.append(f"({_SCHEMA_TRIGGER_SQL}) IS NOT NULL")
-    return f"SELECT {', '.join(columns)} FROM {source} WHERE {' AND '.join(filters)}", params
+    # LIMIT -1 turns the inner projection into a streaming co-routine so SQLite
+    # evaluates json_each once per row while keeping IS NOT NULL filtering and
+    # deferred provenance reads in SQL without materializing a temp B-tree.
+    sql = (
+        f"SELECT {', '.join(outer_columns)} FROM ("
+        f"SELECT {', '.join(inner_columns)} FROM {source}"
+        f" WHERE {' AND '.join(filters)} LIMIT -1"
+        ") AS matched WHERE matched.trigger IS NOT NULL"
+    )
+    return sql, params
 
 
 _RECALL_MAP_META_SELECT_SQL = (
