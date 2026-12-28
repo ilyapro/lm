@@ -7,6 +7,7 @@ from dataclasses import asdict
 from itertools import count
 from pathlib import Path
 from shutil import copyfile
+import sqlite3
 from typing import Any
 
 from fastmcp import Client
@@ -15,6 +16,7 @@ import pytest
 from living_memory import storage
 from living_memory.embeddings import LocalEmbeddingModel
 from living_memory.models import Node
+from living_memory.recall_map import RecallMapBuilder
 from living_memory.retrieval import MemoryRecallService
 from living_memory.server import create_mcp_server
 from living_memory.storage import MemoryStore, RecallCandidateNode
@@ -158,8 +160,12 @@ def test_no_repeat_recall_hydrates_only_delivered_winners(
     delivered_ids = sorted(entry.get("node", entry)["id"] for entry in payload["results"])
     assert lazy_stats[0]["node_ids"] == delivered_ids
     if map_enabled == "1":
+        assert lazy_stats[0]["map_meta_calls"] == 1
         assert len(lazy_stats[0]["map_meta_ids"]) == 15
         assert set(lazy_stats[0]["map_meta_ids"]).isdisjoint(delivered_ids)
+    else:
+        assert lazy_stats[0]["map_meta_calls"] == 0
+        assert lazy_stats[0]["map_meta_ids"] == []
 
 
 def test_residual_copy_of_unique_winner_never_hydrates_residual(
@@ -554,3 +560,155 @@ def test_withheld_slots_and_gate_filtering_parity_without_residual_hydration(
     assert [entry["delivery"] for entry in lazy_out[0][0]["results"]] == ["below_threshold"] * 3
     assert len(lazy_stats[0]["node_ids"]) == 3
     assert len(eager_stats[0]["node_ids"]) == 6
+
+
+@pytest.mark.parametrize("db_mode", ["memory", "wal_file"])
+@pytest.mark.parametrize("view", ["knowledge", "full"])
+def test_residual_map_projection_keeps_selection_snapshot_on_ordinary_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, db_mode: str, view: str,
+) -> None:
+    vector = LocalEmbeddingModel().embed(QUERY)
+    junk = "z" * 4096
+
+    def run_case(eager: bool) -> tuple[dict[str, Any], dict[str, Any], list[str], list[bool]]:
+        db_target: str | Path = ":memory:" if db_mode == "memory" else tmp_path / f"snap-{view}-{int(eager)}.db"
+        mcp = create_mcp_server(db_target)
+        store = mcp.memory_store
+        writer = store if db_mode == "memory" else MemoryStore(db_target)
+        with store.transaction():
+            for i in range(6):
+                store.create_node(
+                    level="trace",
+                    node_id=f"x{i}",
+                    content=f"{QUERY} {i}",
+                    embedding=vector,
+                    context={"scope": SCOPE, "junk": junk},
+                    stats={"confidence": 0.90 - 0.06 * i},
+                )
+
+        hydrated_ids: list[str] = []
+        meta_in_txn: list[bool] = []
+        orig_get = store.get_recall_nodes
+        orig_meta = store.get_recall_map_metadata
+
+        def track_get(ids, plan, *, include_embedding=True):
+            nodes = orig_get(ids, plan, include_embedding=include_embedding)
+            hydrated_ids.extend(sorted(nodes))
+            return nodes
+
+        def track_meta(ids):
+            meta_in_txn.append(bool(store.connection.in_transaction))
+            return orig_meta(ids)
+
+        monkeypatch.setattr(store, "get_recall_nodes", track_get)
+        monkeypatch.setattr(store, "get_recall_map_metadata", track_meta)
+
+        orig_rr = MemoryRecallService.recall_response
+        if eager:
+            def eager_rr(self, *args: Any, **kwargs: Any):
+                kwargs["hydrate_selector_prefix"] = True
+                return orig_rr(self, *args, **kwargs)
+
+            monkeypatch.setattr(MemoryRecallService, "recall_response", eager_rr)
+
+        orig_build = RecallMapBuilder.build
+        updated_once = False
+
+        def update_before_map_build(self, *args: Any, **kwargs: Any):
+            nonlocal updated_once
+            if not updated_once:
+                updated_once = True
+                assert not store.connection.in_transaction
+                writer.update_node("x3", context={"scope": SCOPE, "kind": "execution_journal", "junk": junk})
+            return orig_build(self, *args, **kwargs)
+
+        monkeypatch.setattr(RecallMapBuilder, "build", update_before_map_build)
+        event_ids = count()
+        monkeypatch.setattr(storage, "new_ulid", lambda: f"snap-evt-{next(event_ids)}")
+
+        try:
+            async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
+                async with Client(mcp) as client:
+                    first = dict((await client.call_tool("memory_recall", {
+                        "query": QUERY, "scope": SCOPE, "depth": 1, "max_results": 3, "view": view,
+                        "ambient_context": {"transport_session_id": "sess-map-snap"},
+                    })).data)
+                    second = dict((await client.call_tool("memory_recall", {
+                        "query": QUERY, "scope": SCOPE, "depth": 1, "max_results": 3, "view": view,
+                        "ambient_context": {"transport_session_id": "sess-map-snap-2"},
+                    })).data)
+                    return first, second
+
+            first_payload, second_payload = asyncio.run(scenario())
+            return first_payload, second_payload, hydrated_ids, meta_in_txn
+        finally:
+            if writer is not store:
+                writer.close()
+            mcp.auto_consolidation.close()
+            store.close()
+
+    lazy_first, lazy_second, lazy_hydrated, lazy_meta_txn = run_case(False)
+    eager_first, eager_second, eager_hydrated, _ = run_case(True)
+
+    assert lazy_first == eager_first
+    assert lazy_second == eager_second
+    assert [r.get("node", r)["id"] for r in lazy_first["results"]] == ["x0", "x1", "x2"]
+    assert lazy_first["recall_map"]["pool"] == 3
+    # Subsequent recall observes the landed ordinary update and filters x3 as execution_journal.
+    assert lazy_second["recall_map"]["pool"] == 2
+    # Two calls x 3 delivered winners = 6 hydrated nodes (never x3..x5), vs 12 eager.
+    assert lazy_hydrated == ["x0", "x1", "x2", "x0", "x1", "x2"]
+    assert len(eager_hydrated) == 12
+    assert lazy_meta_txn == [True, True]
+
+
+def test_optional_map_metadata_failure_in_snapshot_preserves_recall_and_feedback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("LM_EXPLICIT_FEEDBACK_POLICY", "credit")
+    monkeypatch.setenv("LM_RECALL_MAP", "1")
+    db_path = tmp_path / "map-fault.db"
+    vector = LocalEmbeddingModel().embed(QUERY)
+    with MemoryStore(db_path) as store:
+        with store.transaction():
+            for i in range(8):
+                store.create_node(
+                    level="trace",
+                    node_id=f"mf-{i}",
+                    content=f"{QUERY} {i}",
+                    embedding=vector,
+                    context={"scope": SCOPE},
+                    stats={"confidence": 0.9 - i * 0.05},
+                )
+
+    mcp = create_mcp_server(db_path)
+    store = mcp.memory_store
+    try:
+        async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
+            async with Client(mcp) as client:
+                first = dict((await client.call_tool("memory_recall", {
+                    "query": QUERY, "scope": SCOPE, "depth": 0, "max_results": 3, "view": "knowledge",
+                    "ambient_context": {"transport_session_id": "sess-mf"},
+                })).data)
+
+                def fail_map_meta(ids):
+                    raise sqlite3.DatabaseError("synthetic map metadata fault")
+
+                monkeypatch.setattr(store, "get_recall_map_metadata", fail_map_meta)
+                second = dict((await client.call_tool("memory_recall", {
+                    "query": QUERY, "scope": SCOPE, "depth": 0, "max_results": 3, "view": "knowledge",
+                    "used": ["mf-0"],
+                    "ambient_context": {"transport_session_id": "sess-mf"},
+                })).data)
+                return first, second
+
+        first, second = asyncio.run(scenario())
+        assert first["count"] == 3 and "recall_map" in first
+        assert second["count"] == 3
+        assert "recall_map" not in second
+        assert second["feedback_marks"]["accepted"] == 1
+        assert store.get_recall_event(second["recall_event_id"]) is not None
+        assert "could not deliver optional recall map for event" in caplog.text
+    finally:
+        mcp.auto_consolidation.close()
+        store.close()

@@ -1719,15 +1719,26 @@ def _register_tools(
 
             snippet_max_chars = snippet_max_chars_from_env()
             snippet_ladder = snippet_ladder_from_env()
+            recall_map_enabled = _recall_map_enabled()
+            map_prepare_error: BaseException | None = None
             bodies = None
 
             def resolve_passages(selected: list[RecallResult]) -> dict[str, SourcePassage]:
-                nonlocal bodies
+                nonlocal bodies, map_prepare_error
                 bodies, passages = select_recall_bodies(
                     selected, query=query, delivery_history=delivery_history, session_dedup=session_dedup,
                     snippet_ladder=snippet_ladder, snippet_max_chars=snippet_max_chars,
                     read_passages=store.get_chunk_passages,
                 )
+                if recall_map_enabled:
+                    # Capture projected map metadata in the same read_snapshot as
+                    # selection without hydrating full residual Nodes.
+                    map_view = getattr(recall_service.last_residual, "for_recall_map", None)
+                    if map_view is not None:
+                        try:
+                            map_view()
+                        except Exception as exc:
+                            map_prepare_error = exc
                 return passages
 
             event_results: list[dict[str, Any]] = []
@@ -1784,8 +1795,10 @@ def _register_tools(
             # The required response is complete. Publish the optional map only
             # after its payload and attribution have been recorded together.
             residual = recall_service.last_residual
-            if residual and _recall_map_enabled():
+            if residual and recall_map_enabled:
                 try:
+                    if map_prepare_error is not None:
+                        raise map_prepare_error
                     built = recall_map_builder.build(
                         residual,
                         relevance=recall_service.last_query_relevance,
