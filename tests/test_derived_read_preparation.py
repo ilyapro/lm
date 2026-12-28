@@ -447,7 +447,7 @@ def test_feedback_rechecks_current_target_and_grounding(runtime, change):
                 event = r.store.get_recall_event(prior["recall_event_id"])
                 assert event.feedback_trace_id == response["node"]["id"]
                 current = anchor(r.store)
-                if change in ("edit", "delete"):
+                if change in ("edit", "delete", "scope"):
                     assert current is None and r.store.credited_node_ids(event.id) == set()
                 else:
                     assert current.scope == SCOPE

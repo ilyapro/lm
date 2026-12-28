@@ -1416,11 +1416,27 @@ class NodeFeedbackStats:
 
 @dataclass(frozen=True, slots=True)
 class NodeContent:
-    """Source identity, content and level for grounding and trace provenance."""
+    """Source facts for grounding and trace provenance."""
 
     id: str
     content: str
     level: NodeLevel
+    scope: str
+
+
+@dataclass(frozen=True, slots=True)
+class SourceVersion:
+    """Compare only known parts of a delivered or looked-up node."""
+
+    scope: str | None
+    fingerprint: str | None
+
+    def mismatch(self, scope: str, fingerprint: str | None) -> str | None:
+        if self.fingerprint and fingerprint and self.fingerprint != fingerprint:
+            return "content_changed"
+        if self.scope and self.scope != scope:
+            return "scope_changed"
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -3418,7 +3434,9 @@ class MemoryStore:
 
     def get_node_contents(self, node_ids: Iterable[str]) -> dict[str, NodeContent]:
         """Read source facts without context or statistics, including decayed nodes."""
-        return self._read_node_sources(node_ids, NodeContent)
+        return self._read_node_sources(
+            node_ids, "level, scope", lambda key, text, row: NodeContent(key, text, row["level"], row["scope"]),
+        )
 
     def get_node_provenance(self, node_ids: Iterable[str]) -> dict[str, NodeProvenance]:
         """Validate the same sources, retaining only facts used by provenance.
@@ -3427,22 +3445,22 @@ class MemoryStore:
         must fail required feedback even when its text is not being graded.
         """
         return self._read_node_sources(
-            node_ids, lambda node_id, content, level: NodeProvenance(node_id, level),
+            node_ids, "level", lambda key, text, row: NodeProvenance(key, row["level"]),
         )
 
     def _read_node_sources(
-        self, node_ids: Iterable[str], project: Callable[[str, str, NodeLevel], _SourceFact],
+        self, node_ids: Iterable[str], columns: str, project: Callable[[str, str, sqlite3.Row], _SourceFact],
     ) -> dict[str, _SourceFact]:
         """Finish validation and close every batch before returning source facts."""
         sources: dict[str, _SourceFact] = {}
         for chunk in _node_read_batches(node_ids):
             placeholders = ",".join("?" for _ in chunk)
             with closing(self._conn.execute(
-                f"SELECT id, content, level FROM nodes WHERE id IN ({placeholders}) ORDER BY id", chunk
+                f"SELECT id, content, {columns} FROM nodes WHERE id IN ({placeholders}) ORDER BY id", chunk
             )) as rows:
                 for row in rows:
                     node_id = str(row["id"])
-                    sources[node_id] = project(node_id, str(row["content"]), row["level"])
+                    sources[node_id] = project(node_id, str(row["content"]), row)
                     del row
         return sources
 
@@ -5925,16 +5943,17 @@ class MemoryStore:
                 if row["event_id"] in eligible and _in_delivery_window(row, earliest, latest)
             }
 
-    def changed_node_contents(self, versions: Mapping[str, str]) -> set[str]:
-        """Return ids with a known source fingerprint different from the one supplied."""
+    def changed_node_sources(self, versions: Mapping[str, SourceVersion]) -> dict[str, str]:
+        """Check a batch against current source metadata without reading bodies."""
         if not versions:
-            return set()
-        return {row[0] for row in self._conn.execute(
-            """SELECT n.id FROM json_each(?) AS request
-               JOIN nodes AS n ON n.id = request.key
-               WHERE n.content_fingerprint != '' AND n.content_fingerprint != request.value""",
-            (_json_dumps(versions),),
-        )}
+            return {}
+        rows = self._conn.execute(
+            """SELECT n.id, n.scope, n.content_fingerprint FROM json_each(?) AS request
+               JOIN nodes AS n ON n.id = request.value""",
+            (_json_dumps(list(versions)),),
+        )
+        return {key: reason for key, scope, digest in rows
+                if (reason := versions[key].mismatch(scope, digest))}
 
     def current_map_reads(self, reads: Mapping[str, str]) -> list[sqlite3.Row]:
         """Read only receipts whose scope and content version still match."""
@@ -6674,7 +6693,7 @@ class MemoryStore:
     ) -> list[RecallQueryInputs]:
         """Project preparation inputs from the same current pending selection.
 
-        Ordinary results project identity, withholding and source digest. Keep raw JSON types
+        Ordinary results project identity, withholding and source version. Keep raw JSON types
         until Python applies RecallEvent.result_ids truthiness and str(), so
         booleans, large integers and composite IDs retain their meaning.
         Noncanonical results use the existing dict(item) decoding contract:
@@ -6694,12 +6713,13 @@ class MemoryStore:
                         SELECT json_group_array(json(CASE
                             WHEN result.type = 'object' AND (
                                 SELECT count(*) = count(DISTINCT key) FROM json_each(result.value)
-                                WHERE key IN ('node_id', 'withheld', 'delivery')
+                                WHERE key IN ('node_id', 'scope', 'withheld', 'delivery')
                             ) AND (
                                 SELECT count(*) <= 1 FROM json_each(result.value, '$.delivery')
                                 WHERE key = 'content_sha256'
                             ) THEN json_object(
                                 'node_id', result.value -> '$.node_id',
+                                'scope', result.value -> '$.scope',
                                 'withheld', result.value -> '$.withheld',
                                 'delivery', json_object(
                                     'content_sha256', result.value -> '$.delivery.content_sha256'

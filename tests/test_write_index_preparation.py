@@ -171,7 +171,8 @@ def test_native_apply_is_visible_only_after_required_commit(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("operation", ["remember", "teach"])
-def test_apply_uses_current_feedback_and_scope_after_preparation(mcp, monkeypatch, operation):
+@pytest.mark.parametrize("moved", [False, True])
+def test_apply_uses_current_feedback_and_scope_after_preparation(mcp, monkeypatch, operation, moved):
     store = mcp.memory_store
     entered, release = Event(), Event()
     prepare = server._prepare_trace_indices
@@ -196,7 +197,8 @@ def test_apply_uses_current_feedback_and_scope_after_preparation(mcp, monkeypatc
                 foreign = await asyncio.wait_for(call(peer, "memory_recall", query="Cobalt registry certificates"), 3)
                 with MemoryStore(store.db_path) as writer:
                     current = writer.get_node(original)
-                    writer.update_node(original, context={**current.context, "scope": "project:current"},
+                    scope = "project:current" if moved else current.scope
+                    writer.update_node(original, context={**current.context, "scope": scope},
                                        stats={"usefulness_score": 9.0})
                     concurrent = writer.append_trace(CONTENT, {
                         "scope": "global",
@@ -210,12 +212,12 @@ def test_apply_uses_current_feedback_and_scope_after_preparation(mcp, monkeypatc
             assert store.get_recall_event(first["recall_event_id"]).feedback_trace_id == current.id
             assert store.get_recall_event(own["recall_event_id"]).feedback_trace_id == current.id
             assert store.get_recall_event(foreign["recall_event_id"]).feedback_trace_id is None
-            assert result["feedback_marks"]["accepted"] == 1
+            assert result["feedback_marks"]["by_reason"] == ({"scope_changed": 1} if moved else {})
+            assert store.credited_node_ids(own["recall_event_id"]) == (set() if moved else {original})
             if operation == "teach":
-                assert current.scope == "project:current"
-                # Accepted used credit clamps the current original score to 1
-                # before teach derives the corrective score.
-                assert current.usefulness_score == 2.0
+                assert current.scope == scope
+                # Only accepted credit clamps the original score before correction.
+                assert current.usefulness_score == (10.0 if moved else 2.0)
                 old = await call(peer, "memory_lookup", node_id=original)
                 assert old["results"][0]["superseded"]
             else:

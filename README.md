@@ -44,15 +44,14 @@ shared protocol producer in `server.py`. Caller/session attribution and the
 once-only credit shared by lookup, explicit use and grounded feedback retain
 their ordinary boundaries.
 
-Ranked feedback follows the complete source version recorded at recall,
-including for snippets, duplicates and below-threshold references.
-A proven mismatch excludes that occurrence from
-learning and from the IDF calculation for other results. Original ranks,
-provenance and closure remain intact. Lookup also checks the returned text
-against the source when applying numeric credit and again when writing query
-edges. Older receipts without a usable source digest remain eligible in the
-absence of conflicting evidence. Replaying a recorded attestation returns
-its saved verdict.
+Ranked feedback checks the result node's scope and complete content digest,
+including for snippets, duplicates and below-threshold references. Each
+known field on an older receipt counts independently. A mismatch excludes
+that occurrence from learning and from the IDF calculation for other results.
+Original ranks, provenance and closure remain intact. Lookup also checks the
+returned scope and text against the source when applying numeric credit and
+again when writing query edges. A caller's scope mismatch alone does not
+invalidate a read. Replaying a recorded attestation returns its saved verdict.
 
 To mark knowledge read from a recall map, pass the medoid's `node_id` and
 the originating response's `recall_event_id` as `map_event_id` to

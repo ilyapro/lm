@@ -22,7 +22,7 @@ from living_memory import storage as storage_module
 from living_memory.query_anchors import resolve_query_anchor, upsert_anchor
 from living_memory.scope import normalize_scope
 from living_memory.storage import (
-    ChunkEmbedder, MemoryStore, NodeContent, NodeFeedbackStats, recall_fingerprint,
+    ChunkEmbedder, MemoryStore, NodeContent, NodeFeedbackStats, SourceVersion, recall_fingerprint,
 )
 from living_memory.temporal import parse_timestamp
 
@@ -96,6 +96,7 @@ EXPLICIT_MARK_REJECT_REASONS: tuple[str, ...] = (
     "no_transport",
     "not_delivered",
     "content_changed",
+    "scope_changed",
     "unconfirmed",
 )
 
@@ -441,18 +442,22 @@ def apply_retrieval_feedback(
     return FeedbackUpdate(node=updated_node, weights=weights)
 
 
-def _source_version(result: Mapping[str, Any]) -> str | None:
-    """Only a complete source digest proves a version, even for excerpts."""
+def _source_version(result: Mapping[str, Any]) -> SourceVersion | None:
+    """The result owns its scope, even on a broad recall or an old receipt."""
+    scope = result.get("scope")
+    scope = scope.strip() if isinstance(scope, str) else None
     delivery = result.get("delivery")
     source = delivery.get("content_sha256") if isinstance(delivery, Mapping) else None
-    if isinstance(source, str) and re.fullmatch(r"[0-9a-fA-F]{64}", source):
-        return source.lower()
-    return None
+    digest = source.lower() if isinstance(source, str) and re.fullmatch(r"[0-9a-fA-F]{64}", source) else None
+    return SourceVersion(scope, digest) if scope or digest else None
 
 
-def matches_source(result: Mapping[str, Any], content: str) -> bool:
+def matches_source(result: Mapping[str, Any], node: Node | NodeContent) -> bool:
     version = _source_version(result)
-    return version is None or version == storage_module._content_fingerprint(content)
+    if version is None:
+        return True
+    digest = storage_module._content_fingerprint(node.content) if version.fingerprint else None
+    return version.mismatch(node.scope, digest) is None
 
 
 class _ObservedGrounding:
@@ -593,7 +598,7 @@ def apply_pending_recall_feedback(
                 source_traces.append(node_id)
 
             if reinforce_results and (policy == "all" or not result.get("withheld")):
-                if matches_source(result, node.content):
+                if matches_source(result, node):
                     resolved.append((rank, result, node))
 
         # Grade matching sources together: the IDF index is shared by the
@@ -702,7 +707,7 @@ def apply_lookup_credit(
     transport_session_id: str | None,
     occurred_at: str | datetime,
     *,
-    returned_content: Mapping[str, str] | None = None,
+    returned: Mapping[str, Mapping[str, Any]] | None = None,
     preparation: Mapping[tuple[str, str], Sequence[float]] | None = None,
 ) -> LookupCredit:
     """Credit a same-session id-fetch of delivered nodes as usage. Never raises.
@@ -755,18 +760,19 @@ def apply_lookup_credit(
         hits = _current_deliveries(store, returned_ids, transport_session_id, lookup_at)
         events: dict[str, RecallEventHeader] = {}
         anchor_work: dict[str, tuple[RecallEventHeader, list[str]]] = {}
-        versions: dict[str, str] = {}
+        versions: dict[str, SourceVersion] = {}
         for node_id, hit in hits.items():
             event_id, rank, result = hit["event_id"], hit["rank"], hit["result"]
             try:
                 version = _source_version(result)
-                if returned_content is not None:
-                    read = storage_module._content_fingerprint(returned_content[node_id])
-                    if version is not None and version != read:
+                if returned is not None:
+                    entry = returned[node_id]
+                    scope, digest = entry["scope"], storage_module._content_fingerprint(entry["content"])
+                    if version is not None and version.mismatch(scope, digest):
                         continue
-                    version = read
+                    version = SourceVersion(scope, digest)
                 with store.transaction(immediate=True):
-                    if version is not None and store.changed_node_contents({node_id: version}):
+                    if version is not None and store.changed_node_sources({node_id: version}):
                         continue
                     if not store.claim_recall_credit(
                         event_id, node_id, basis="lookup", source_id=str(lookup_event_id)
@@ -1070,12 +1076,10 @@ def apply_explicit_marks(
         # validation, audit and all feedback effects to one writer snapshot.
         with store.transaction(immediate=True):
             try:
-                rejected = store.changed_node_contents(versions)
-                reason = "content_changed"
+                rejected = store.changed_node_sources(versions)
             except Exception:
                 _LOG.warning("explicit source verification failed", exc_info=True)
-                rejected = set(versions)
-                reason = "unconfirmed"
+                rejected = dict.fromkeys(versions, "unconfirmed")
             current = {row["node_id"] for row in store.current_map_reads(reads)} if reads else set()
             for mark in marks:
                 if not mark.accepted:
@@ -1086,7 +1090,7 @@ def apply_explicit_marks(
                     mark.event = None
                 elif mark.node_id in rejected:
                     mark.accepted = False
-                    mark.reject_reason = reason
+                    mark.reject_reason = rejected[mark.node_id]
             try:
                 _record_explicit_marks(store, outcome, via_tool, source_id, transport_session_id,
                                        agent, preparation)
@@ -1272,7 +1276,7 @@ def _feedback_queries(
                 event_index, {
                     node.id: node.content for result in event.results
                     if (node := sources.get(str(result.get("node_id") or ""))) is not None
-                    and matches_source(result, node.content)
+                    and matches_source(result, node)
                 },
             )
             if any(verdict.grounded for verdict in verdicts.values()):
@@ -1367,7 +1371,7 @@ def _apply_query_feedback(
     work: Sequence[tuple[RecallEventHeader, tuple[str, ...], tuple[str, ...]]],
     *,
     irrelevant_work: Sequence[tuple[RecallEventHeader, Sequence[str]]] = (),
-    lookup_versions: Mapping[str, str] | None = None,
+    lookup_versions: Mapping[str, SourceVersion] | None = None,
     preparation: Mapping[tuple[str, str], Sequence[float]] | None = None,
 ) -> list[str]:
     """Share query preparation across independent feedback effects. Never raises.
@@ -1441,7 +1445,7 @@ def _apply_query_feedback(
                     # read again under the writer that owns the optional edges.
                     with store.transaction(immediate=True) if lookup_versions else nullcontext():
                         if lookup_versions:
-                            changed = store.changed_node_contents({
+                            changed = store.changed_node_sources({
                                 key: lookup_versions[key] for key in targets if key in lookup_versions
                             })
                             targets = tuple(target for target in targets if target not in changed)

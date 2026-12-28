@@ -414,7 +414,7 @@ def _resolve_attestation(
         if not node_id or result.get("withheld"):
             continue
         node = store.get_node(node_id)
-        if node is None or node.decayed or not feedback.matches_source(result, node.content):
+        if node is None or node.decayed or not feedback.matches_source(result, node):
             continue
         resolved.append((rank, dict(result), node))
 

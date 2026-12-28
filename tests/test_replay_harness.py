@@ -664,7 +664,7 @@ def test_lookup_ab_matches_live_owner(
 
     def delivery(name, at, transport="reader", closed=True, complete=True):
         scope = f"project:{name}"
-        result = result_dict(target.id, 1, vector=1.0, scope=scope)
+        result = result_dict(target.id, 1, vector=1.0, scope=target.scope)
         if not complete:
             del result["methods"]
         event = store.record_recall_event(
@@ -743,7 +743,7 @@ def test_lookup_receipts_in_credit_ab(tmp_path, monkeypatch, actions, owners, re
         if action in ("A", "B", "holdout"):
             event = store.record_recall_event(
                 query=action, scope=f"project:{action}",
-                results=[result_dict(node.id, 1, vector=1.0)],
+                results=[result_dict(node.id, 1, vector=1.0, scope=node.scope)],
                 ambient_context={"transport_session_id": "reader"},
             )
             deliveries[action] = event.id
