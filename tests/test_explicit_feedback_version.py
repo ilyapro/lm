@@ -148,7 +148,7 @@ def test_unavailable_version_read_keeps_carrier_without_credit(runtime, monkeypa
     def fail(versions):
         raise RuntimeError("unavailable source fingerprints")
 
-    monkeypatch.setattr(store, "changed_node_contents", fail)
+    monkeypatch.setattr(store, "changed_node_sources", fail)
     result = _remember(mcp, UNRELATED_TRACE, used=[full.id], irrelevant=[snippet.id])
     assert store.get_node(result["node"]["id"]).content == UNRELATED_TRACE
     assert result["feedback_marks"] == {

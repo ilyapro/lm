@@ -72,14 +72,14 @@ def test_lookup_rechecks_optional_targets_after_numeric_commit(runtime, monkeypa
 
 def test_lookup_version_failure_keeps_response_audit_and_other_pair(runtime, monkeypatch):
     mcp, store, full, snippet, event = runtime
-    changed = store.changed_node_contents
+    changed = store.changed_node_sources
 
     def fail_one(versions):
         if full.id in versions:
             raise RuntimeError("unavailable fingerprint")
         return changed(versions)
 
-    monkeypatch.setattr(store, "changed_node_contents", fail_one)
+    monkeypatch.setattr(store, "changed_node_sources", fail_one)
     reply = mcp.tools["memory_lookup"](node_ids=[full.id, snippet.id])
     assert [r["content"] for r in reply["results"]] == [full.content, snippet.content]
     assert len(_lookup_events(store)) == 2
