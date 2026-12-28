@@ -77,6 +77,10 @@ def evidence_spans(content: str) -> tuple[str, list[tuple[str, int, int]]]:
             # Unframed labels are textual hints only. Even a real ID may be a quote.
             if not fence and len(labels) > 1:
                 heading += "\n[Unverified source labels]"
+                # A source occurs only once. Conflicting hints must not split
+                # a qualification from the quoted line that follows it.
+                if len({label[1] for label in labels}) != len(labels):
+                    return heading, [("> ", labels[0].start() + 1, len(content))]
             return heading, [
                 (label[1], label.end(), labels[i + 1].start() if i + 1 < len(labels) else len(content))
                 for i, label in enumerate(labels)

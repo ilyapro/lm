@@ -464,8 +464,9 @@ before each source label separates records. Its width is absent from the
 records themselves, so quoted labels stay inside the verbatim source text.
 Excerpts retain the heading and source labels and quote embedded list lines
 with `> `. In older, unframed excerpts, `[Unverified source labels]` warns
-that apparent boundaries may be quotes. Check the original traces before
-relying on those attributions.
+that apparent boundaries may be quotes. A repeated label makes the grouping
+ambiguous, so delivery quotes the text without assigning sources. Check the
+original traces before relying on unverified labels.
 
 Semantic retrieval
 carries the winning chunk's verified source address into delivery. All conservative

@@ -422,10 +422,10 @@ def test_evidence_label_in_source_through_mcp(tmp_path, monkeypatch, budget, sem
     mcp = server.create_mcp_server(tmp_path / "memory.sqlite3")
     store = mcp.memory_store
     context = {"scope": SCOPE}
-    quote = "Never release the lilac seal!"
-    neighbour = "Keep the brass key."
+    quote = "Lift the seal!"
+    neighbour = "Keep the brass keys."
     b = store.append_trace(neighbour + " " + BACKGROUND * 3, {**context, "timestamp": "2025-01-01T00:00:00Z"})
-    a = store.append_trace(BACKGROUND * 3 + f"Log entry:\n- {b.id}: {quote}", context)
+    a = store.append_trace(BACKGROUND * 3 + f"Do not:\n- {b.id}: {quote}", context)
     if legacy:
         content = f"Evidence: logs (case records, not steps)\n- {a.id}: {a.content}\n- {b.id}: {b.content}"
     else:
@@ -447,12 +447,13 @@ def test_evidence_label_in_source_through_mcp(tmp_path, monkeypatch, budget, sem
             assert fact in body and "[Context omitted]" in body
             if legacy:
                 assert "[Unverified source labels]" in body
+                assert f"\n- {b.id}: " not in body
             else:
                 assert "[Unverified" not in body
                 label = body[:body.index(fact)].rsplit("\n- ", 1)[-1]
                 assert label.startswith(owner.id + ": ")
-                if target == "quote":
-                    assert f"Log entry:\n> - {b.id}: {quote}" in body
+            if target == "quote":
+                assert f"Do not:\n> - {b.id}: {quote}" in body
             assert entry["content_ref"] == {"node_id": carrier.id, "full_content_chars": len(content)}
             lookup = _structured(await client.call_tool("memory_lookup", {"node_ids": [carrier.id, a.id, b.id]}))
             assert {item["id"]: item["content"] for item in lookup["results"]} == {
