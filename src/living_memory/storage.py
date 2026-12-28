@@ -165,7 +165,10 @@ def _recall_label_key(label: str) -> str:
     predicate still decides equality when two long labels share their ends.
     """
     raw = f"CAST({label} AS BLOB)"
-    return f"CAST(substr({raw}, 1, 32) || substr(substr({raw}, 33), -32) AS BLOB)"
+    return (
+        f"CASE WHEN length({raw}) <= 64 THEN {label} "
+        f"ELSE CAST(substr({raw}, 1, 32) || substr({raw}, -32) AS BLOB) END"
+    )
 
 
 _RECALL_LABEL = "COALESCE(NULLIF(task_pattern, ''), task, '')"
@@ -1592,7 +1595,7 @@ class RecallWork:
         return (
             f"scope = ? AND {_RECALL_LABEL_KEY} = {_recall_label_key('?')} "
             f"AND {_RECALL_TRANSPORT} IS ? AND {_RECALL_LABEL} = ?",
-            (self.scope, label, label, transport, label),
+            (self.scope, label, label, label, label, transport, label),
         )
 
 
@@ -6234,7 +6237,7 @@ class MemoryStore:
                 if task_pattern and scope is not None:
                     key = _recall_label_key("?")
                     clauses.append(f"{_RECALL_LABEL_KEY} IN ({key}, {key})")
-                    params.extend([task_pattern, task_pattern, task or "", task or ""])
+                    params.extend([task_pattern] * 4 + [task or ""] * 4)
             elif task is not None:
                 clauses.append("task = ?")
                 params.append(task)
@@ -11831,7 +11834,8 @@ class MemoryStore:
                     WHERE instr(context, '\\u0000') > 0 AND decayed = 0;
 
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_nodes_id_decayed
-                    ON nodes(id, decayed);                """
+                    ON nodes(id, decayed);
+                """
             )
             self._ensure_index_sql("idx_nodes_active_scope_source", _ACTIVE_SCOPE_SOURCE_INDEX_SQL)
             self._conn.execute(
