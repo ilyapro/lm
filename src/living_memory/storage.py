@@ -5604,17 +5604,8 @@ class MemoryStore:
     ) -> None:
         """Mark every open delivery window this lookup lands inside as followed.
 
-        Match (delivered_at, outcome_end] without narrowing the
-        match.  The correlation is global because the two ends of it sit on
-        different MCP connections by construction — the dashboard probe that
-        offers a card and the agent that fetches it are separate transports —
-        so a transport-scoped join would match nothing and report a permanent
-        absence.  What makes the looser join honest is the rarity of the act:
-        an id-fetch names one exact ULID, which a caller only has because
-        something handed it over.
-
-        A window still recorded as unobservable is promoted rather than
-        skipped: evidence of a fetch outranks not knowing.
+        A card and its fetch can use different connections. Match the node
+        globally in (delivered_at, outcome_end], including unknown windows.
         """
 
         self._conn.executemany(
@@ -6098,7 +6089,14 @@ class MemoryStore:
         if outcome_end is None:  # pragma: no cover - normalized table invariant
             self._mark_recall_history_unavailable("malformed_event_timestamp")
             return
-        if existing is not None and existing.keys() == set(delivered_ids):
+        if existing is None or existing.keys() - set(delivered_ids):
+            marks = ",".join("?" for _ in delivered_ids)
+            self._conn.execute(
+                f"DELETE FROM {RECALL_DELIVERY_HISTORY_TABLE} "
+                f"WHERE delivery_event_id = ? AND node_id NOT IN ({marks})",
+                (event_id, *delivered_ids),
+            )
+        if existing:
             # Lookups eagerly mark hits. An unrelated first lookup can also
             # make a previously unknown absence observable at late attach.
             if None in existing.values():
@@ -6110,14 +6108,7 @@ class MemoryStore:
                             WHERE delivery_event_id = ? AND lookup_consumed IS NULL""",
                         (event_id,),
                     )
-            return
-        if existing is None or existing.keys() - set(delivered_ids):
-            marks = ",".join("?" for _ in delivered_ids)
-            self._conn.execute(
-                f"DELETE FROM {RECALL_DELIVERY_HISTORY_TABLE} "
-                f"WHERE delivery_event_id = ? AND node_id NOT IN ({marks})",
-                (event_id, *delivered_ids),
-            )
+            delivered_ids = [node_id for node_id in delivered_ids if node_id not in existing]
         if not delivered_ids:
             return
         lookup_consumed = self._lookup_outcomes(delivered_ids, delivered_at, outcome_end)
@@ -12304,8 +12295,9 @@ class MemoryStore:
         ):
             return
 
-        # Validate before writing so malformed input leaves no partial projection.
-        events = []
+        class MalformedHistory(Exception):
+            pass
+
         rows = self._conn.execute(
             """
             SELECT id, created_at, transport_session_id, scope, task,
@@ -12313,33 +12305,33 @@ class MemoryStore:
             FROM recall_events
             ORDER BY created_at, rowid
             """
-        ).fetchall()
-        for row in rows:
-            occurred_at = _normalize_recall_history_instant(row["created_at"])
-            results = _decode_recall_results(row["results"])
-            map_ok, recall_map = _decode_recall_map(row["recall_map"])
-            if occurred_at is None or results is None or not map_ok:
-                reason = (
-                    "malformed_legacy_timestamp"
-                    if occurred_at is None
-                    else "malformed_legacy_results"
-                    if results is None
-                    else "malformed_legacy_recall_map"
-                )
-                self._mark_recall_history_unavailable(reason)
-                return
-            events.append((row, occurred_at, _recall_result_node_ids(results), recall_map))
-
-        for row, occurred_at, result_ids, recall_map in events:
-            self._record_recall_history_event(
-                event_id=str(row["id"]),
-                occurred_at=occurred_at,
-                transport_session_id=_optional_str(row["transport_session_id"] or None),
-                scope=str(row["scope"]),
-                task=_optional_str(row["task"] or None),
-                result_ids=result_ids,
-                recall_map=recall_map,
-            )
+        )
+        # Stream inside a savepoint. A bad row rolls back the partial rebuild
+        # while the unavailable verdict still commits with the schema.
+        try:
+            with closing(rows), self.transaction():
+                for row in rows:
+                    occurred_at = _normalize_recall_history_instant(row["created_at"])
+                    if occurred_at is None:
+                        raise MalformedHistory("malformed_legacy_timestamp")
+                    results = _decode_recall_results(row["results"])
+                    if results is None:
+                        raise MalformedHistory("malformed_legacy_results")
+                    map_ok, recall_map = _decode_recall_map(row["recall_map"])
+                    if not map_ok:
+                        raise MalformedHistory("malformed_legacy_recall_map")
+                    self._record_recall_history_event(
+                        event_id=str(row["id"]),
+                        occurred_at=occurred_at,
+                        transport_session_id=_optional_str(row["transport_session_id"] or None),
+                        scope=str(row["scope"]),
+                        task=_optional_str(row["task"] or None),
+                        result_ids=_recall_result_node_ids(results),
+                        recall_map=recall_map,
+                    )
+        except MalformedHistory as exc:
+            self._mark_recall_history_unavailable(str(exc))
+            return
 
         self._conn.execute(
             f"""

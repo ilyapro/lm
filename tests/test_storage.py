@@ -814,7 +814,10 @@ def test_recall_history_backfill_is_idempotent_and_malformed_legacy_is_unavailab
         assert store.connection.execute(
             f"SELECT COUNT(*) FROM {RECALL_DELIVERY_HISTORY_TABLE}"
         ).fetchone()[0] == row_count
-        store.connection.execute("UPDATE recall_events SET results = '{'")
+        bad = _record_event_at(
+            store, monkeypatch, "2026-04-02T00:00:00Z", results=_organic_tail("BAD", "TAIL")
+        )
+        store.connection.execute("UPDATE recall_events SET results = '{' WHERE id = ?", (bad.id,))
         for table in (
             RECALL_DELIVERY_HISTORY_TABLE,
             RECALL_HISTORY_EVENT_TABLE,
@@ -828,6 +831,7 @@ def test_recall_history_backfill_is_idempotent_and_malformed_legacy_is_unavailab
             f"SELECT complete, unavailable_reason FROM {RECALL_DELIVERY_HISTORY_STATE_TABLE}"
         ).fetchone()
         assert tuple(state) == (0, "malformed_legacy_results")
+        assert not store.connection.execute("SELECT 1 FROM recall_history_events").fetchone()
 
 
 def _lookup_column(store: MemoryStore, node_id: str) -> list:
@@ -1176,8 +1180,8 @@ def test_legacy_delivery_evidence_survives_open_map_changes_and_rebuild(tmp_path
             results=_organic_tail("A", "new"), transport="T",
         )
         store.attach_recall_map(old.id, {"clusters": [{"medoid": {"node_id": "B"}}]})
-        unknown = 0 if version == 2 else None
-        expected = [historical, ("B", None, None, None, unknown), ("A", None, None, None, unknown)]
+        lookup = 0 if version == 2 else None
+        expected = [historical, ("B", None, None, None, lookup), ("A", None, None, None, lookup)]
         assert outcomes() == expected
         conn.execute("DELETE FROM recall_delivery_history_state")
         conn.commit()

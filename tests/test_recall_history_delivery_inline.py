@@ -36,7 +36,7 @@ def _trace_history_sql(store: MemoryStore) -> Counter[str]:
             counts["select_history_event_by_id"] += 1
         elif norm.startswith(f"UPDATE {RECALL_DELIVERY_HISTORY_TABLE} "):
             counts["update_delivery_outcomes"] += 1
-        elif RECALL_HISTORY_RESULT_TABLE in norm:
+        elif RECALL_HISTORY_RESULT_TABLE in norm.split():
             counts["result_table_access"] += 1
         elif (
             f"DELETE FROM {RECALL_DELIVERY_HISTORY_TABLE} WHERE delivery_event_id =" in norm
@@ -197,7 +197,7 @@ def test_late_attach_recall_map_reads_event_once_and_inlines_outcomes(
         assert counts["select_history_event_by_id"] == 1
         assert counts["update_delivery_outcomes"] == 0
         assert counts["delete_delivery_history"] == 0
-        assert counts["insert_delivery_history"] == 3
+        assert counts["insert_delivery_history"] == 2
         assert _delivery_rows(store, ev_tail) == [
             ("N-A", "2026-06-01T00:00:00.000000Z", "2026-06-02T00:00:00.000000Z", "T1", "project:inline", "task-1", None),
             ("N-MEDOID", "2026-06-01T00:00:00.000000Z", "2026-06-02T00:00:00.000000Z", "T1", "project:inline", "task-1", None),
