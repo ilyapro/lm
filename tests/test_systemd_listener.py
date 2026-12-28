@@ -1,4 +1,4 @@
-"""Tests for systemd FDSTORE loopback HTTP listening-socket handoff."""
+"""Tests for systemd FDSTORE loopback listener handoff across all LM transports."""
 
 from __future__ import annotations
 
@@ -34,23 +34,19 @@ _SRC_DIR = str(Path(__file__).resolve().parent.parent / "src")
 
 
 def _free_port(host: str = "127.0.0.1") -> int:
-    family = socket.AF_INET6 if ":" in host else socket.AF_INET
-    with socket.socket(family, socket.SOCK_STREAM) as sock:
-        if family == socket.AF_INET6 and hasattr(socket, "IPV6_V6ONLY"):
-            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-        sock.bind((host, 0))
+    with _bind_loopback_listener(host, 0) as sock:
         return int(sock.getsockname()[1])
 
 
 def _bind_loopback_listener(host: str = "127.0.0.1", port: int = 0) -> socket.socket:
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
-    sock = socket.socket(family, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    if family == socket.AF_INET6 and hasattr(socket, "IPV6_V6ONLY"):
-        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-    sock.bind((host, port))
-    sock.listen(64)
-    return sock
+    return socket.create_server((host, port), family=family, backlog=64)
+
+
+def _assert_port_refused(host: str, port: int) -> None:
+    with pytest.raises((ConnectionRefusedError, OSError)):
+        with socket.create_connection((host, port), timeout=1.0):
+            pass
 
 
 def _server_env(
@@ -89,29 +85,32 @@ def _server_env(
 def _server_cmd(
     db_path: Path,
     *,
+    transport: str = "http",
     host: str = "127.0.0.1",
-    port: int,
+    port: int | None = None,
     extra: tuple[str, ...] = (),
 ) -> list[str]:
-    return [
+    cmd = [
         sys.executable,
         "-m",
         "living_memory.server",
         "--db",
         str(db_path),
         "--transport",
-        "http",
-        "--host",
-        host,
-        "--port",
-        str(port),
-        *extra,
+        transport,
     ]
+    if transport != "stdio":
+        assert port is not None
+        cmd.extend(["--host", host, "--port", str(port)])
+    cmd.extend(extra)
+    return cmd
 
 
 def _terminate_process(proc: subprocess.Popen[str] | None) -> None:
     if proc is None or proc.poll() is not None:
         return
+    if proc.stdin is not None and proc.stdin.closed:
+        proc.stdin = None
     proc.terminate()
     try:
         proc.communicate(timeout=5)
@@ -120,20 +119,22 @@ def _terminate_process(proc: subprocess.Popen[str] | None) -> None:
         proc.communicate(timeout=5)
 
 
-class _MockNotifyServer:
-    """In-test AF_UNIX SOCK_DGRAM receiver emulating systemd's NOTIFY_SOCKET."""
+class _MockSystemdManager:
+    """In-test AF_UNIX SOCK_DGRAM manager emulating systemd's fdstore lifecycle."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         self.sock.bind(str(path))
         self.sock.settimeout(5.0)
-        self.received_fds: list[int] = []
+        self.stored_fds: dict[str, list[int]] = {}
 
     def recv(self, timeout: float = 5.0) -> tuple[str, list[int]]:
+        """Receive one notify datagram and apply FDSTORE/FDSTOREREMOVE to manager state."""
+
         self.sock.settimeout(timeout)
         fds = array.array("i")
-        msg, ancdata, _flags, _addr = self.sock.recvmsg(
+        msg_bytes, ancdata, _flags, _addr = self.sock.recvmsg(
             4096, socket.CMSG_SPACE(16 * fds.itemsize)
         )
         for cmsg_level, cmsg_type, cmsg_data in ancdata:
@@ -142,19 +143,41 @@ class _MockNotifyServer:
                     cmsg_data[: len(cmsg_data) - (len(cmsg_data) % fds.itemsize)]
                 )
         got = list(fds)
-        self.received_fds.extend(got)
-        return msg.decode("utf-8", errors="replace"), got
+        msg = msg_bytes.decode("utf-8", errors="replace")
+        fields: dict[str, str] = {}
+        for line in msg.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                fields[k] = v
+        fd_name = fields.get("FDNAME", "stored")
+        if fields.get("FDSTOREREMOVE") == "1":
+            for old_fd in self.stored_fds.pop(fd_name, ()):
+                try:
+                    os.close(old_fd)
+                except OSError:
+                    pass
+        if fields.get("FDSTORE") == "1" and got:
+            self.stored_fds.setdefault(fd_name, []).extend(got)
+        elif got:
+            self.stored_fds.setdefault(fd_name, []).extend(got)
+        return msg, got
 
-    def close_received_fds(self) -> None:
-        for fd in self.received_fds:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        self.received_fds.clear()
+    def store_local_fd(self, fd: int, *, name: str = sl.LISTENER_FD_NAME) -> int:
+        dup = os.dup(fd)
+        self.stored_fds.setdefault(name, []).append(dup)
+        return dup
+
+    def close_stored_fds(self) -> None:
+        for fd_list in self.stored_fds.values():
+            for fd in fd_list:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self.stored_fds.clear()
 
     def close(self) -> None:
-        self.close_received_fds()
+        self.close_stored_fds()
         self.sock.close()
         try:
             self.path.unlink()
@@ -240,50 +263,90 @@ def _wait_for_health(
     raise AssertionError(f"/health did not become ready on {base_url}")
 
 
+def _spawn_with_listen_fds(
+    cmd: list[str],
+    *,
+    env: dict[str, str],
+    listen_fds: list[tuple[int, str]],
+    stdin: Any = None,
+) -> subprocess.Popen[str]:
+    """Spawn a child with ``listen_fds`` placed consecutively from fd 3 and LISTEN_* set."""
+
+    assert listen_fds
+    dup_pairs = [(os.dup(fd), name) for fd, name in listen_fds]
+    # Use fcntl.fcntl(fd, fcntl.F_DUPFD, base) to avoid target-range collisions when dup2'ing to 3..3+N-1.
+    trampoline = (
+        "import fcntl, json, os, sys\n"
+        "src_fds = json.loads(sys.argv[1])\n"
+        "fd_names = json.loads(sys.argv[2])\n"
+        "target_cmd = json.loads(sys.argv[3])\n"
+        "safe_base = max([3 + len(src_fds), *src_fds]) + 1\n"
+        "staged = []\n"
+        "for fd in src_fds:\n"
+        "    tmp = fcntl.fcntl(fd, fcntl.F_DUPFD, safe_base)\n"
+        "    os.close(fd)\n"
+        "    staged.append(tmp)\n"
+        "for idx, tmp in enumerate(staged):\n"
+        "    target_fd = 3 + idx\n"
+        "    os.dup2(tmp, target_fd)\n"
+        "    os.close(tmp)\n"
+        "    os.set_inheritable(target_fd, True)\n"
+        "os.environ['LISTEN_PID'] = str(os.getpid())\n"
+        "os.environ['LISTEN_FDS'] = str(len(staged))\n"
+        "os.environ['LISTEN_FDNAMES'] = ':'.join(fd_names)\n"
+        "os.execv(target_cmd[0], target_cmd)\n"
+    )
+    try:
+        return subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                trampoline,
+                json.dumps([fd for fd, _ in dup_pairs]),
+                json.dumps([name for _, name in dup_pairs]),
+                json.dumps(cmd),
+            ],
+            env=dict(env),
+            pass_fds=tuple(fd for fd, _ in dup_pairs),
+            stdin=stdin,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    finally:
+        for fd, _ in dup_pairs:
+            os.close(fd)
+
+
 def _spawn_with_listen_fd(
     cmd: list[str],
     *,
     env: dict[str, str],
     listen_fd: int,
     fd_name: str = sl.LISTENER_FD_NAME,
+    stdin: Any = None,
 ) -> subprocess.Popen[str]:
-    """Spawn a child process with ``listen_fd`` placed at fd 3 and LISTEN_* set."""
-
-    dup_fd = os.dup(listen_fd)
-    trampoline = (
-        "import json, os, sys\n"
-        "src_fd = int(sys.argv[1])\n"
-        "fd_name = sys.argv[2]\n"
-        "target_cmd = json.loads(sys.argv[3])\n"
-        "if src_fd != 3:\n"
-        "    os.dup2(src_fd, 3)\n"
-        "    os.close(src_fd)\n"
-        "os.set_inheritable(3, True)\n"
-        "os.environ['LISTEN_PID'] = str(os.getpid())\n"
-        "os.environ['LISTEN_FDS'] = '1'\n"
-        "os.environ['LISTEN_FDNAMES'] = fd_name\n"
-        "os.execv(target_cmd[0], target_cmd)\n"
+    return _spawn_with_listen_fds(
+        cmd,
+        env=env,
+        listen_fds=[(listen_fd, fd_name)],
+        stdin=stdin,
     )
-    try:
-        return subprocess.Popen(
-            [sys.executable, "-c", trampoline, str(dup_fd), fd_name, json.dumps(cmd)],
-            env=dict(env),
-            pass_fds=(dup_fd,),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-    finally:
-        os.close(dup_fd)
 
 
 def test_parse_fixed_loopback_endpoint_allows_only_fixed_numeric_loopback() -> None:
     assert sl.parse_fixed_loopback_endpoint("127.0.0.1", 8765) == (socket.AF_INET, "127.0.0.1", 8765)
-    assert sl.parse_fixed_loopback_endpoint("127.0.0.2", 8080) == (socket.AF_INET, "127.0.0.2", 8080)
+    assert sl.parse_fixed_loopback_endpoint("127.0.0.2", 8080, transport="sse") == (
+        socket.AF_INET,
+        "127.0.0.2",
+        8080,
+    )
     assert sl.parse_fixed_loopback_endpoint("::1", 8765) == (socket.AF_INET6, "::1", 8765)
     assert sl.parse_fixed_loopback_endpoint("[::1]", 8765) == (socket.AF_INET6, "::1", 8765)
     assert sl.parse_fixed_loopback_endpoint("0:0:0:0:0:0:0:1", 8765) == (socket.AF_INET6, "::1", 8765)
 
+    assert sl.parse_fixed_loopback_endpoint("127.0.0.1", 8765, transport="stdio") is None
+    assert sl.parse_fixed_loopback_endpoint("::1", 8765, transport="stdio") is None
     assert sl.parse_fixed_loopback_endpoint("localhost", 8765) is None
     assert sl.parse_fixed_loopback_endpoint("0.0.0.0", 8765) is None
     assert sl.parse_fixed_loopback_endpoint("::", 8765) is None
@@ -315,13 +378,14 @@ def test_claim_inherited_listener_enforces_pid_ownership_and_fdname() -> None:
     try:
         port = sock.getsockname()[1]
         fd = sock.fileno()
+        expected = sl.parse_fixed_loopback_endpoint("127.0.0.1", port)
 
         wrong_pid_env = {
             "LISTEN_PID": str(os.getpid() + 999999),
             "LISTEN_FDS": "1",
             "LISTEN_FDNAMES": sl.LISTENER_FD_NAME,
         }
-        assert sl.claim_inherited_listener("127.0.0.1", port, env=wrong_pid_env, fd_start=fd) is None
+        assert sl.claim_inherited_listener(expected, env=wrong_pid_env, fd_start=fd) is None
         assert "LISTEN_PID" in wrong_pid_env
         assert sock.getsockname()[1] == port
 
@@ -330,7 +394,7 @@ def test_claim_inherited_listener_enforces_pid_ownership_and_fdname() -> None:
             "LISTEN_FDS": "1",
             "LISTEN_FDNAMES": "unrelated-socket",
         }
-        assert sl.claim_inherited_listener("127.0.0.1", port, env=foreign_env, fd_start=fd) is None
+        assert sl.claim_inherited_listener(expected, env=foreign_env, fd_start=fd) is None
         assert "LISTEN_PID" not in foreign_env
         assert sock.getsockname()[1] == port
     finally:
@@ -349,7 +413,8 @@ def test_claim_inherited_listener_adopts_exact_match_and_sets_cloexec_nonblockin
         "LISTEN_FDS": "1",
         "LISTEN_FDNAMES": sl.LISTENER_FD_NAME,
     }
-    claimed = sl.claim_inherited_listener("127.0.0.1", port, env=env, fd_start=dup_fd)
+    expected = sl.parse_fixed_loopback_endpoint("127.0.0.1", port)
+    claimed = sl.claim_inherited_listener(expected, env=env, fd_start=dup_fd)
     try:
         assert claimed is not None
         assert "LISTEN_PID" not in env
@@ -363,20 +428,20 @@ def test_claim_inherited_listener_adopts_exact_match_and_sets_cloexec_nonblockin
             claimed.close()
 
 
-def test_claim_inherited_listener_rejects_mismatched_address_port_type_and_non_listening(
+def test_claim_inherited_listener_releases_unneeded_mismatched_invalid_and_duplicate_fds(
     tmp_path: Path,
 ) -> None:
-    notify = _MockNotifyServer(tmp_path / "notify.sock")
+    manager = _MockSystemdManager(tmp_path / "notify.sock")
     try:
-        def _run_reject_case(fd: int, host: str, port: int) -> None:
+        def _run_reject_case(fd: int, expected: sl.LoopbackEndpoint | None) -> None:
             env = {
                 "LISTEN_PID": str(os.getpid()),
                 "LISTEN_FDS": "1",
                 "LISTEN_FDNAMES": sl.LISTENER_FD_NAME,
-                "NOTIFY_SOCKET": str(notify.path),
+                "NOTIFY_SOCKET": str(manager.path),
             }
-            assert sl.claim_inherited_listener(host, port, env=env, fd_start=fd) is None
-            msg, recv_fds = notify.recv(timeout=2.0)
+            assert sl.claim_inherited_listener(expected, env=env, fd_start=fd) is None
+            msg, recv_fds = manager.recv(timeout=2.0)
             assert "FDSTOREREMOVE=1" in msg
             assert f"FDNAME={sl.LISTENER_FD_NAME}" in msg
             assert recv_fds == []
@@ -389,83 +454,328 @@ def test_claim_inherited_listener_rejects_mismatched_address_port_type_and_non_l
             sock.close()
             return dup_fd, bound_port
 
+        # No HTTP endpoint requested (e.g. stdio or non-loopback) releases the inherited fd.
+        fd_none, _ = _dup_and_close(_bind_loopback_listener("127.0.0.1", 0))
+        _run_reject_case(fd_none, None)
+
         fd_port, bound_port = _dup_and_close(_bind_loopback_listener("127.0.0.1", 0))
-        _run_reject_case(
-            fd_port,
-            "127.0.0.1",
-            bound_port + 1 if bound_port < 65535 else bound_port - 1,
-        )
+        other_port = bound_port + 1 if bound_port < 65535 else bound_port - 1
+        _run_reject_case(fd_port, sl.parse_fixed_loopback_endpoint("127.0.0.1", other_port))
 
         fd_wild, wild_port = _dup_and_close(_bind_loopback_listener("0.0.0.0", 0))
-        _run_reject_case(fd_wild, "127.0.0.1", wild_port)
-
-        fd_host, host_port = _dup_and_close(_bind_loopback_listener("127.0.0.1", 0))
-        _run_reject_case(fd_host, "localhost", host_port)
+        _run_reject_case(fd_wild, sl.parse_fixed_loopback_endpoint("127.0.0.1", wild_port))
 
         s_nolisten = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s_nolisten.bind(("127.0.0.1", 0))
         fd_nolisten, nolisten_port = _dup_and_close(s_nolisten)
-        _run_reject_case(fd_nolisten, "127.0.0.1", nolisten_port)
+        _run_reject_case(fd_nolisten, sl.parse_fixed_loopback_endpoint("127.0.0.1", nolisten_port))
 
         s_udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s_udp.bind(("127.0.0.1", 0))
         fd_udp, udp_port = _dup_and_close(s_udp)
-        _run_reject_case(fd_udp, "127.0.0.1", udp_port)
+        _run_reject_case(fd_udp, sl.parse_fixed_loopback_endpoint("127.0.0.1", udp_port))
 
         r_fd, w_fd = os.pipe()
         os.close(w_fd)
-        _run_reject_case(r_fd, "127.0.0.1", _free_port())
+        _run_reject_case(r_fd, sl.parse_fixed_loopback_endpoint("127.0.0.1", _free_port()))
 
-        fd_zero, _ = _dup_and_close(_bind_loopback_listener("127.0.0.1", 0))
-        _run_reject_case(fd_zero, "127.0.0.1", 0)
+        # Duplicate lm-http-listener fds are both closed and evicted.
+        s_dup1 = _bind_loopback_listener("127.0.0.1", 0)
+        s_dup2 = _bind_loopback_listener("127.0.0.1", 0)
+        dup_port = int(s_dup1.getsockname()[1])
+        base_fd = 100
+        while True:
+            busy = False
+            for candidate in (base_fd, base_fd + 1):
+                try:
+                    os.fstat(candidate)
+                    busy = True
+                    break
+                except OSError:
+                    pass
+            if not busy:
+                break
+            base_fd += 2
+        os.dup2(s_dup1.fileno(), base_fd)
+        os.dup2(s_dup2.fileno(), base_fd + 1)
+        s_dup1.close()
+        s_dup2.close()
+        dup_env = {
+            "LISTEN_PID": str(os.getpid()),
+            "LISTEN_FDS": "2",
+            "LISTEN_FDNAMES": f"{sl.LISTENER_FD_NAME}:{sl.LISTENER_FD_NAME}",
+            "NOTIFY_SOCKET": str(manager.path),
+        }
+        assert (
+            sl.claim_inherited_listener(
+                sl.parse_fixed_loopback_endpoint("127.0.0.1", dup_port),
+                env=dup_env,
+                fd_start=base_fd,
+            )
+            is None
+        )
+        msg_dup, recv_dup = manager.recv(timeout=2.0)
+        assert "FDSTOREREMOVE=1" in msg_dup and recv_dup == []
+        with pytest.raises(OSError):
+            os.fstat(base_fd)
+        with pytest.raises(OSError):
+            os.fstat(base_fd + 1)
     finally:
-        notify.close()
+        manager.close()
 
 
-def test_systemd_http_listener_stays_ordinary_without_fdstore_or_non_loopback(
+def test_systemd_listener_stays_ordinary_without_fdstore_or_non_loopback(
     tmp_path: Path,
 ) -> None:
-    """Outside systemd or for non-numeric/non-loopback configs, listener is a no-op."""
+    """Outside systemd, on stdio, or for non-numeric/non-loopback configs, listener is a no-op."""
 
-    with sl.systemd_http_listener(host="127.0.0.1", port=8765, env={}) as prepared:
+    with sl.systemd_listener(transport="http", host="127.0.0.1", port=8765, env={}) as prepared:
         assert prepared == sl.PreparedSystemdListener()
 
     notify_env = {"FDSTORE": "1", "NOTIFY_SOCKET": str(tmp_path / "notify.sock")}
+    with sl.systemd_listener(transport="stdio", host="127.0.0.1", port=8765, env=dict(notify_env)) as prepared:
+        assert prepared == sl.PreparedSystemdListener()
+
     for host, port in (("localhost", 8765), ("0.0.0.0", 8765), ("127.0.0.1", 0)):
-        with sl.systemd_http_listener(host=host, port=port, env=dict(notify_env)) as prepared:
+        with sl.systemd_listener(transport="http", host=host, port=port, env=dict(notify_env)) as prepared:
             assert prepared == sl.PreparedSystemdListener()
 
 
-def test_stdio_transport_ignores_fdstore_env(
+def test_stdio_transport_ignores_fdstore_env_without_inherited_fd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    called: list[bool] = []
+    called: list[dict[str, Any]] = []
 
     class _FakeStdioMCP:
         def run(self, **kwargs: Any) -> None:
-            called.append(True)
+            called.append(kwargs)
 
     monkeypatch.setenv("FDSTORE", "1")
     monkeypatch.setenv("NOTIFY_SOCKET", str(tmp_path / "missing.sock"))
     monkeypatch.setattr(server_module, "create_mcp_server", lambda **kwargs: _FakeStdioMCP())
 
     server_module.run_server(db_path=tmp_path / "stdio.sqlite3", transport="stdio")
-    assert called == [True]
+    assert called == [{"show_banner": False}]
+
+
+def test_http_to_stdio_releases_inherited_fd_in_child_and_manager_while_preserving_foreign_fd(
+    tmp_path: Path,
+) -> None:
+    """Real inherited fd 3 on HTTP->stdio is closed locally and in manager; foreign fd survives."""
+
+    manager = _MockSystemdManager(tmp_path / "notify.sock")
+    lm_sock = _bind_loopback_listener("127.0.0.1", 0)
+    foreign_sock = _bind_loopback_listener("127.0.0.1", 0)
+    probe_out = tmp_path / "probe.json"
+    release_gate = tmp_path / "release.gate"
+    proc: subprocess.Popen[str] | None = None
+    try:
+        lm_port = int(lm_sock.getsockname()[1])
+        foreign_port = int(foreign_sock.getsockname()[1])
+        stored_lm_fd = manager.store_local_fd(lm_sock.fileno(), name=sl.LISTENER_FD_NAME)
+        stored_foreign_fd = manager.store_local_fd(foreign_sock.fileno(), name="unrelated-helper")
+        lm_sock.close()
+        foreign_sock.close()
+
+        # Before transition, the manager-held listener accepts TCP connects.
+        with socket.create_connection(("127.0.0.1", lm_port), timeout=2.0):
+            pass
+
+        harness = (
+            "import json, os, socket, time\n"
+            "from pathlib import Path\n"
+            "from living_memory import server as server_module\n"
+            f"probe_out = Path({str(probe_out)!r})\n"
+            f"release_gate = Path({str(release_gate)!r})\n"
+            f"db_path = Path({str(tmp_path / 'stdio_probe.sqlite3')!r})\n"
+            "class _FakeStdioMCP:\n"
+            "    def run(self, **kwargs):\n"
+            "        try:\n"
+            "            os.fstat(3)\n"
+            "            fd3_open = True\n"
+            "        except OSError:\n"
+            "            fd3_open = False\n"
+            "        try:\n"
+            "            fd4_inheritable = os.get_inheritable(4)\n"
+            "            with socket.socket(fileno=os.dup(4)) as dup4:\n"
+            "                fd4_port = int(dup4.getsockname()[1])\n"
+            "                fd4_listening = dup4.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)\n"
+            "        except OSError as exc:\n"
+            "            fd4_inheritable = None\n"
+            "            fd4_port = None\n"
+            "            fd4_listening = str(exc)\n"
+            "        probe_out.write_text(json.dumps({\n"
+            "            'kwargs': kwargs,\n"
+            "            'fd3_open': fd3_open,\n"
+            "            'fd4_inheritable': fd4_inheritable,\n"
+            "            'fd4_port': fd4_port,\n"
+            "            'fd4_listening': fd4_listening,\n"
+            "            'listen_env': {k: os.environ.get(k) for k in ('LISTEN_PID', 'LISTEN_FDS', 'LISTEN_FDNAMES')},\n"
+            "        }), encoding='utf-8')\n"
+            "        deadline = time.monotonic() + 15.0\n"
+            "        while not release_gate.exists() and time.monotonic() < deadline:\n"
+            "            time.sleep(0.02)\n"
+            "server_module.create_mcp_server = lambda **kwargs: _FakeStdioMCP()\n"
+            "server_module.run_server(db_path=db_path, transport='stdio')\n"
+        )
+        env = _server_env(notify_socket=manager.path, fdstore="1")
+        proc = _spawn_with_listen_fds(
+            [sys.executable, "-c", harness],
+            env=env,
+            listen_fds=[
+                (stored_lm_fd, sl.LISTENER_FD_NAME),
+                (stored_foreign_fd, "unrelated-helper"),
+            ],
+        )
+
+        # Manager receives FDSTOREREMOVE=1 and drops its stored copy of lm-http-listener.
+        msg, recv_fds = manager.recv(timeout=5.0)
+        assert "FDSTOREREMOVE=1" in msg
+        assert f"FDNAME={sl.LISTENER_FD_NAME}" in msg
+        assert recv_fds == []
+        assert sl.LISTENER_FD_NAME not in manager.stored_fds
+        assert len(manager.stored_fds.get("unrelated-helper", ())) == 1
+
+        deadline = time.monotonic() + 10.0
+        while not probe_out.exists() and time.monotonic() < deadline:
+            assert proc.poll() is None, f"probe exited early: {proc.communicate()}"
+            time.sleep(0.02)
+        assert probe_out.exists(), "fake stdio mcp.run did not write probe output"
+
+        report = json.loads(probe_out.read_text(encoding="utf-8"))
+        assert report["kwargs"] == {"show_banner": False}
+        assert report["fd3_open"] is False
+        assert report["listen_env"] == {"LISTEN_PID": None, "LISTEN_FDS": None, "LISTEN_FDNAMES": None}
+        assert report["fd4_inheritable"] is True
+        assert report["fd4_port"] == foreign_port
+        assert report["fd4_listening"] == 1
+
+        # While the stdio process is STILL running inside mcp.run, both copies of
+        # lm-http-listener are closed so TCP connect to the old HTTP port is refused,
+        # while the foreign socket remains live.
+        assert proc.poll() is None
+        _assert_port_refused("127.0.0.1", lm_port)
+        with socket.create_connection(("127.0.0.1", foreign_port), timeout=2.0):
+            pass
+
+        release_gate.write_text("done", encoding="utf-8")
+        out, err = proc.communicate(timeout=10)
+        assert proc.returncode == 0, f"STDOUT:\n{out}\nSTDERR:\n{err}"
+        proc = None
+
+        with pytest.raises(socket.timeout):
+            manager.recv(timeout=0.3)
+    finally:
+        release_gate.write_text("done", encoding="utf-8")
+        _terminate_process(proc)
+        try:
+            lm_sock.close()
+        except OSError:
+            pass
+        try:
+            foreign_sock.close()
+        except OSError:
+            pass
+        manager.close()
+
+
+def test_real_server_http_to_stdio_transition_serves_stdio_and_releases_http_port(
+    tmp_path: Path,
+) -> None:
+    """Real living_memory.server HTTP cold start -> FDSTORE -> restart as real stdio releases port."""
+
+    pytest.importorskip("fastmcp")
+    pytest.importorskip("uvicorn")
+
+    port = _free_port()
+    db_path = tmp_path / "http_to_stdio.sqlite3"
+    manager = _MockSystemdManager(tmp_path / "notify.sock")
+    env = _server_env(notify_socket=manager.path, fdstore="1")
+
+    proc_http = subprocess.Popen(
+        _server_cmd(db_path, transport="http", port=port),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    proc_stdio: subprocess.Popen[str] | None = None
+    try:
+        health = _wait_for_health(f"http://127.0.0.1:{port}", proc_http)
+        assert health["ok"] is True
+
+        msg1, fds1 = manager.recv(timeout=5.0)
+        assert "FDSTORE=1" in msg1 and f"FDNAME={sl.LISTENER_FD_NAME}" in msg1
+        assert len(fds1) == 1
+        stored_fd = fds1[0]
+
+        proc_http.terminate()
+        proc_http.communicate(timeout=10)
+        proc_http = None
+
+        # Restart the same service as real stdio inheriting the stored HTTP listener at fd 3.
+        proc_stdio = _spawn_with_listen_fd(
+            _server_cmd(db_path, transport="stdio"),
+            env=env,
+            listen_fd=stored_fd,
+            stdin=subprocess.PIPE,
+        )
+
+        msg2, fds2 = manager.recv(timeout=10.0)
+        assert "FDSTOREREMOVE=1" in msg2 and f"FDNAME={sl.LISTENER_FD_NAME}" in msg2
+        assert fds2 == []
+        assert sl.LISTENER_FD_NAME not in manager.stored_fds
+
+        # Real MCP stdio initialize succeeds while old HTTP port is already refused.
+        assert proc_stdio.stdin is not None and proc_stdio.stdout is not None
+        init_req = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": "stdio-transition-test", "version": "1.0"},
+                },
+            }
+        )
+        proc_stdio.stdin.write(init_req + "\n")
+        proc_stdio.stdin.flush()
+
+        line = proc_stdio.stdout.readline()
+        assert line, f"stdio server closed stdout early: {proc_stdio.communicate()}"
+        rpc = json.loads(line)
+        assert rpc.get("id") == 1 and "result" in rpc
+
+        # Stdio server is still running; old HTTP port must refuse connections.
+        assert proc_stdio.poll() is None
+        _assert_port_refused("127.0.0.1", port)
+
+        proc_stdio.stdin.close()
+        proc_stdio.stdin = None
+        out, err = proc_stdio.communicate(timeout=10)
+        assert proc_stdio.returncode == 0, f"STDOUT:\n{out}\nSTDERR:\n{err}"
+        proc_stdio = None
+    finally:
+        _terminate_process(proc_http)
+        _terminate_process(proc_stdio)
+        manager.close()
 
 
 def test_http_restart_serves_connection_opened_during_downtime_window_exactly_once(
     tmp_path: Path,
 ) -> None:
-    """Real living_memory.server cold start -> FDSTORE -> restart with queued MCP write."""
+    """Real living_memory.server cold start -> FDSTORE -> restart with queued MCP write -> stop."""
 
     pytest.importorskip("fastmcp")
     pytest.importorskip("uvicorn")
 
     port = _free_port()
     db_path = tmp_path / "fdstore_restart.sqlite3"
-    notify = _MockNotifyServer(tmp_path / "notify.sock")
+    manager = _MockSystemdManager(tmp_path / "notify.sock")
     base_url = f"http://127.0.0.1:{port}"
-    env = _server_env(auth_token=AUTH_TOKEN, notify_socket=notify.path, fdstore="1")
+    env = _server_env(auth_token=AUTH_TOKEN, notify_socket=manager.path, fdstore="1")
     cmd = _server_cmd(db_path, port=port, extra=("--default-scope", "project:fdstore-e2e"))
 
     proc1 = subprocess.Popen(
@@ -476,7 +786,7 @@ def test_http_restart_serves_connection_opened_during_downtime_window_exactly_on
         health1 = _wait_for_health(base_url, proc1)
         boot1 = health1["boot_id"]
 
-        msg, fds = notify.recv(timeout=5.0)
+        msg, fds = manager.recv(timeout=5.0)
         assert "FDSTORE=1" in msg and f"FDNAME={sl.LISTENER_FD_NAME}" in msg
         assert len(fds) == 1
         stored_fd = fds[0]
@@ -578,16 +888,19 @@ def test_http_restart_serves_connection_opened_during_downtime_window_exactly_on
             assert len(rows) == 1
 
         with pytest.raises(socket.timeout):
-            notify.recv(timeout=0.3)
+            manager.recv(timeout=0.3)
 
+        # Manual stop: server exits and manager drops fdstore (FileDescriptorStorePreserve=restart).
         proc2.terminate()
         out2, err2 = proc2.communicate(timeout=10)
         assert "Uvicorn running on socket ('127.0.0.1'," in (out2 + err2)
         proc2 = None
+        manager.close_stored_fds()
+        _assert_port_refused("127.0.0.1", port)
     finally:
         _terminate_process(proc1)
         _terminate_process(proc2)
-        notify.close()
+        manager.close()
 
 
 def test_cold_start_failures_do_not_store_fd_in_systemd(tmp_path: Path) -> None:
@@ -596,8 +909,8 @@ def test_cold_start_failures_do_not_store_fd_in_systemd(tmp_path: Path) -> None:
     pytest.importorskip("fastmcp")
     pytest.importorskip("uvicorn")
 
-    notify = _MockNotifyServer(tmp_path / "notify.sock")
-    env = _server_env(notify_socket=notify.path, fdstore="1")
+    manager = _MockSystemdManager(tmp_path / "notify.sock")
+    env = _server_env(notify_socket=manager.path, fdstore="1")
     try:
         proc_tls = subprocess.run(
             _server_cmd(
@@ -618,7 +931,7 @@ def test_cold_start_failures_do_not_store_fd_in_systemd(tmp_path: Path) -> None:
         )
         assert proc_tls.returncode != 0
         with pytest.raises(socket.timeout):
-            notify.recv(timeout=0.3)
+            manager.recv(timeout=0.3)
 
         blocker = _bind_loopback_listener("127.0.0.1", 0)
         try:
@@ -632,11 +945,11 @@ def test_cold_start_failures_do_not_store_fd_in_systemd(tmp_path: Path) -> None:
             )
             assert proc_busy.returncode != 0
             with pytest.raises(socket.timeout):
-                notify.recv(timeout=0.3)
+                manager.recv(timeout=0.3)
         finally:
             blocker.close()
     finally:
-        notify.close()
+        manager.close()
 
 
 def test_admin_restart_self_exec_evicts_fdstore_and_rebinds_cleanly(tmp_path: Path) -> None:
@@ -646,9 +959,9 @@ def test_admin_restart_self_exec_evicts_fdstore_and_rebinds_cleanly(tmp_path: Pa
     pytest.importorskip("uvicorn")
 
     port = _free_port()
-    notify = _MockNotifyServer(tmp_path / "notify.sock")
+    manager = _MockSystemdManager(tmp_path / "notify.sock")
     base_url = f"http://127.0.0.1:{port}"
-    env = _server_env(auth_token=AUTH_TOKEN, notify_socket=notify.path, fdstore="1")
+    env = _server_env(auth_token=AUTH_TOKEN, notify_socket=manager.path, fdstore="1")
 
     proc = subprocess.Popen(
         _server_cmd(tmp_path / "exec_restart.sqlite3", port=port),
@@ -661,7 +974,7 @@ def test_admin_restart_self_exec_evicts_fdstore_and_rebinds_cleanly(tmp_path: Pa
         health1 = _wait_for_health(base_url, proc)
         boot1 = health1["boot_id"]
 
-        msg1, fds1 = notify.recv(timeout=5.0)
+        msg1, fds1 = manager.recv(timeout=5.0)
         assert "FDSTORE=1" in msg1 and len(fds1) == 1
 
         st, _, _ = _http_json(
@@ -671,18 +984,18 @@ def test_admin_restart_self_exec_evicts_fdstore_and_rebinds_cleanly(tmp_path: Pa
         )
         assert st == 202
 
-        msg2, fds2 = notify.recv(timeout=5.0)
+        msg2, fds2 = manager.recv(timeout=5.0)
         assert "FDSTOREREMOVE=1" in msg2 and fds2 == []
-        notify.close_received_fds()
+        assert sl.LISTENER_FD_NAME not in manager.stored_fds
 
         health2 = _wait_for_health(base_url, proc, exclude_boot=boot1)
         assert health2["boot_id"] != boot1
 
-        msg3, fds3 = notify.recv(timeout=5.0)
+        msg3, fds3 = manager.recv(timeout=5.0)
         assert "FDSTORE=1" in msg3 and len(fds3) == 1
     finally:
         _terminate_process(proc)
-        notify.close()
+        manager.close()
 
 
 def test_tls_and_ipv6_loopback_work_with_inherited_systemd_listener(tmp_path: Path) -> None:
@@ -767,37 +1080,82 @@ def test_tls_and_ipv6_loopback_work_with_inherited_systemd_listener(tmp_path: Pa
 def test_mismatched_inherited_fd_is_evicted_and_server_binds_configured_port(
     tmp_path: Path,
 ) -> None:
-    """When unit port changes across restart, stale fd is evicted and new port is bound & stored."""
+    """When unit port changes across restart, both copies of stale fd are released and new port is stored."""
 
     pytest.importorskip("fastmcp")
     pytest.importorskip("uvicorn")
 
+    manager = _MockSystemdManager(tmp_path / "notify.sock")
     stale_listener = _bind_loopback_listener("127.0.0.1", 0)
     stale_port = stale_listener.getsockname()[1]
+    stored_stale_fd = manager.store_local_fd(stale_listener.fileno(), name=sl.LISTENER_FD_NAME)
+    stale_listener.close()
+
     new_port = _free_port()
     while new_port == stale_port:
         new_port = _free_port()
 
-    notify = _MockNotifyServer(tmp_path / "notify.sock")
-    env = _server_env(notify_socket=notify.path, fdstore="1")
+    env = _server_env(notify_socket=manager.path, fdstore="1")
 
     proc = _spawn_with_listen_fd(
         _server_cmd(tmp_path / "port_change.sqlite3", port=new_port),
         env=env,
-        listen_fd=stale_listener.fileno(),
+        listen_fd=stored_stale_fd,
     )
     try:
+        msg1, fds1 = manager.recv(timeout=5.0)
+        assert "FDSTOREREMOVE=1" in msg1 and fds1 == []
+
         health = _wait_for_health(f"http://127.0.0.1:{new_port}", proc)
         assert health["ok"] is True
 
-        msg1, fds1 = notify.recv(timeout=5.0)
-        assert "FDSTOREREMOVE=1" in msg1 and fds1 == []
-
-        msg2, fds2 = notify.recv(timeout=5.0)
+        msg2, fds2 = manager.recv(timeout=5.0)
         assert "FDSTORE=1" in msg2 and len(fds2) == 1
         with socket.socket(fileno=os.dup(fds2[0])) as stored_sock:
             assert stored_sock.getsockname() == ("127.0.0.1", new_port)
+
+        # Both child and manager copies of stale_port are closed while server runs on new_port.
+        _assert_port_refused("127.0.0.1", stale_port)
     finally:
-        stale_listener.close()
         _terminate_process(proc)
-        notify.close()
+        manager.close()
+
+
+def test_http_change_to_non_loopback_host_releases_both_copies_without_storing(
+    tmp_path: Path,
+) -> None:
+    """Switching from fixed loopback to a non-numeric host (localhost) releases both copies and does not store."""
+
+    pytest.importorskip("fastmcp")
+    pytest.importorskip("uvicorn")
+
+    manager = _MockSystemdManager(tmp_path / "notify.sock")
+    stale_listener = _bind_loopback_listener("127.0.0.1", 0)
+    stale_port = int(stale_listener.getsockname()[1])
+    stored_stale_fd = manager.store_local_fd(stale_listener.fileno(), name=sl.LISTENER_FD_NAME)
+    stale_listener.close()
+
+    new_port = _free_port()
+    while new_port == stale_port:
+        new_port = _free_port()
+
+    env = _server_env(notify_socket=manager.path, fdstore="1")
+    proc = _spawn_with_listen_fd(
+        _server_cmd(tmp_path / "localhost_change.sqlite3", host="localhost", port=new_port),
+        env=env,
+        listen_fd=stored_stale_fd,
+    )
+    try:
+        msg1, fds1 = manager.recv(timeout=5.0)
+        assert "FDSTOREREMOVE=1" in msg1 and fds1 == []
+        assert sl.LISTENER_FD_NAME not in manager.stored_fds
+
+        health = _wait_for_health(f"http://127.0.0.1:{new_port}", proc)
+        assert health["ok"] is True
+
+        _assert_port_refused("127.0.0.1", stale_port)
+        with pytest.raises(socket.timeout):
+            manager.recv(timeout=0.3)
+    finally:
+        _terminate_process(proc)
+        manager.close()

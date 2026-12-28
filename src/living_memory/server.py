@@ -104,7 +104,7 @@ from living_memory.feedback import (
 from living_memory.http_sessions import install_persistent_http_sessions
 from living_memory.systemd_listener import (
     clear_stored_listeners_for_exec,
-    systemd_http_listener,
+    systemd_listener,
 )
 from living_memory import storage as storage_module
 from living_memory.storage import (
@@ -1208,26 +1208,26 @@ def run_server(
     run_kwargs: dict[str, Any] = {}
     if _supports_keyword_arg(mcp.run, "show_banner"):
         run_kwargs["show_banner"] = False
-    if transport == "stdio":
-        mcp.run(**run_kwargs)
-        return
-    run_kwargs.update({"transport": transport, "host": host, "port": port})
-    effective_access_log = access_log if access_log is not None else os.environ.get("LM_ACCESS_LOG")
-    uvicorn_config = _build_uvicorn_config(
-        tls_cert, tls_key, access_log=effective_access_log,
-    )
-    if uvicorn_config:
-        run_kwargs["uvicorn_config"] = uvicorn_config
-    # Attach the session-less notification shim as ASGI middleware so a client that
-    # fires notifications/roots/list_changed before it has threaded the session id
-    # (e.g. agy over a higher-latency path) gets 202 instead of a fatal 400. Going
-    # through FastMCP's run() (rather than serving uvicorn by hand) keeps its proper
-    # signal/lifespan shutdown handling, while mcp.http_app() provides persistent
-    # Streamable HTTP sessions across restarts.
-    middleware = _http_middleware("/mcp")
-    if middleware:
-        run_kwargs["middleware"] = middleware
-    with systemd_http_listener(host=host, port=port) as listener:
+    uvicorn_config: dict[str, Any] = {}
+    middleware: list[Any] = []
+    if transport != "stdio":
+        run_kwargs.update({"transport": transport, "host": host, "port": port})
+        effective_access_log = access_log if access_log is not None else os.environ.get("LM_ACCESS_LOG")
+        uvicorn_config = _build_uvicorn_config(
+            tls_cert, tls_key, access_log=effective_access_log,
+        )
+        if uvicorn_config:
+            run_kwargs["uvicorn_config"] = uvicorn_config
+        # Attach the session-less notification shim as ASGI middleware so a client that
+        # fires notifications/roots/list_changed before it has threaded the session id
+        # (e.g. agy over a higher-latency path) gets 202 instead of a fatal 400. Going
+        # through FastMCP's run() (rather than serving uvicorn by hand) keeps its proper
+        # signal/lifespan shutdown handling, while mcp.http_app() provides persistent
+        # Streamable HTTP sessions across restarts.
+        middleware = _http_middleware("/mcp")
+        if middleware:
+            run_kwargs["middleware"] = middleware
+    with systemd_listener(transport=transport, host=host, port=port) as listener:
         if listener.fd is not None:
             uvicorn_config["fd"] = listener.fd
             run_kwargs["uvicorn_config"] = uvicorn_config

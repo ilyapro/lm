@@ -8,7 +8,7 @@ a later trace. Shared work and chronology do not establish causality.
 Unrecognized metadata retains its ordinary relation semantics.
 """
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import json
 import sqlite3
 from typing import Any
@@ -207,38 +207,74 @@ def source_relation_weight(
     return weight
 
 
+_NUL_ESCAPE_SQL = r"'\u0000'"
+
+
+def exact_metadata_sql(
+    meta: str, build_expr: Callable[[str], str], *, boolean: bool = True,
+) -> str:
+    """Evaluate a SQL metadata marker expression without NUL-key aliasing.
+
+    SQLite JSON path lookup stops comparing object member names at an escaped
+    NUL (``\\u0000``), allowing a NUL-suffixed key to alias or shadow an exact
+    marker key. For exact ASCII markers, nonempty-text checks, and JSON type
+    or array-length checks, substituting ``\\u0000`` -> ``\\u0001`` preserves
+    every comparison and JSON validity on the rare NUL path while keeping the
+    common path free of extra parsing.
+    """
+    normalized = rf"replace({meta}, {_NUL_ESCAPE_SQL}, '\u0001')"
+    if boolean:
+        return (
+            f"(CASE WHEN instr({meta}, {_NUL_ESCAPE_SQL})"
+            f" THEN CASE WHEN {build_expr(normalized)} THEN 1 ELSE 0 END"
+            f" WHEN {build_expr(meta)} THEN 1 ELSE 0 END)"
+        )
+    return (
+        f"(CASE WHEN instr({meta}, {_NUL_ESCAPE_SQL})"
+        f" THEN {build_expr(normalized)}"
+        f" ELSE {build_expr(meta)} END)"
+    )
+
+
 def source_relation_weight_sql(alias: str = "", *, assume_semantic: bool = False) -> str:
     """SQL equivalent of source_relation_weight, before adjacency limits."""
     prefix = f"{alias}." if alias else ""
     meta = f"{prefix}metadata"
     weight = f"MAX(0.0, {prefix}weight)"
     bs = "\\"
-    kind = f"COALESCE(json_extract({meta}, '$.kind'), '')"
-    rule = f"COALESCE(json_extract({meta}, '$.rule'), '')"
-    basis = f"COALESCE(json_extract({meta}, '$.basis'), '')"
-    historical = f"{basis} IN ('implicit_recall_feedback', 'co_access', 'cluster')"
     sem_clause = "" if assume_semantic else f" WHEN NOT {semantic_relation_sql(alias)} THEN 0.0"
+
+    def related_weight(m: str) -> str:
+        kind = f"COALESCE(json_extract({m}, '$.kind'), '')"
+        rule = f"COALESCE(json_extract({m}, '$.rule'), '')"
+        basis = f"COALESCE(json_extract({m}, '$.basis'), '')"
+        historical = f"{basis} IN ('implicit_recall_feedback', 'co_access', 'cluster')"
+        return (
+            f"CASE"
+            f" WHEN (instr({m}, 'content_reference') OR instr({m}, '{bs}'))"
+            f" AND {kind} = 'content_reference' AND ({historical} OR {rule} = 'R6')"
+            f" THEN MIN({weight}, {CONTENT_REFERENCE_WEIGHT})"
+            f" WHEN (instr({m}, 'derived_from') OR instr({m}, '{bs}'))"
+            f" AND {kind} = 'derived_from' AND ({historical} OR {rule} = 'R5a')"
+            f" THEN MIN({weight}, {DERIVED_FROM_WEIGHT})"
+            f" WHEN (instr({m}, 'R4a') OR instr({m}, '{bs}'))"
+            f" AND {rule} = 'R4a' THEN MIN({weight}, {CONTENT_REFERENCE_WEIGHT})"
+            f" WHEN (instr({m}, 'R4b') OR instr({m}, '{bs}'))"
+            f" AND {rule} = 'R4b' AND json_type({m}, '$.files') = 'array'"
+            f" THEN MIN({weight}, 0.95, 0.5 + 0.15 * json_array_length({m}, '$.files'))"
+            f" WHEN (instr({m}, 'cluster') OR instr({m}, '{bs}'))"
+            f" AND {basis} = 'cluster' THEN MIN({weight}, {CLUSTER_MEMBERSHIP_WEIGHT})"
+            f" WHEN (instr({m}, 'co_access') OR instr({m}, '{bs}'))"
+            f" AND {basis} = 'co_access' THEN 0.0 ELSE {weight} END"
+        )
+
     return (
         f"CASE{sem_clause}"
         f" WHEN {prefix}type <> 'related' THEN {weight}"
         f" WHEN NOT (instr({meta}, 'co_access') OR instr({meta}, 'cluster')"
         f" OR instr({meta}, 'implicit_recall_feedback') OR instr({meta}, 'R')"
         f" OR instr({meta}, '{bs}')) THEN {weight}"
-        f" WHEN (instr({meta}, 'content_reference') OR instr({meta}, '{bs}'))"
-        f" AND {kind} = 'content_reference' AND ({historical} OR {rule} = 'R6')"
-        f" THEN MIN({weight}, {CONTENT_REFERENCE_WEIGHT})"
-        f" WHEN (instr({meta}, 'derived_from') OR instr({meta}, '{bs}'))"
-        f" AND {kind} = 'derived_from' AND ({historical} OR {rule} = 'R5a')"
-        f" THEN MIN({weight}, {DERIVED_FROM_WEIGHT})"
-        f" WHEN (instr({meta}, 'R4a') OR instr({meta}, '{bs}'))"
-        f" AND {rule} = 'R4a' THEN MIN({weight}, {CONTENT_REFERENCE_WEIGHT})"
-        f" WHEN (instr({meta}, 'R4b') OR instr({meta}, '{bs}'))"
-        f" AND {rule} = 'R4b' AND json_type({meta}, '$.files') = 'array'"
-        f" THEN MIN({weight}, 0.95, 0.5 + 0.15 * json_array_length({meta}, '$.files'))"
-        f" WHEN (instr({meta}, 'cluster') OR instr({meta}, '{bs}'))"
-        f" AND {basis} = 'cluster' THEN MIN({weight}, {CLUSTER_MEMBERSHIP_WEIGHT})"
-        f" WHEN (instr({meta}, 'co_access') OR instr({meta}, '{bs}'))"
-        f" AND {basis} = 'co_access' THEN 0.0 ELSE {weight} END"
+        f" ELSE {exact_metadata_sql(meta, related_weight, boolean=False)} END"
     )
 
 
@@ -379,8 +415,6 @@ def checked_weight_sql(
     meta = f"{alias}.metadata"
     weight = f"{alias}.weight"
     bs = "\\"
-    nul = r"'\u0000'"
-    normalized_meta = rf"replace({meta}, {nul}, '\u0001')"
     other = (
         source_relation_weight_sql(alias, assume_semantic=assume_semantic)
         if source_only
@@ -401,8 +435,7 @@ def checked_weight_sql(
     return (
         f"CASE WHEN {alias}.type = 'related'"
         f" AND (instr({meta}, 'files') OR instr({meta}, 'R4b') OR instr({meta}, '{bs}'))"
-        f" AND CASE WHEN instr({meta}, {nul}) THEN {matches_file_evidence(normalized_meta)}"
-        f" ELSE {matches_file_evidence(meta)} END THEN ("
+        f" AND {exact_metadata_sql(meta, matches_file_evidence)} THEN ("
         f"SELECT lm_checked_file_weight({meta}, {weight}, a.scope, {left_fields},"
         f" b.scope, {right_fields}, {int(source_only)}) FROM nodes a JOIN nodes b"
         f" ON b.id = {alias}.target_id WHERE a.id = {alias}.source_id)"
@@ -463,16 +496,7 @@ def correction_sql(alias: str = "") -> str:
             f" AND COALESCE(json_extract({meta}, '$.reason'), '') = '{_HEURISTIC_REASON}')))"
         )
 
-    # SQLite JSON path lookup can stop comparing a key at an escaped NUL.
-    # For these exact ASCII markers and the nonempty-text test, U+0001
-    # preserves every comparison, including literal backslash-u sequences.
-    nul = r"'\u0000'"
-    normalized = rf"replace({metadata}, {nul}, '\u0001')"
-    # A WHEN predicate lets SQLite short-circuit the common marker checks.
-    return (
-        f"({prefix}type = 'supersedes' AND CASE WHEN instr({metadata}, {nul})"
-        f" THEN {matches(normalized)} WHEN {matches(metadata)} THEN 1 ELSE 0 END)"
-    )
+    return f"({prefix}type = 'supersedes' AND {exact_metadata_sql(metadata, matches)})"
 
 
 def semantic_relation_sql(alias: str = "") -> str:
@@ -480,15 +504,25 @@ def semantic_relation_sql(alias: str = "") -> str:
     prefix = f"{alias}." if alias else ""
     meta = f"{prefix}metadata"
     bs = "\\"
+
+    def caused_semantic(m: str) -> str:
+        return (
+            f"(COALESCE(json_extract({m}, '$.basis'), '') = 'explicit'"
+            f" OR (COALESCE(json_extract({m}, '$.rule'), '') <> 'R2a'"
+            f" AND COALESCE(json_extract({m}, '$.kind'), '') <> 'failure_resolution'))"
+        )
+
+    def related_implicit_only(m: str) -> str:
+        return (
+            f"(COALESCE(json_extract({m}, '$.basis'), '') = 'implicit_recall_feedback'"
+            f" AND COALESCE(json_extract({m}, '$.kind'), '')"
+            f" NOT IN ('content_reference', 'derived_from'))"
+        )
+
     return (
         f"(({prefix}type <> 'supersedes' OR {correction_sql(alias)})"
-        f" AND ({prefix}type <> 'caused'"
-        f" OR COALESCE(json_extract({meta}, '$.basis'), '') = 'explicit'"
-        f" OR (COALESCE(json_extract({meta}, '$.rule'), '') <> 'R2a'"
-        f" AND COALESCE(json_extract({meta}, '$.kind'), '') <> 'failure_resolution'))"
+        f" AND ({prefix}type <> 'caused' OR {exact_metadata_sql(meta, caused_semantic)})"
         f" AND NOT ({prefix}type = 'related'"
         f" AND (instr({meta}, 'implicit_recall_feedback') OR instr({meta}, '{bs}'))"
-        f" AND COALESCE(json_extract({meta}, '$.basis'), '') = 'implicit_recall_feedback'"
-        f" AND COALESCE(json_extract({meta}, '$.kind'), '')"
-        f" NOT IN ('content_reference', 'derived_from')))"
+        f" AND {exact_metadata_sql(meta, related_implicit_only)}))"
     )
