@@ -9,6 +9,7 @@ import pytest
 
 from fixture_vectors import fixture_vector
 from living_memory import storage
+from living_memory.health_audit import ReadOnlyAuditStore, open_read_only_store
 from living_memory.retrieval import MemoryRecallService, _Candidate, _expanded_query
 from living_memory.scope import ScopePlan, resolve_scope
 from living_memory.storage import MemoryStore
@@ -482,8 +483,6 @@ def test_scoped_prefix_checks_score_ties_inside_and_across_limit(tmp_path, monke
 
 
 def test_warm_content_limits_follow_sqlite_across_snapshots(tmp_path, monkeypatch):
-    from living_memory.health_audit import open_read_only_store
-
     monkeypatch.setattr(storage, "_ACTIVE_NODE_META_MIN_NODES", 0)
     path = tmp_path / "limits.sqlite3"
     with MemoryStore(path) as writer:
@@ -535,8 +534,18 @@ def test_warm_content_limits_follow_sqlite_across_snapshots(tmp_path, monkeypatc
 
 
 def test_mixed_fts_keys_finish_scan_before_sql_fallback(tmp_path, monkeypatch):
-    from living_memory.health_audit import ReadOnlyAuditStore
     from test_full_node_reads import assert_closed
+
+    # A failure on the last row must come after selection has already
+    # encountered incompatible keys, even while the traceback is retained.
+    pushes = []
+    push = storage.heappush
+
+    def track(group, item):
+        pushes.append(item)
+        return push(group, item)
+
+    monkeypatch.setattr(storage, "heappush", track)
 
     class Reader(sqlite3.Connection):
         scan = None
@@ -580,10 +589,12 @@ def test_mixed_fts_keys_finish_scan_before_sql_fallback(tmp_path, monkeypatch):
             lambda: reader.search_content_ids("amber", limit=1),
             lambda: list(reader.iter_recall_content_ids("amber", plan, limit=1)),
         ):
+            pushes.clear()
             conn.fail = True
             with pytest.raises(sqlite3.OperationalError, match="user-defined function") as error:
                 search()
             assert error.value is not None
+            assert len(pushes) == 2
             assert_closed([conn.scan])
             assert search()[0][0] == "0"
             assert_closed([conn.scan])
