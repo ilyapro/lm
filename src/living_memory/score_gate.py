@@ -232,10 +232,13 @@ class QueryRelevance:
     causal_mode: bool = False
     corrections_by_superseded: Mapping[str, Sequence[str]] | None = None
     threshold: float | None = field(default_factory=min_score_from_env)
-    _eligible: frozenset[str] | None = field(default=None, init=False, repr=False)
+    _checked: int = field(default=0, init=False, repr=False)
+    _eligible: set[str] | frozenset[str] = field(default_factory=set, init=False, repr=False)
 
     @cached_property
     def _present_edges(self) -> dict[str, tuple[str, ...]]:
+        if self.corrections_by_superseded is not None and not self.corrections_by_superseded:
+            return {}
         positions = {
             result.node.id: index for index, result in enumerate(self.ranked)
         }
@@ -278,19 +281,29 @@ class QueryRelevance:
         # chains require the full set, as they do in main selection.
         if self._present_edges:
             return result.node.id in self.eligible_ids()
-        return self._passes(result)
+        passed = self._passes(result)
+        # Extend only the contiguous ranked prefix. A replacement can revisit
+        # a reject or supply a different result with the same node id.
+        if (isinstance(self._eligible, set) and self._checked < len(self.ranked)
+                and self.ranked[self._checked] is result):
+            if passed:
+                self._eligible.add(result.node.id)
+            self._checked += 1
+        return passed
 
     def eligible_ids(self) -> frozenset[str]:
-        if self._eligible is not None:
+        if isinstance(self._eligible, frozenset):
             return self._eligible
         by_name = _retrieval_module().schema_trigger_by_name()
-        eligible = {
-            result.node.id for result in self.ranked
-            if self._passes(result, _trigger_by_name=by_name)
-        }
-        for result in reversed(self.ranked):
-            if result.node.id in eligible:
-                eligible.update(self._present_edges.get(result.node.id, ()))
+        eligible = self._eligible.copy()
+        for index in range(self._checked, len(self.ranked)):
+            result = self.ranked[index]
+            if self._passes(result, _trigger_by_name=by_name):
+                eligible.add(result.node.id)
+        # Edges follow rank order and point strictly towards earlier ranks.
+        for original, corrections in reversed(self._present_edges.items()):
+            if original in eligible:
+                eligible.update(corrections)
         self._eligible = frozenset(eligible)
         return self._eligible
 
@@ -329,8 +342,11 @@ def apply_score_gate(
     delivered: list[Any] = []
     residual: list[Any] = []
     for result in ranked:
-        if len(delivered) < max_results and passes(result):
+        if passes(result):
             delivered.append(result)
+            if len(delivered) == max_results:
+                residual.extend(ranked[max_results + len(residual):])
+                break
         else:
             residual.append(result)
     # If capacity remains, every residual failed the gate: the scan above
