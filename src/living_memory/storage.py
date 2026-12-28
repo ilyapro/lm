@@ -3518,7 +3518,10 @@ class MemoryStore:
         params: list[Any] = []
         if level is not None:
             self._validate_level(level)
-            clauses.append("level = ?")
+            # Across scopes, favor timestamp order over sorting every trace by treating
+            # the level as nonselective. SQLite still orders timestamp ties by id.
+            recent_traces = level == "trace" and scope is None and not include_decayed and source_ids is None
+            clauses.append("likely(level = ?)" if recent_traces else "level = ?")
             params.append(level)
         if scope is not None:
             clauses.append("scope = ?")
