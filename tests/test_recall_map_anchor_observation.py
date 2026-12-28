@@ -65,14 +65,20 @@ def observed(builder):
     """Count actual store reads and capture the digest returned by production."""
     digests = []
     original = builder._pool_digest
-    read_links = builder.store.get_query_anchor_links
+    read_links = builder.store.iter_query_anchor_links
     targets, anchors = [], []
 
+    @contextmanager
     def links(node_ids):
         targets.extend(node_ids)
-        rows = read_links(node_ids)
-        anchors.extend({row.anchor_id for row in rows})
-        return rows
+        seen = set()
+        with read_links(node_ids) as rows:
+            def observe(row):
+                seen.add(row.anchor_id)
+                return row
+
+            yield map(observe, rows)
+        anchors.extend(seen)
 
     def digest(*args, **kwargs):
         value = original(*args, **kwargs)
@@ -80,7 +86,7 @@ def observed(builder):
         return value
 
     with (
-        patch.object(builder.store, "get_query_anchor_links", side_effect=links),
+        patch.object(builder.store, "iter_query_anchor_links", side_effect=links),
         patch.object(builder.store, "list_query_anchor_edges", side_effect=AssertionError("full edge read")),
         patch.object(builder.store, "get_query_anchor", side_effect=AssertionError("full anchor read")),
         patch.object(builder, "_pool_digest", side_effect=digest),

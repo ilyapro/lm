@@ -633,7 +633,7 @@ class _Member:
 
 @dataclass(slots=True)
 class _AnchorAssignment:
-    """One build's observed anchors and winning anchor for each covered node."""
+    """Winning anchor per covered node and the winners' queries for this build."""
 
     by_node: dict[str, str]
     queries: dict[str, str]
@@ -1811,17 +1811,17 @@ class RecallMapBuilder:
         assignment. Without a digest, only stage 3's members need observation.
         """
 
-        queries: dict[str, str] = {}
-        best: dict[str, tuple[float, str]] = {}
-        for link in self.store.get_query_anchor_links([member.node.id for member in members]):
-            if link.query is None or link.decayed or not link.query.strip():
-                continue
-            queries[link.anchor_id] = link.query
-            choice = (-link.weight, link.anchor_id)
-            if link.target_id not in best or choice < best[link.target_id]:
-                best[link.target_id] = choice
+        best: dict[str, tuple[float, str, str]] = {}
+        with self.store.iter_query_anchor_links([member.node.id for member in members]) as links:
+            for link in links:
+                if link.query is None or link.decayed or not link.query.strip():
+                    continue
+                choice = (-link.weight, link.anchor_id, link.query)
+                if link.target_id not in best or choice < best[link.target_id]:
+                    best[link.target_id] = choice
         return _AnchorAssignment(
-            {node_id: choice[1] for node_id, choice in best.items()}, queries,
+            {node_id: anchor for node_id, (_, anchor, _) in best.items()},
+            {anchor: query for _, anchor, query in best.values()},
         )
 
     def _stage_anchor(
