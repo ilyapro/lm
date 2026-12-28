@@ -404,7 +404,7 @@ class _NodeAdjacency:
     tied_incoming_in_frontier: tuple[tuple[str, bool], ...]
     source_neighbors: list[tuple[str, float]] | None
     source_tied_incoming_in_frontier: tuple[tuple[str, bool], ...]
-    source_edges: list[RecallGraphEdge] | list[Connection] | None
+    source_edges: tuple[RecallGraphEdge | Connection, ...] | None
 
     def project_source(self, node_id: str, *, causal_mode: bool, decision_mode: bool) -> None:
         edges = self.source_edges
@@ -3238,10 +3238,13 @@ class MemoryRecallService:
             else self.store.list_recall_connections
         )
 
-        def incoming_ties(node_id, edges, frontier):
-            if not use_fast_graph_reader:
-                edges = [(e.source_id, e.target_id, e.type, e.weight, e.created_at) for e in edges]
-            return _tied_incoming_frontier(node_id, edges, frontier)
+        def incoming_ties(
+            node_id: str, edges: list[RecallGraphEdge] | list[Connection], frontier: frozenset[str],
+        ) -> tuple[tuple[str, bool], ...]:
+            if use_fast_graph_reader:
+                return _tied_incoming_frontier(node_id, edges, frontier)
+            rows = [(e.source_id, e.target_id, e.type, e.weight, e.created_at) for e in edges]
+            return _tied_incoming_frontier(node_id, rows, frontier)
 
         def neighbors_for_nodes(
             node_ids: list[str], *, source_only: bool = False,
@@ -3260,15 +3263,14 @@ class MemoryRecallService:
             observed_state = state if self.store.cacheable_read else None
 
             requested_set = frozenset(node_ids)
-            batch_ids: frozenset[str] | tuple[str, ...] = (
-                requested_set if len(requested_set) <= 400 else tuple(node_ids)
-            )
+            single_batch = len(requested_set) <= 400
+            batch_ids = requested_set if single_batch else tuple(node_ids)
             key = (source_only, batch_ids)
             if key in observations:
                 return observations[key]
 
             reusable: dict[str, list[tuple[str, float]]] = {}
-            for node_id in (requested_set if len(requested_set) <= 400 else ()):
+            for node_id in (requested_set if single_batch else ()):
                 cached = node_observations.get(node_id)
                 if cached is None:
                     continue
@@ -3288,13 +3290,15 @@ class MemoryRecallService:
 
             missing = [node_id for node_id in node_ids if node_id not in reusable]
             missing_set = frozenset(missing)
-            affected = missing_set.intersection(
-                target for key in reusable for target in node_observations[key].outgoing_targets
-            )
+            affected = {
+                target for src in reusable
+                for target in node_observations[src].outgoing_targets & missing_set
+            }
             merged = bool(reusable) and (source_only or not affected)
             query_ids = missing if merged else node_ids
             query_frontier = missing_set if merged else requested_set
 
+            batch_needs_projection = False
             if use_fast_graph_reader and (
                 (decision_mode and causal_mode) or (
                     required_edge_types is not None
@@ -3302,7 +3306,6 @@ class MemoryRecallService:
                 )
             ):
                 fetched = {node_id: [] for node_id in query_ids}
-                batch_needs_projection = False
             else:
                 batch = read_edges(
                     query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
@@ -3322,7 +3325,6 @@ class MemoryRecallService:
                     )
 
                 fetched = {}
-                batch_needs_projection = False
                 for node_id, edges in batch.items():
                     node_needs_projection = False
                     node_has_file_evidence = False
@@ -3357,7 +3359,7 @@ class MemoryRecallService:
                                 node_fetched.append(traversal)
                     if node_needs_projection:
                         historical_edges = batch_needs_projection = True
-                    if not source_only and len(query_frontier) <= 400 and len(edges) < MAX_NEIGHBORS_PER_NODE:
+                    if not source_only and single_batch and len(edges) < MAX_NEIGHBORS_PER_NODE:
                         ties = incoming_ties(node_id, edges, query_frontier)
                         outgoing = (
                             frozenset(e[1] for e in edges if e[0] == node_id) if use_fast_graph_reader
@@ -3369,7 +3371,9 @@ class MemoryRecallService:
                             tied_incoming_in_frontier=ties,
                             source_neighbors=None if node_needs_projection else node_fetched,
                             source_tied_incoming_in_frontier=ties,
-                            source_edges=edges if node_needs_projection and not node_has_file_evidence else None,
+                            source_edges=(
+                                tuple(edges) if node_needs_projection and not node_has_file_evidence else None
+                            ),
                         )
 
             neighbors = {**reusable, **fetched} if merged else fetched
