@@ -40,16 +40,22 @@ def queries(store, **kwargs):
     })
 
 
-def compare_queries(store, monkeypatch, **kwargs):
+def use_full_results(store, monkeypatch):
     reader = store._select_deliveries
+
+    def full(*args, **options):
+        return reader(*args, **{**options, "query_inputs_only": False, "public": True})
+
+    monkeypatch.setattr(store, "_select_deliveries", full)
+
+
+def compare_queries(store, monkeypatch, **kwargs):
     before = store.connection.total_changes
     outcomes = []
     for projected in (False, True):
         with monkeypatch.context() as patch:
             if not projected:
-                def full(*args, **options):
-                    return reader(*args, **{**options, "query_inputs_only": False, "public": True})
-                patch.setattr(store, "_select_deliveries", full)
+                use_full_results(store, patch)
             try:
                 outcomes.append(queries(store, **kwargs))
             except (sqlite3.Error, ValueError, TypeError) as error:
@@ -131,7 +137,7 @@ def test_actual_preflight_matches_full_and_is_read_only(monkeypatch, case):
 
 
 @pytest.mark.parametrize("table,column", [
-    ("recall_events", "results"), ("recall_events", "created_at"),
+    ("recall_events", "results"), ("recall_events", "created_at"), ("recall_events", "query"),
     ("recall_explicit_credit", "node_id"), ("recall_credit_ledger", "node_id"),
 ])
 def test_preflight_storage_errors_match_full(monkeypatch, table, column):
@@ -159,6 +165,79 @@ def test_duplicate_id_credit_stays_bound_to_sql_membership(monkeypatch, credited
         store.claim_recall_credit(item.id, credited_id, basis="lookup", source_id="lookup")
         result = compare_queries(store, monkeypatch, lookup_ids=["a", "b"])
         assert bool(result) == (credited_id != "a")
+
+
+def test_application_selects_ranked_results_without_event_text_or_claims():
+    with MemoryStore(":memory:") as store:
+        raw = '[{"node_id":"a","node_id":"b","score":3},{"node_id":"a"}]'
+        item = event(store, raw=raw)
+        ids = ["a", "b"]
+        public = store.recall_deliveries(
+            "transport", ids, earliest=feedback._lookup_instant("2026-10-29"),
+            latest=feedback._lookup_instant(NOW),
+        )
+        assert public["b"] == dict(
+            event_id=item.id, query=item.query, scope=SCOPE, created_at=NOW,
+            node_id="a", rank=0, result={"node_id": "b", "score": 3}, credited=0,
+        )
+        assert public["a"]["query"] is public["b"]["query"]
+
+        def authorize(action, table, column, *_):
+            if action == sqlite3.SQLITE_READ and (
+                table in {"recall_explicit_credit", "recall_credit_ledger"}
+                or (table == "recall_events" and column in {"query", "scope"})
+            ):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        store.connection.set_authorizer(authorize)
+        try:
+            lookup = feedback._current_deliveries(store, ids, "transport", NOW)
+            marks = feedback._explicit_mark_requests(ids, None, "transport")
+            explicit = feedback._mark_deliveries(store, marks, "transport", NOW, context=None)
+        finally:
+            store.connection.set_authorizer(None)
+        assert list(lookup) == list(explicit) == ["b", "a"]
+        assert lookup == explicit == {
+            key: {field: hit[field] for field in ("event_id", "rank", "result")}
+            for key, hit in public.items()
+        }
+
+
+@pytest.mark.parametrize("lookup", [True, False])
+def test_preparation_reads_only_needed_queries_in_one_batch(monkeypatch, lookup):
+    with MemoryStore(":memory:") as store:
+        event(store, query="older", ids=["a", "b", "c", "d"])
+        event(store, query="  newer  ", ids=["a", "b", "e"])
+        event(store, query="unrelated", ids=["other"])
+        spent = event(store, query="spent", ids=["d"])
+        store.claim_recall_credit(spent.id, "d", basis="lookup", source_id="lookup")
+        batches, texts, fingerprints = set(), [], []
+
+        def observe(cursor, values):
+            row = sqlite3.Row(cursor, values)
+            if "query" in row.keys():
+                batches.add(cursor)
+                texts.append(row["query"])
+            return row
+
+        original = feedback._query_key
+
+        def key(query, scope):
+            fingerprints.append(query)
+            return original(query, scope)
+
+        monkeypatch.setattr(store.connection, "row_factory", observe)
+        monkeypatch.setattr(feedback, "_query_key", key)
+        if lookup:
+            actual = queries(store, lookup_ids=["a", "b", "c", "d", "e"])
+            expected = ["  newer  ", "older"]
+        else:
+            actual = queries(store, used=["c", "d"], irrelevant=["a", "b", "e"])
+            expected = ["older", "spent", "newer"]
+        assert list(actual.values()) == fingerprints == expected
+        assert sorted(texts) == sorted(["  newer  ", "older"] + ([] if lookup else ["spent"]))
+        assert len(batches) == 1
 
 
 @pytest.mark.parametrize("fail_decode", [False, True])
@@ -239,7 +318,8 @@ def test_consumers_match_full_preflight_outputs_feedback_and_tables(tmp_path, mo
             with store.transaction():
                 store.connection.execute("UPDATE recall_events SET feedback_applied = 1")
             query_outputs, decoded = [], []
-            reader = store._select_deliveries
+            if not projected:
+                use_full_results(store, monkeypatch)
 
             def preflight(*args, **kwargs):
                 with monkeypatch.context() as patch:
@@ -252,10 +332,6 @@ def test_consumers_match_full_preflight_outputs_feedback_and_tables(tmp_path, mo
                                 assert set(parsed) == {"node_id"}
                             return parsed
                         patch.setattr(storage, "_json_loads", decode)
-                    else:
-                        def full(*args, **options):
-                            return reader(*args, **{**options, "query_inputs_only": False, "public": True})
-                        patch.setattr(store, "_select_deliveries", full)
                     result = original_queries(*args, **kwargs)
                     query_outputs.append(result)
                     return result
