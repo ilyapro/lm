@@ -1,3 +1,5 @@
+from dataclasses import replace
+import json
 from pathlib import Path
 
 import pytest
@@ -11,11 +13,13 @@ from living_memory.schema_dedup import (
     schema_title,
 )
 from living_memory.scope import resolve_scope
+from living_memory.server import create_mcp_server
 from living_memory.storage import (
     MemoryStore,
     SCHEMA_DEDUP_CONTEXT_KEYS,
     SCHEMA_DEDUP_PROVENANCE_KEYS,
 )
+from test_lookup import FakeMCP
 
 ON = {SCHEMA_DEDUP_ENV: "1"}
 
@@ -113,6 +117,100 @@ def _seed(store: MemoryStore) -> list[str]:
             {"scope": "project:alpha", "agent": "agent-a"},
         )
     return ids
+
+
+@pytest.mark.parametrize("projected", [True, False])
+def test_read_only_light_members_of_possible_matches(monkeypatch, projected):
+    with MemoryStore(":memory:") as store:
+        a, b, c = _seed(store)
+        plan = resolve_scope(scope="project:alpha", store=store)
+        service = MemoryRecallService(store)
+        light = store.get_recall_candidates([a, b, c], plan)
+        full = store.get_node(a)
+        reads = []
+        method = "get_recall_schema_dedup_metadata" if projected else "get_recall_nodes"
+        read = getattr(store, method)
+
+        def observe(ids, *args, **kwargs):
+            ids = list(ids)
+            reads.append(sorted(ids))
+            return read(ids, *args, **kwargs)
+
+        if not projected:
+            monkeypatch.setattr(store, "get_recall_schema_dedup_metadata", None)
+        monkeypatch.setattr(store, method, observe)
+
+        def split(*nodes):
+            ranked = [RecallResult(node=n, score=1 - i / 10) for i, n in enumerate(nodes)]
+            prepared = service._prepare_results_for_schema_dedup(ranked, plan)
+            kept, dropped = collapse_schema_duplicates(prepared, env=ON)
+            return [[(r.node_id, r.score) for r in part] for part in (kept, dropped)]
+
+        split(light[a], replace(light[b], scope="global"), replace(light[c], level="concept"),
+              replace(full, id="unknown", source_traces=[]), replace(full, id="other", provenance={}))
+        split(full, store.get_node(b))
+        assert not reads
+        for first, second in [(full, light[b]), (light[b], full), (light[b], light[b])]:
+            assert split(first, second, replace(light[c], content=full.content + " ")) == [
+                [(first.id, 1), (c, 0.8)], [(second.id, 0.9)],
+            ]
+            assert reads.pop() == [b]
+        assert split(light[b], light[c], light[b]) == [[(b, 1)], [(c, 0.9), (b, 0.8)]]
+        assert reads == [sorted([b, c])]
+
+
+def test_dedup_reads_current_sources_only_for_matches(tmp_path):
+    path = tmp_path / "memory.sqlite3"
+    with MemoryStore(path) as store, MemoryStore(path) as writer:
+        a, b, c = _seed(store)
+        plan = resolve_scope(scope="project:alpha", store=store)
+        service = MemoryRecallService(store)
+        light = store.get_recall_candidates([a, b, c], plan)
+        ranked = [RecallResult(node=light[nid], score=1) for nid in (a, b)]
+
+        def dropped():
+            prepared = service._prepare_results_for_schema_dedup(ranked, plan)
+            return [r.node_id for r in collapse_schema_duplicates(prepared, env=ON)[1]]
+
+        sql = "UPDATE nodes SET source_traces = ? WHERE id = ?"
+        with writer.transaction():
+            writer.connection.execute(sql, ("{bad", c))
+        with store.read_snapshot():
+            assert dropped() == [b]
+            with writer.transaction():
+                writer.connection.execute(sql, ('["other"]', b))
+            assert dropped() == [b]
+        assert dropped() == []
+        store.connection.execute("BEGIN")
+        store.connection.execute(sql, ("{bad", b))
+        with pytest.raises(json.JSONDecodeError):
+            dropped()
+        store.connection.rollback()
+        assert dropped() == []
+
+
+@pytest.mark.parametrize("view", ["full", "knowledge"])
+def test_delivery_resolves_cross_level_twins_without_schema_metadata(tmp_path, monkeypatch, view):
+    monkeypatch.setenv("LIVING_MEMORY_EMBEDDING_BACKEND", "hash")
+    monkeypatch.setenv("LM_RECALL_MIN_SCORE", "0")
+    monkeypatch.setenv(SCHEMA_DEDUP_ENV, "1")
+    mcp = create_mcp_server(tmp_path / "memory.sqlite3", mcp_factory=FakeMCP)
+    with mcp.memory_store as store:
+        for level in ("schema", "concept"):
+            store.create_node(
+                level=level, content="Canary deployment rollback",
+                context={"scope": "project:alpha", "procedure_id": "deploy"},
+                provenance={"strategy": "procedural", "source_traces": ["shared"]},
+            )
+        monkeypatch.setattr(store, "get_recall_schema_dedup_metadata", lambda ids: pytest.fail(str(ids)))
+        response = mcp.tools["memory_recall"](
+            "canary deployment rollback", scope="project:alpha", max_results=2, view=view,
+        )
+        first, second = response["results"]
+        assert [first["delivery"], second["delivery"]] == ["full", "twin_duplicate"]
+        assert second["content_ref"]["duplicate_of"] == first.get("node", first)["id"]
+        event = store.get_recall_event(response["recall_event_id"])
+        assert event.result_ids == [r.get("node", r)["id"] for r in response["results"]]
 
 
 def test_live_path_frees_slots_for_next_ranked(tmp_path: Path, monkeypatch) -> None:
