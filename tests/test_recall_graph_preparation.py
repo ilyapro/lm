@@ -1,5 +1,6 @@
 """Bounded graph evidence keeps traversal order, freshness and score provenance."""
 
+import sqlite3
 from collections import Counter
 from dataclasses import asdict
 
@@ -56,7 +57,7 @@ class RecordingService(MemoryRecallService):
 
 
 @pytest.mark.parametrize("size", [12, 430])
-@pytest.mark.parametrize("limit", [0, 1, 5, 200])
+@pytest.mark.parametrize("limit", [0, 1, 5, 200, 2**80])
 def test_reader_preserves_bulk_order_ties_self_edges_and_batch_boundaries(tmp_path, size, limit):
     with MemoryStore(tmp_path / "graph.sqlite3") as store:
         with store.transaction():
@@ -73,6 +74,34 @@ def test_reader_preserves_bulk_order_ties_self_edges_and_batch_boundaries(tmp_pa
         assert bounded == {key: edges[:limit] for key, edges in complete.items()}
         assert store.list_connections_for_nodes(ids) == complete
         assert store.list_recall_connections([], limit=limit) == {}
+
+
+def test_read_work_stays_bounded_as_hub_grows(tmp_path):
+    with MemoryStore(tmp_path / "hub.sqlite3") as store, store.transaction():
+        node(store, "hub")
+
+        def read_steps():
+            steps = 0
+
+            def progress():
+                nonlocal steps
+                steps += 1
+                return 0
+
+            store.connection.set_progress_handler(progress, 1)
+            try:
+                edges = store.list_recall_connections(["hub"], limit=1)
+            finally:
+                store.connection.set_progress_handler(None, 0)
+            assert [edge.source_id for edge in edges["hub"]] == ["0"]
+            return steps
+
+        for i in range(640):
+            node(store, str(i))
+            store.create_connection(str(i), "hub", "related", weight=1 - i / 1000)
+            if i == 63:
+                small = read_steps()
+        assert read_steps() < 2 * small
 
 
 def test_hub_bound_precedes_materialization_and_traversal_filters(tmp_path, monkeypatch):
@@ -214,6 +243,31 @@ def test_frontier_dependent_ties_keep_the_bulk_readers_neighbors(tmp_path, monke
         assert service.evidence["d"][2] == ("c", "d")
         assert service.evidence["a"][0] == 0
         assert service.evidence["a"][1] == 1
+
+
+@pytest.mark.parametrize(("degree", "winner"), [(32, ("a", "c")), (33, ("c", "d"))])
+def test_raw_degree_controls_tied_neighbor_at_variable_limit(tmp_path, degree, winner):
+    with MemoryStore(tmp_path / "graph.sqlite3") as store:
+        with store.transaction():
+            for name in "acdz":
+                node(store, name)
+            store.create_connection("a", "c", "related")
+            store.create_connection("c", "d", "related")
+            store.create_connection("a", "a", "related", weight=0.1)
+            for i in range(degree - 3):
+                node(store, str(i), scope="project:other")
+                store.create_connection(str(i), "a", "related")
+            store.connection.execute("UPDATE connections SET created_at = '2000-01-01'")
+
+        # Only a low-degree a joins c's bulk frontier and wins the tie against c->d.
+        ids = ["c", "z", "a", "missing", "x", "y", "w"]
+        plan = resolve_scope(scope="project:graph")
+        store.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, len(ids))
+        full = store.list_recall_connections(ids, limit=1, plan=plan)
+        compact = store._list_recall_graph_edges(ids, limit=1, plan=plan)
+        assert [(e.source_id, e.target_id) for e in full["c"]] == [winner]
+        assert [e[:2] for e in compact["c"]] == [winner]
+        assert full["z"] == full["missing"] == compact["z"] == compact["missing"] == []
 
 
 @pytest.mark.parametrize("source_only", [False, True])
