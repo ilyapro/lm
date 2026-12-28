@@ -1466,6 +1466,7 @@ def test_task_pattern_column_migrates_additively_and_keeps_column_order(
         # A database predating the column predates the index that names it,
         # and SQLite refuses to drop a column any index still mentions.
         connection.execute("DROP INDEX idx_recall_events_scope_work_created")
+        connection.execute("DROP INDEX idx_recall_events_pattern_scope")
         connection.execute("ALTER TABLE recall_events DROP COLUMN task_pattern")
         connection.execute("ALTER TABLE recall_events DROP COLUMN recall_map")
         connection.commit()
@@ -1514,6 +1515,7 @@ def test_task_pattern_backfills_from_the_ambient_json_of_legacy_rows(
         # The shape of a database written before the column existed: the JSON
         # still has the value, the column does not exist yet.
         connection.execute("DROP INDEX idx_recall_events_scope_work_created")
+        connection.execute("DROP INDEX idx_recall_events_pattern_scope")
         connection.execute("ALTER TABLE recall_events DROP COLUMN task_pattern")
         # ...plus one row no json_* function may be pointed at. A single
         # malformed legacy document must not make the database unopenable.
@@ -1565,6 +1567,7 @@ def test_task_pattern_backfill_ignores_non_string_ambient_values(
     connection = sqlite3.connect(db)
     try:
         connection.execute("DROP INDEX idx_recall_events_scope_work_created")
+        connection.execute("DROP INDEX idx_recall_events_pattern_scope")
         connection.execute("ALTER TABLE recall_events DROP COLUMN task_pattern")
         connection.execute(
             """

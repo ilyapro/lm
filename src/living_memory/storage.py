@@ -184,6 +184,11 @@ _RECALL_EVENT_CANONICAL_INDEXES: tuple[tuple[str, str], ...] = (
         "idx_recall_events_id_created",
         "CREATE UNIQUE INDEX idx_recall_events_id_created ON recall_events(id, created_at)",
     ),
+    # Diagnostics and legacy backfill distinguish NULL, empty and explicit patterns.
+    (
+        "idx_recall_events_pattern_scope",
+        "CREATE INDEX idx_recall_events_pattern_scope ON recall_events(task_pattern, scope)",
+    ),
     # Reverse traversal orders both created_at and the implicit rowid DESC.
     (
         "idx_recall_events_scope_work_created",
@@ -6237,11 +6242,6 @@ class MemoryStore:
             if task_pattern is not None:
                 clauses.append("(task_pattern = :pattern OR (task_pattern IS NULL AND task IS :task))")
                 params.update(pattern=task_pattern, task=task)
-                # Only a nonempty pattern limits this diagnostic to two label ranges.
-                if task_pattern and scope is not None:
-                    pattern_key = _recall_label_key(":pattern")
-                    task_key = _recall_label_key("COALESCE(:task, '')")
-                    clauses.append(f"{_RECALL_LABEL_KEY} IN ({pattern_key}, {task_key})")
             elif task is not None:
                 clauses.append("task = :task")
                 params["task"] = task
