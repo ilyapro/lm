@@ -11,7 +11,7 @@ from unittest.mock import patch
 import pytest
 
 from living_memory.recall_map import (
-    RecallMapBuilder, STAGE_ANCHOR, STAGE_PATH, STAGE_STRUCTURAL, _Curtailment,
+    RecallMapBuilder, STAGE_ANCHOR, STAGE_PATH, STAGE_STRUCTURAL, _Curtailment, _Member,
 )
 from living_memory.retrieval import RecallResult
 from living_memory.storage import MemoryStore, recall_fingerprint
@@ -274,7 +274,7 @@ def test_anchor_winners_share_one_unsorted_read_per_batch(store, reverse):
     store.upsert_query_anchor_edge("anchor-b", "member-0", weight=0.5)
     store.upsert_query_anchor_edge("anchor-b", "member-1", weight=0.75)
     builder = RecallMapBuilder(store)
-    members, _ = builder._pool([results[i] for i in (2, 1, 0, 1)], relevance=None)
+    members = [_Member(rank, results[i].node, ()) for rank, i in enumerate((2, 1, 0, 1))]
     ids = [member.node.id for member in members]
     links = store.get_query_anchor_links(ids)
     assert len(links) == 8
