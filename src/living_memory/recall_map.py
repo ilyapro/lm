@@ -2591,27 +2591,30 @@ class RecallMapBuilder:
         )
 
         deliverable: list[_Group] = []
-        withheld_names: list[FilteredCluster] = []
+        withheld_keys: list[tuple[int, str]] = []
         for group in populated:
             if self._deliverable(group.label):
                 deliverable.append(group)
             else:
-                insort(
-                    withheld_names,
-                    _filtered_of(FILTER_TAG_WITHHELD, group),
-                    key=lambda entry: (-entry.count, entry.label),
-                )
-                if len(withheld_names) > FILTER_JOURNAL_NAMES:
-                    withheld_names.pop()
+                insort(withheld_keys, (-len(group.members), _journal_label(group)))
+                if len(withheld_keys) > FILTER_JOURNAL_NAMES:
+                    withheld_keys.pop()
         withheld = len(populated) - len(deliverable)
         deliverable.sort(key=lambda group: min(member.rank for member in group.members))
 
-        def names_at(breadth: int) -> list[FilteredCluster]:
-            end = breadth + FILTER_JOURNAL_NAMES - len(withheld_names)
-            return withheld_names + [
-                _filtered_of(FILTER_TAG_DROPPED, group)
-                for group in deliverable[breadth:end]
+        names = [
+            FilteredCluster(FILTER_TAG_WITHHELD, label, -negative_count)
+            for negative_count, label in withheld_keys
+        ]
+        slots = FILTER_JOURNAL_NAMES - len(names)
+
+        def add_dropped(start: int, stop: int) -> None:
+            # Newly dropped groups precede the old tail, after all gate refusals.
+            names[withheld:withheld] = [
+                FilteredCluster(FILTER_TAG_DROPPED, _journal_label(group), len(group.members))
+                for group in deliverable[start : min(stop, start + slots)]
             ]
+            del names[FILTER_JOURNAL_NAMES:]
 
         # Resolve medoids once. Each change of breadth or names gets a fresh
         # width search against the full examples and mandatory selection core.
@@ -2619,11 +2622,13 @@ class RecallMapBuilder:
             self._cluster_of(group, example_chars=MEDOID_EXAMPLE_CHARS)
             for group in deliverable[: self.max_clusters]
         ]
-        names = names_at(len(full))
+        add_dropped(len(full), len(deliverable))
+        limit = FILTER_JOURNAL_NAMES
         while True:
             dropped = len(deliverable) - len(full)
-            omitted = withheld + dropped - len(names)
-            filtered = _filter_block(withheld, dropped, names, omitted)
+            visible = tuple(names[:limit])
+            omitted = withheld + dropped - len(visible)
+            filtered = _filter_block(withheld, dropped, visible, omitted)
             if not full:
                 clusters = []
                 break
@@ -2643,13 +2648,14 @@ class RecallMapBuilder:
 
             if len(full) > MIN_CLUSTERS:
                 full.pop()
-            elif names:
-                names.pop()
-                continue
+                add_dropped(len(full), len(full) + 1)
+            elif visible:
+                limit = len(visible) - 1
             else:
                 # No informative gist fits. Restore the full name allowance.
+                add_dropped(0, len(full))
                 full.clear()
-            names = names_at(len(full))
+                limit = FILTER_JOURNAL_NAMES
 
         return RecallMap(
             scope=scope,
@@ -2659,7 +2665,7 @@ class RecallMapBuilder:
             covered=sum(cluster.count for cluster in clusters),
             dropped=dropped,
             withheld=withheld,
-            filtered=tuple(names),
+            filtered=visible,
             filtered_omitted=omitted,
             selection=selection,
             selection_sample_limit=_selection_sample_limit(
@@ -2881,14 +2887,8 @@ def _dominant_residual_scope(results: Sequence[Any]) -> str:
     return min(counted.items(), key=lambda item: (-item[1], item[0]))[0]
 
 
-def _filtered_of(tag: str, group: _Group) -> FilteredCluster:
-    """One journal entry for a group that will not be delivered."""
-
-    return FilteredCluster(
-        tag=tag,
-        label=_shorten(group.label, FILTER_JOURNAL_LABEL_CHARS),
-        count=len(group.members),
-    )
+def _journal_label(group: _Group) -> str:
+    return _shorten(group.label, FILTER_JOURNAL_LABEL_CHARS)
 
 
 def _filter_block(
