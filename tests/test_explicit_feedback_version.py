@@ -38,15 +38,20 @@ def carry(mcp, **marks):
 
 @pytest.mark.parametrize("carrier", ["recall", "remember", "teach"])
 @pytest.mark.parametrize("policy", ["audit", "credit"])
-def test_changed_sources_keep_delivery_and_rank_without_learning(runtime, monkeypatch, carrier, policy):
+@pytest.mark.parametrize("reason", ["content_changed", "scope_changed"])
+def test_changed_sources_keep_delivery_and_rank_without_learning(runtime, monkeypatch, carrier, policy, reason):
     mcp, store, full, snippet, event_id = runtime
     monkeypatch.setenv("LM_EXPLICIT_FEEDBACK_POLICY", policy)
     ids = [full.id, snippet.id]
     prior = store.get_recall_event(event_id)
     # A stale positive must not even cancel an existing query negative.
     carry(mcp, irrelevant=[full.id])
-    store.update_node(full.id, content="aircraft maintenance")
-    store.update_node(snippet.id, content=snippet.content + " new ending")
+    if reason == "scope_changed":
+        for node_id in ids:
+            store.update_node(node_id, context={"scope": "project:moved"})
+    else:
+        store.update_node(full.id, content="aircraft maintenance")
+        store.update_node(snippet.id, content=snippet.content + " new ending")
     _stamp(monkeypatch, OTHER_TRANSPORT)
     marks = dict(used=[full.id, full.id], irrelevant=[snippet.id])
     before = _usefulness(store, ids), _weights(store), list_query_irrelevance(store)
@@ -62,13 +67,15 @@ def test_changed_sources_keep_delivery_and_rank_without_learning(runtime, monkey
             target.id, UNRELATED_TRACE, context={"scope": SCOPE, **AMBIENT}, **marks,
         )
         source_id = source["corrective_trace"]["id"]
+        correction, = store.list_connections(source_id=source_id, relation_type="supersedes")
+        assert correction.target_id == target.id
     assert source["feedback_marks"] == {
-        "accepted": 0, "dropped": 3, "by_reason": {"content_changed": 2, "duplicate": 1},
+        "accepted": 0, "dropped": 3, "by_reason": {reason: 2, "duplicate": 1},
     }
     positive, duplicate, negative = _marks(store)[-3:]
     assert duplicate["reject_reason"] == "duplicate"
     for row, node_id in zip((positive, negative), ids, strict=True):
-        assert (row["accepted"], row["reject_reason"]) == (0, "content_changed")
+        assert (row["accepted"], row["reject_reason"]) == (0, reason)
         assert (row["recall_event_id"], row["rank"]) == (event_id, prior.result_ids.index(node_id))
         assert (row["source_id"], row["via_tool"]) == (source_id, f"memory_{carrier}")
     assert store.credited_node_ids(event_id) == set()

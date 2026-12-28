@@ -122,14 +122,14 @@ def test_changed_source_cannot_confirm_prior_lookup_or_cancel_negative(runtime, 
     assert store.credited_node_ids(event) == {full.id}
     _recall(mcp)
     carry(mcp, irrelevant=[full.id])
-    changed = store.update_node(full.id, **update)
+    evidence = store.update_node(full.id, **update).content.removeprefix(QUERY).strip()
     negative, = list_query_irrelevance(store)
     assert negative["weight"] > 0
     before = _snapshot(store, [full.id])
     if route == "remember":
-        _remember(mcp, changed.content)
+        _remember(mcp, evidence)
     else:
-        assert not attest_recall_usage(store, event, [changed.content])["credited"]
+        assert not attest_recall_usage(store, event, [evidence])["credited"]
     assert _snapshot(store, [full.id]) == before
     assert list_query_irrelevance(store) == [negative]
 
@@ -352,9 +352,9 @@ def test_broad_delivery_binds_each_result_to_its_own_scope(runtime, route):
         reply = mcp.tools["memory_lookup"](node_ids=ids, scope=SCOPE)
         assert reply["scope_mismatches"] == [{"id": snippet.id, "scope": MOVED}]
     elif route == "remember":
-        _remember(mcp, snippet.content, context={"scope": "project:destination", **AMBIENT})
+        _remember(mcp, "settlement records", context={"scope": "project:destination", **AMBIENT})
     elif route == "attest":
-        verdict = attest_recall_usage(store, event.id, [full.content, snippet.content])
+        verdict = attest_recall_usage(store, event.id, ["paper receipts", "settlement records"])
         assert verdict["grounded_node_ids"] == [snippet.id]
     else:
         result = carry(mcp, **{route: ids})
@@ -387,9 +387,9 @@ def test_legacy_scope_is_independent_of_missing_digest(runtime, route):
     elif route == "lookup":
         mcp.tools["memory_lookup"](node_ids=ids)
     elif route == "remember":
-        _remember(mcp, full.content + " " + snippet.content)
+        _remember(mcp, "paper receipts and settlement records")
     else:
-        verdict = attest_recall_usage(store, event.id, [full.content, snippet.content])
+        verdict = attest_recall_usage(store, event.id, ["paper receipts", "settlement records"])
         assert verdict["grounded_node_ids"] == [snippet.id]
         return
     assert store.credited_node_ids(event.id) == {snippet.id}
