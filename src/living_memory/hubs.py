@@ -50,7 +50,7 @@ arrived.
 
 from __future__ import annotations
 
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import Iterable
 from contextlib import closing
 from dataclasses import dataclass
@@ -192,7 +192,10 @@ def _grouped_marks(conn: sqlite3.Connection, before: str | None) -> deque[tuple[
     # Finish the statement before observing events and anchors: a WAL reader
     # must not keep the grouped statement's snapshot alive across those reads.
     strings: dict[str, str] = {}
-    share = strings.setdefault
+
+    def share(value: Any) -> Any:
+        return strings.setdefault(value, value) if type(value) is str else value
+
     clause, params = _before_clause("m.marked_at", before)
     with closing(conn.execute(
         f"""
@@ -204,9 +207,7 @@ def _grouped_marks(conn: sqlite3.Connection, before: str | None) -> deque[tuple[
         params,
     )) as cursor:
         return deque(
-            (share(node, node) if type(node) is str else node,
-             share(event, event) if type(event) is str else event,
-             share(stamp, stamp) if type(stamp) is str else stamp, count)
+            (share(node), share(event), share(stamp), count)
             for node, event, stamp, count in cursor
         )
 
@@ -214,7 +215,8 @@ def _grouped_marks(conn: sqlite3.Connection, before: str | None) -> deque[tuple[
 def _event_metadata(
     conn: sqlite3.Connection, event_ids: Iterable[Any], var_limit: int,
 ) -> dict[str, tuple[Any, str | None]]:
-    ids = dict.fromkeys(event_ids)
+    # Bind the original SQLite values and share the grouped rows' text IDs.
+    ids = {eid: eid for eid in event_ids}
     scan = len(ids) > 256
     strings: dict[str, str] = {}
     share = strings.setdefault
@@ -225,11 +227,12 @@ def _event_metadata(
             for eid, query, scope in cursor:
                 if (scan and eid not in ids) or query is None:
                     continue
+                key = ids.get(eid, eid) if type(eid) is str else str(eid)
                 if type(query) is str:
                     query = share(query, query)
                 if scope is not None:
                     scope = share(scope, scope) if type(scope) is str else str(scope)
-                metadata[str(eid)] = (query, scope)
+                metadata[key] = (query, scope)
 
     select = f"SELECT id, query, scope FROM {_EVENTS}"
     if scan:
@@ -246,18 +249,18 @@ def _event_metadata(
 def _irrelevant_evidence(
     conn: sqlite3.Connection, present: set[str], rows: deque[tuple[Any, ...]], var_limit: int,
 ) -> dict[str, _Evidence]:
-    """Resolve events in first-mark order and retain only per-node totals."""
-    metadata = {}
-    exact: dict[str, set[str]] = {}
+    """Resolve events in grouped read order and retain only per-node totals."""
+    metadata: dict[str, tuple[Any, str | None]] = {}
+    exact: dict[str, set[str]] = defaultdict(set)
     if _EVENTS in present:
         metadata = _event_metadata(conn, (row[1] for row in rows), var_limit)
         if _ANCHORS in present:
             with closing(conn.execute(f"SELECT scope, fingerprint FROM {_ANCHORS}")) as cursor:
                 for scope, fingerprint in cursor:
-                    exact.setdefault(str(scope), set()).add(str(fingerprint))
+                    exact[str(scope)].add(str(fingerprint))
 
     identities: dict[str, tuple[str, str]] = {}
-    questions: dict[str, list[tuple[str, str]]] = {}
+    questions: dict[str, list[tuple[str, str]]] = defaultdict(list)
     evidence: dict[str, _Evidence] = {}
     while rows:
         node, event, marked_at, count = rows.popleft()
@@ -274,15 +277,16 @@ def _irrelevant_evidence(
                 fp = recall_fingerprint(query, scope)
                 anchor = f"anchor:{scope}\n{fp}" if fp in exact.get(scope, ()) else raw
             identities[event_id] = (raw, anchor)
-        questions.setdefault(node_id, []).append(identities[event_id])
+        questions[node_id].append(identities[event_id])
         marks = int(count)
         stamp = str(marked_at)
         item = evidence.get(node_id)
         if item is None:
-            item = evidence[node_id] = _Evidence(stamp)
-        item.marks += marks
-        if stamp < item.first:
-            item.first = stamp
+            evidence[node_id] = _Evidence(stamp, marks)
+        else:
+            item.marks += marks
+            if stamp < item.first:
+                item.first = stamp
 
     # Distinct sets need only span one node, including nonadjacent legacy
     # values that share a node ID after string conversion.
@@ -360,9 +364,7 @@ def _hub_counts(
     pair_step = min(400, max(1, (var_limit - len(c_params)) // 2))
     if hubs_only:
         credit_candidates = [
-            (nid, item.first)
-            for nid, item in evidence.items()
-            if item.anchors >= threshold and not used.get(nid)
+            (nid, evidence[nid].first) for nid in candidates if not used.get(nid)
         ]
         for table, predicate, index_name in _LIFTING_CREDITS:
             if table not in present or not credit_candidates:
