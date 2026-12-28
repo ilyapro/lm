@@ -175,7 +175,7 @@ _RECALL_EVENT_CANONICAL_INDEXES: tuple[tuple[str, str], ...] = (
     # One entry per event: count open events by scope, read closed results by application time.
     (
         "idx_recall_pending_scope",
-        "CREATE INDEX idx_recall_pending_scope ON recall_events(scope) WHERE feedback_applied = 0",
+        "CREATE INDEX idx_recall_pending_scope ON recall_events(scope) WHERE feedback_applied IS NOT 1",
     ),
     (
         "idx_recall_feedback_time_scope",

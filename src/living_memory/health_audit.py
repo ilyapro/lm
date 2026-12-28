@@ -116,7 +116,7 @@ def feedback_metrics(store: MemoryStore, *, scope: str | None = None) -> dict[st
     row = store.connection.execute(
         f"""
         SELECT (SELECT COUNT(*) FROM recall_events {where}) AS recall_events,
-               (SELECT COUNT(*) FROM recall_events WHERE feedback_applied = 0 {pending})
+               (SELECT COUNT(*) FROM recall_events WHERE feedback_applied IS NOT 1 {pending})
                    AS feedback_missing
         """,
         {"scope": scope},
