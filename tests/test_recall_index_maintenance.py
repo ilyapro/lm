@@ -10,6 +10,7 @@ from fastmcp.exceptions import ToolError
 import pytest
 
 from living_memory import retrieval
+from living_memory.chunking import chunk_text
 from living_memory.retrieval import LAZY_CHUNK_NODE_LIMIT, MemoryRecallService
 from living_memory.server import create_mcp_server
 from living_memory.storage import MemoryStore
@@ -303,6 +304,7 @@ def test_native_pending_reads_one_source_before_encoding_and_one_under_writer_lo
     store = mcp.memory_store
     node = store.append_trace(CONTENT, {"scope": SCOPE})
     steps = []
+    expected = retrieval.LocalEmbeddingModel().embed(CONTENT)
     encode = retrieval.LocalEmbeddingModel.embed
 
     def observe(model, text):
@@ -313,7 +315,7 @@ def test_native_pending_reads_one_source_before_encoding_and_one_under_writer_lo
     def trace(sql):
         if sql.startswith("SELECT * FROM nodes WHERE id =") and node.id in sql:
             steps.append(("read", mcp.runtime_lock._is_owned(), store.connection.in_transaction))
-        elif sql == "BEGIN IMMEDIATE":
+        elif sql == "BEGIN IMMEDIATE" and steps and steps[-1][0] == "encode":
             steps.append("writer")
 
     async def scenario():
@@ -327,50 +329,60 @@ def test_native_pending_reads_one_source_before_encoding_and_one_under_writer_lo
                     store.connection.set_trace_callback(None)
                 assert body(response)["id"] == node.id
                 if pending:
-                    first = steps.index(("read", True, True))
-                    assert steps[first:first + 4] == [
+                    assert steps == [
                         ("read", True, True), ("encode", False, False), "writer", ("read", True, True),
                     ]
-                    assert steps.count(("read", True, True)) == 2
                 else:
-                    assert all(step == "writer" for step in steps)
+                    assert not steps
                 chunk, = store.list_node_chunks(node.id)
-                assert chunk.embedding == pytest.approx(retrieval.LocalEmbeddingModel().embed(CONTENT))
+                assert chunk.embedding == pytest.approx(expected)
 
     monkeypatch.setattr(retrieval.LocalEmbeddingModel, "embed", observe)
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("change", ["replace", "relabel"])
+@pytest.mark.parametrize("change", ["after_read", "during_encode", "relabel"])
 def test_pending_space_repair_preserves_peer_index_and_retries(mcp, monkeypatch, change):
     store = mcp.memory_store
     service = MemoryRecallService(store)
     model = service.embedder
     node = store.create_node(level="concept", content=CONTENT, embedding=[1.0, 0.0])
+    read = store.get_node
     encode = model.embed_batch
     with MemoryStore(store.db_path) as writer:
-        def replace(texts):
+        def replace():
+            writer.replace_node_chunks(node.id, [(chunk_text(CONTENT)[0], [0.0, 1.0])])
+
+        def read_then_replace(node_id):
+            current = read(node_id)
+            monkeypatch.setattr(store, "get_node", read)
+            replace()
+            return current
+
+        def encode_after_change(texts):
             assert not store.connection.in_transaction
-            if change == "replace":
-                writer.update_node(node.id, embedding=[0.0, 1.0])
-            else:
+            if change == "during_encode":
+                replace()
+            elif change == "relabel":
                 with writer.transaction():
                     writer.connection.execute(
                         "UPDATE node_chunk_embeddings SET encoder_id = 'peer' WHERE node_id = ?", (node.id,),
                     )
             return encode(texts)
 
+        if change == "after_read":
+            monkeypatch.setattr(store, "get_node", read_then_replace)
         with monkeypatch.context() as patch:
-            patch.setattr(model, "embed_batch", replace)
+            patch.setattr(model, "embed_batch", encode_after_change)
             service.refresh_pending_chunks(encoder_id=model.encoder_id())
         peer, = store.list_node_chunks(node.id)
-        assert peer.encoder_id == (None if change == "replace" else "peer")
-        assert peer.embedding == ([0.0, 1.0] if change == "replace" else [1.0, 0.0])
+        assert peer.encoder_id == ("peer" if change == "relabel" else None)
+        assert peer.embedding == ([1.0, 0.0] if change == "relabel" else [0.0, 1.0])
         service.refresh_pending_chunks(encoder_id=model.encoder_id())
         repaired, = store.list_node_chunks(node.id)
         assert repaired.id != peer.id and repaired.encoder_id == model.encoder_id()
         assert repaired.embedding == pytest.approx(model.embed(CONTENT))
-        assert store.get_node(node.id).embedding == peer.embedding
+        assert store.get_node(node.id).embedding == node.embedding
 
 
 @pytest.mark.parametrize("change", ["content", "scope", "decay", "delete", "index"])
