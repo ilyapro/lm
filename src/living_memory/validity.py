@@ -51,17 +51,15 @@ def validity_fields(superseded: bool, references: Sequence[str] = ()) -> dict[st
 def read_validity(
     store: Any, node_ids: Iterable[str], plan: ScopePlan,
 ) -> dict[str, dict[str, Any]]:
-    """Batch-project incident facts for already selected nodes, without writes.
+    """Batch-project incoming corrections for already selected nodes, without writes.
 
     The caller supplies the surface's existing scope admission. Recall uses
     validity_fields with its ranking observation instead of reading edges again.
     """
     ids = dict.fromkeys(node_ids)
     corrections: dict[str, list[str]] = {}
-    # Incident pairs are unique and ordered by source, then target.
-    for source, target in store.list_supersedes_pairs(ids):
-        if target in ids:
-            corrections.setdefault(target, []).append(source)
+    for source, target in store.list_supersedes_pairs(ids, incoming_only=True):
+        corrections.setdefault(target, []).append(source)
     references = correction_references(store, corrections, plan)
     return {
         node_id: validity_fields(node_id in corrections, references.get(node_id, ()))

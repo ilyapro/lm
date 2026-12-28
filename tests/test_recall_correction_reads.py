@@ -52,6 +52,45 @@ def test_incident_pairs_keep_both_directions_across_batches_and_node_states(tmp_
         assert statements == []
 
 
+def test_selected_validity_reads_only_incoming_pairs_at_any_batch_size(tmp_path, monkeypatch):
+    plan = ScopePlan("project:focus", ("project:focus",))
+    targets = [f"b{i:03}" for i in range(500)]
+    with MemoryStore(tmp_path / "pairs.sqlite3") as store:
+        with store.transaction():
+            for name in ["a", "c", *targets]:
+                node(store, name)
+            store.create_connection("c", "a", "supersedes")
+            for target in targets:
+                store.create_connection("a", target, "supersedes")
+
+        read_pairs = store.list_supersedes_pairs
+        observed = []
+
+        def observe(ids, **kwargs):
+            pairs = read_pairs(ids, **kwargs)
+            observed.append(pairs)
+            return pairs
+
+        monkeypatch.setattr(store, "list_supersedes_pairs", observe)
+        expected = {"a": {"superseded": True, "superseded_by": ["c"]}}
+        assert read_validity(store, ["a"], plan) == expected
+        assert store._supersedes_index is None
+        assert store._get_supersedes_index() is not None
+        assert read_validity(store, ["a"], plan) == expected
+        assert observed == [[("c", "a")], [("c", "a")]]
+
+        with store.transaction():
+            store.connection.execute("UPDATE connections SET metadata = '{' WHERE target_id = 'b000'")
+        assert read_validity(store, ["a"], plan) == expected
+        for size in (400, 401):
+            ids = targets[1:size + 1]
+            assert read_validity(store, ids, plan) == {
+                key: {"superseded": True, "superseded_by": ["a"]} for key in ids
+            }
+        with pytest.raises(sqlite3.OperationalError, match="malformed JSON"):
+            read_validity(store, ["b000"], plan)
+
+
 def test_small_selection_does_not_walk_independent_correction_history(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "_ACTIVE_NODE_META_MIN_NODES", 0)
     plan = ScopePlan("project:focus", ("project:focus",))
