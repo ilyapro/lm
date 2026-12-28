@@ -450,7 +450,7 @@ def test_consolidated_node_query_counts(tmp_path, fixed_now):
                 ]
                 assert sum("as remember_window" in query for query in queries) == 1
                 assert sum(
-                    "last_accessed, content from nodes" in query for query in queries
+                    "last_accessed, rowid, content from nodes" in query for query in queries
                 ) == 1
                 assert sum(
                     "from json_each" in query and "join nodes" in query

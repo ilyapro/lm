@@ -12,7 +12,7 @@ import json
 from living_memory.config import RetrievalSkewThresholds
 from living_memory.health_audit import (
     DEFAULT_LATENCY_QUERY,
-    _duplicate_density_result,
+    _TraceDensity,
     feedback_metrics,
     hot_recall_latency,
     instructions_metrics,
@@ -535,16 +535,12 @@ def _health_population(
     ratio = (recall_window / remember_window) if remember_window > 0 else None
 
     ages: list[float] = []
-    distinct_contents: set[Any] = set()
-    total_traces = 0
+    density = _TraceDensity(store)
     now_epoch = now.timestamp()
 
     def dated_traces() -> Iterator[tuple[str, float]]:
-        nonlocal total_traces
         for row in age_rows:
-            total_traces += 1
-            if row["content"] is not None:
-                distinct_contents.add(row["content"])
+            density.add(row)
             ref = row["last_accessed"] or row["timestamp"]
             if not ref:
                 continue
@@ -561,7 +557,7 @@ def _health_population(
             yield str(row["id"]), age
 
     with closing(store.connection.execute(
-        f"SELECT id, timestamp, last_accessed, content FROM nodes WHERE {trace_where}",
+        f"SELECT id, timestamp, last_accessed, rowid, content FROM nodes WHERE {trace_where}",
         trace_params,
     )) as age_rows:
         if top_stale >= 1:
@@ -575,7 +571,7 @@ def _health_population(
                 pass
             stale_ids = []
     ages.sort()
-    dedup = _duplicate_density_result(total_traces, len(distinct_contents))
+    dedup = density.result()
 
     stale_rows: list[Any] = []
     if stale_ids:

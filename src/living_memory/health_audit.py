@@ -9,6 +9,7 @@ from pathlib import Path
 from statistics import mean, median
 from typing import Any
 from urllib.parse import quote
+import json
 import sqlite3
 import time
 
@@ -82,17 +83,58 @@ def duplicate_density(store: MemoryStore, *, scope: str | None = None) -> dict[s
         clauses.append("scope = ?")
         params.append(scope)
 
-    total_traces = 0
-    distinct_contents: set[Any] = set()
-    with closing(store.connection.execute(
-        f"SELECT content FROM nodes WHERE {' AND '.join(clauses)}",
+    with store.read_snapshot(), closing(store.connection.execute(
+        f"SELECT rowid, content FROM nodes WHERE {' AND '.join(clauses)}",
         params,
     )) as rows:
+        density = _TraceDensity(store)
         for row in rows:
-            total_traces += 1
-            if row["content"] is not None:
-                distinct_contents.add(row["content"])
-    return _duplicate_density_result(total_traces, len(distinct_contents))
+            density.add(row)
+        return density.result()
+
+
+class _TraceDensity:
+    """Count distinct texts within one read snapshot, including deferred comparisons."""
+
+    def __init__(self, store: MemoryStore) -> None:
+        self.connection = store.connection
+        self.total = 0
+        self.first: dict[int, int] = {}
+        self.exact: set[str] = set()
+        self.pending: dict[str, int] = {}
+
+    def add(self, row: sqlite3.Row) -> None:
+        self.total += 1
+        content = row["content"]
+        if content is None:
+            return
+        # Short strings cost about as much as a hash and rowid.
+        if len(content) <= 64:
+            self.exact.add(content)
+            return
+        rowid = row["rowid"]
+        first = self.first.setdefault(hash(content), rowid)
+        if first != rowid:
+            self.pending[content] = first
+            if len(self.pending) >= 256:
+                self._compare()
+
+    def _compare(self) -> None:
+        if not self.pending:
+            return
+        with closing(self.connection.execute(
+            "SELECT content FROM json_each(?) AS ids JOIN nodes ON nodes.rowid = ids.value",
+            (json.dumps(list(set(self.pending.values()))),),
+        )) as rows:
+            for row in rows:
+                self.pending.pop(row["content"], None)
+        # Each first text is counted once by first. Only true hash collisions remain.
+        self.exact.update(self.pending)
+        self.pending.clear()
+
+    def result(self) -> dict[str, Any]:
+        self._compare()
+        return _duplicate_density_result(self.total, len(self.first) + len(self.exact))
 
 
 def _duplicate_density_result(total_traces: int, distinct_contents: int) -> dict[str, Any]:
