@@ -104,6 +104,7 @@ import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 from .resources import node_to_dict
@@ -617,34 +618,32 @@ def _relevant_excerpt(
         return _truncate_at_boundary(content, budget)
 
     def ranked_indices() -> list[int]:
+        if len(units) == 1:
+            return [0]
+
         query_words = [word.casefold() for word in _WORD.findall(query or "") if len(word) >= 3]
         words = set(query_words)
-        query_pairs = set(zip(query_words, query_words[1:]))
+        query_pairs = set(pairwise(query_words))
 
-        record_scores: list[tuple[int, int]] = []
-        if heading:
+        def score(text: str) -> tuple[int, int]:
+            terms = [word.casefold() for word in _WORD.findall(text)]
+            return (
+                len(words.intersection(terms)),
+                len(query_pairs.intersection(pairwise(terms))) if query_pairs else 0,
+            )
+
+        record_scores = []
+        if heading and units[0][2] != units[-1][2]:
             for index, match in enumerate(matches):
                 end = matches[index + 1].start() if index + 1 < len(matches) else len(content)
-                record_words = [word.casefold() for word in _WORD.findall(content[match.end() : end])]
-                record_scores.append((
-                    len(words.intersection(record_words)),
-                    len(query_pairs.intersection(zip(record_words, record_words[1:]))),
-                ))
+                record_scores.append(score(content[match.end():end]))
 
         def relevance(index: int) -> tuple[int, int, int, int, int]:
-            passage_words = [word.casefold() for word in _WORD.findall(units[index][1])]
-            matched = words.intersection(passage_words)
-            pairs = set(zip(passage_words, passage_words[1:]))
             # A source record may establish the topic in one passage and state its
             # applicable constraint in the next. Rank by the record's relationship
             # to the task before ranking fragments of that same record.
             record_score = record_scores[units[index][2]] if record_scores else (0, 0)
-            return (
-                *record_score,
-                len(matched),
-                len(query_pairs & pairs),
-                -index,
-            )
+            return *record_score, *score(units[index][1]), -index
 
         return sorted(range(len(units)), key=relevance, reverse=True)
 

@@ -11,9 +11,11 @@ import copy
 import json
 import tracemalloc
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
+from living_memory import delivery
 from living_memory.delivery import (
     DeliveryHistory,
     recall_delivery_records,
@@ -828,6 +830,30 @@ def test_query_selects_buried_evidence_with_exact_source_and_keeps_case_label() 
     assert [item["node"]["id"] for item in shaped] == ["carrier"]
 
 
+@pytest.mark.parametrize("evidence", [False, True])
+def test_distinct_query_pairs_break_word_ties_in_source_order(evidence) -> None:
+    repeated = "восток Straße север Straße север Straße север"
+    winner = "STRASSE север восток"
+    tied = "Straße СЕВЕР восток"
+    if evidence:
+        heading = "Evidence: sample\n"
+        label = "- 000000000003: "
+        content = (heading + f"- 000000000001: {repeated}\n- 000000000002: \n"
+                   + label + winner + f"\n- 000000000004: {tied}")
+        expected = heading + label + winner
+    else:
+        content = "\n\n".join([repeated, winner, tied])
+        expected = winner
+    expected += "\n[Context omitted]"
+
+    entry = shape_default(
+        [make_result(make_node("pairs", content))], query="Straße север восток",
+        snippet_ladder=(len(expected),),
+    )[0]
+
+    assert entry["node"]["content"] == expected
+
+
 def test_scored_paragraph_fits_after_picking_bridge() -> None:
     # The first attempt at "Alpha beta. Later." would repeat the source label.
     # Picking "Beta." joins the runs before "Later." gets its scored turn.
@@ -971,7 +997,9 @@ def test_excerpt_selects_late_constraint_with_its_source_topic(separate_paragrap
 
 
 @pytest.mark.parametrize("budget", [1, 40, 80, 200, 700, 1000, 2400])
-def test_indivisible_excerpt_is_a_marked_prefix_with_full_content_ref(budget) -> None:
+def test_indivisible_excerpt_is_a_marked_prefix_with_full_content_ref(budget, monkeypatch) -> None:
+    words = Mock(wraps=delivery._WORD)
+    monkeypatch.setattr(delivery, "_WORD", words)
     content = "x" * 694 + "do not open the amber hatch" + " background" * 1000
     node = make_node("indivisible", content)
 
@@ -979,6 +1007,7 @@ def test_indivisible_excerpt_is_a_marked_prefix_with_full_content_ref(budget) ->
         [make_result(node)], query="open amber hatch", snippet_ladder=(budget,),
     )[0]
 
+    words.findall.assert_not_called()
     excerpt = entry["node"]["content"]
     prefix = excerpt.removesuffix("\n[Incomplete passage]")
     assert prefix.endswith(ELLIPSIS)
