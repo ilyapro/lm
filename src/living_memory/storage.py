@@ -3518,12 +3518,14 @@ class MemoryStore:
 
         params = []
         for column, key in fields.items():
-            # SQLite paths can match a NUL-containing name by its prefix.
-            # Only possible aliases need full decoding, including NUL requests.
-            params.append(None if "\x00" in key else _json_member_path(key))
+            # SQLite paths take the first match and can alias a key at NUL.
+            # Check decoded names together and let json.loads resolve ambiguity.
+            params.extend((None if "\x00" in key else _json_member_path(key), key))
             columns += (
                 f", {column} -> ? AS {column}_value"
-                rf", CASE WHEN instr({column}, '\u0000') THEN {column} END AS nul_{column}"
+                ", CASE WHEN (SELECT count(*) FILTER (WHERE key = ?) > 1"
+                f" OR max(instr(key, char(0))) FROM json_each({column}))"
+                f" THEN {column} END AS raw_{column}"
             )
         nodes: dict[str, dict[str, Any]] = {}
         for chunk in _node_read_batches(node_ids):
@@ -3545,7 +3547,7 @@ class MemoryStore:
                     node.update(level=row["level"], content=str(row["content"]),
                                 scope=str(row["scope"]), decayed=bool(row["decayed"]))
                 for column, key in fields.items():
-                    raw = row[f"nul_{column}"]
+                    raw = row[f"raw_{column}"]
                     if raw is not None:
                         obj = _json_loads(raw, {})
                         node[column] = {key: obj[key]} if key in obj else {}
