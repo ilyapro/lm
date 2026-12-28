@@ -15,7 +15,7 @@ from living_memory.health_audit import ReadOnlyAuditStore
 from living_memory.models import SourcePassage
 from living_memory.retrieval import MemoryRecallService, RecallResult
 from living_memory.storage import MemoryStore
-from test_delivery_shaping import evidence
+from test_delivery_shaping import evidence, expected_receipt
 
 
 QUERY = "почему закрыт шлюз"
@@ -405,9 +405,9 @@ def test_source_aware_budget_through_mcp(tmp_path, monkeypatch, view, budget, ca
 
 @pytest.mark.parametrize("budget", [200, 2400])
 @pytest.mark.parametrize("semantic", [False, True])
-@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("legacy,sep", [(True, "\n"), (False, "\n"), (False, "\u2028")])
 @pytest.mark.parametrize("target", ["quote", "neighbour"])
-def test_evidence_label_in_source_through_mcp(tmp_path, monkeypatch, budget, semantic, legacy, target):
+def test_evidence_label_in_source_through_mcp(tmp_path, monkeypatch, budget, semantic, legacy, sep, target):
     import asyncio
 
     from fastmcp import Client
@@ -425,7 +425,7 @@ def test_evidence_label_in_source_through_mcp(tmp_path, monkeypatch, budget, sem
     quote = "Lift the seal!"
     neighbour = "Keep the brass keys."
     b = store.append_trace(neighbour + " " + BACKGROUND * 3, {**context, "timestamp": "2025-01-01T00:00:00Z"})
-    a = store.append_trace(BACKGROUND * 3 + f"Do not:\n- {b.id}: {quote}", context)
+    a = store.append_trace(BACKGROUND * 3 + f"Do not:{sep}- {b.id}: {quote}", context)
     if legacy:
         content = f"Evidence: logs (case records, not steps)\n- {a.id}: {a.content}\n- {b.id}: {b.content}"
     else:
@@ -453,7 +453,10 @@ def test_evidence_label_in_source_through_mcp(tmp_path, monkeypatch, budget, sem
                 label = body[:body.index(fact)].rsplit("\n- ", 1)[-1]
                 assert label.startswith(owner.id + ": ")
             if target == "quote":
-                assert f"Do not:\n> - {b.id}: {quote}" in body
+                assert f"Do not:{sep}> - {b.id}: {quote}" in body
+            event = store.get_recall_event(response["recall_event_id"])
+            row = next(item for item in event.results if item["node_id"] == carrier.id)
+            assert row["delivery"] == expected_receipt("snippet", content, body)
             assert entry["content_ref"] == {"node_id": carrier.id, "full_content_chars": len(content)}
             lookup = _structured(await client.call_tool("memory_lookup", {"node_ids": [carrier.id, a.id, b.id]}))
             assert {item["id"]: item["content"] for item in lookup["results"]} == {

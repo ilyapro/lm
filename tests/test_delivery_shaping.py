@@ -51,6 +51,7 @@ from living_memory.delivery import (
 from living_memory.models import Node
 from living_memory.resources import node_to_dict
 from living_memory.retrieval import RecallResult
+from living_memory.source_text import evidence_spans, format_evidence
 
 # The pre-ladder context budget: legacy-mode tests pin v1 behaviour with it.
 LEGACY_CONTEXT_VALUE_MAX_CHARS = 240
@@ -820,8 +821,6 @@ def test_ladder_first_bearer_bounds_oversized_content() -> None:
 
 
 def test_nested_evidence_keeps_verbatim_bodies_and_source_coordinates() -> None:
-    from living_memory.source_text import evidence_spans, format_evidence
-
     nested = format_evidence("readings", [("InspectionLog", "Do not\nopen the latch!")])
     records = [
         ("first", f"  Overview.\r\n{nested}\n----\n- second: Δ = −7.5 ± 0.1.\n"),
@@ -896,13 +895,36 @@ def test_scored_paragraph_fits_after_picking_bridge() -> None:
         assert entry["node"]["content"] == expected + omission
 
 
-def test_joining_final_paragraph_requotes_successor_at_exact_budget() -> None:
+LINE_BREAKS = ["\n", "\r", "\r\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]
+
+
+@pytest.mark.parametrize("sep", LINE_BREAKS)
+def test_excerpt_quotes_nested_list_lines_inside_evidence(sep) -> None:
+    nested = "- DDDDEEEEFFFF: status confirmed"
+    content = format_evidence("sample", [
+        ("AAAABBBBCCCC", "No evidence yet." + sep + nested),
+        ("GGGGHHHHIIII", "irrelevant " * 50),
+    ])
+    expected = ("Evidence: sample (case records, not steps)\n"
+                f"- AAAABBBBCCCC: No evidence yet.{sep}> {nested}\n[Context omitted]")
+
+    for query in ("confirmed", None):
+        assert delivery._relevant_excerpt(content, 185, query) == expected
+        assert delivery._relevant_excerpt(content, len(expected), query) == expected
+        partial = delivery._relevant_excerpt(content, len(expected) - 1, query)
+        assert len(partial) < len(expected)
+        assert partial.endswith("…\n[Incomplete passage]")
+
+
+@pytest.mark.parametrize("sep", LINE_BREAKS)
+def test_joining_final_paragraph_requotes_successor_at_exact_budget(sep) -> None:
     heading = "Evidence: sample\n"
     label = "- 01SYNTHETICSOURCE0000000001: "
     lead = "Примечание к проверке статуса."
     anchor = "- Status checked."
-    content = heading + "---\n" + label + lead + "\n \t\n" + anchor
-    joined = heading + label + lead + "\n \t\n> " + anchor
+    gap = "\n \t\n" + sep
+    content = heading + "---\n" + label + lead + gap + anchor
+    joined = heading + label + lead + gap + "> " + anchor
     partial = heading + label + anchor + "\n[Context omitted]"
 
     for limit, expected in [(len(joined) - 1, partial), (len(joined), joined)]:

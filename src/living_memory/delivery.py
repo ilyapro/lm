@@ -601,13 +601,13 @@ def _relevant_excerpt(
         and 0 <= semantic_passage.char_start < semantic_passage.char_end <= len(content)
     ):
         semantic_passage = None
-    if not query and semantic_passage is None:
+    heading, records = evidence_spans(content)
+    if not heading and not query and semantic_passage is None:
         return _truncate_at_boundary(content, budget)
     units = []
     spans = []
     paragraphs = []
 
-    heading, records = evidence_spans(content)
     for record, (prefix, start, end) in enumerate(records):
         for left, right, paragraph in passage_spans(content[start:end]):
             units.append((prefix, content[start + left:start + right], record))
@@ -701,9 +701,13 @@ def _relevant_excerpt(
             if (i - 1 in picked or i - 1 in added) and units[i - 1][2] == record:
                 separator = ""
                 prefix = content[spans[i - 1][1]:spans[i][0]]
-            # Quote embedded list lines, including across the original gap.
             if heading:
-                passage = (prefix + passage).replace("\n- ", "\n> - ")
+                # The first line carries the label or starts in the original gap.
+                lines = (prefix + passage).splitlines(keepends=True)
+                passage = "".join(
+                    "> " + line if n and line.startswith("- ") else line
+                    for n, line in enumerate(lines)
+                )
             else:
                 separator += prefix
             candidate += len(separator) + len(passage)
