@@ -141,6 +141,24 @@ def test_unique_winners_need_full_nodes_only_for_full_view(
         "view": view,
         "ambient_context": {"transport_session_id": "sess-1"},
     }]
+    columns = set()
+    read = MemoryStore.get_node_knowledge
+
+    def observe(store, ids, **kwargs):
+        assert store.connection.in_transaction
+
+        def authorize(action, table, column, *_):
+            if action == sqlite3.SQLITE_READ and table == "nodes":
+                columns.add(column)
+            return sqlite3.SQLITE_OK
+
+        store.connection.set_authorizer(authorize)
+        try:
+            return read(store, ids, **kwargs)
+        finally:
+            store.connection.set_authorizer(None)
+
+    monkeypatch.setattr(MemoryStore, "get_node_knowledge", observe)
     lazy_out, lazy_stats = _run_mcp_recall(
         seed, tmp_path, monkeypatch, calls=calls, eager_prefix=False, tag=f"nr-{map_enabled}-{view}",
     )
@@ -155,6 +173,8 @@ def test_unique_winners_need_full_nodes_only_for_full_view(
         assert payload["recall_map"]["pool"] == 15
     assert eager_stats[0]["node_calls"] == 1
     assert len(eager_stats[0]["node_ids"]) == 10
+    expected = {"id", "decay_reason", "corrections", "provenance"}
+    assert columns == (expected if view == "knowledge" else set())
     assert lazy_stats[0]["node_calls"] == int(view == "full")
     delivered_ids = sorted(entry.get("node", entry)["id"] for entry in payload["results"])
     assert lazy_stats[0]["node_ids"] == (delivered_ids if view == "full" else [])
