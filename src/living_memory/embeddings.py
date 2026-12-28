@@ -2001,9 +2001,9 @@ def tokenize(text: str, *, evidence: bool = False) -> list[str]:
     return list(_canonical_tokens(_raw_tokens(text), evidence=evidence))
 
 
-def distinct_evidence_tokens(text: str) -> set[str]:
+def distinct_evidence_tokens(text: str, *, cyrillic: bool | None = None) -> set[str]:
     """Canonical evidence terms, processing each distinct surface form once."""
-    return set(_canonical_tokens(set(_raw_tokens(text)), evidence=True))
+    return set(_canonical_tokens(set(_raw_tokens(text)), evidence=True, cyrillic=cyrillic))
 
 
 def _raw_tokens(text: str) -> list[str]:
@@ -2013,11 +2013,17 @@ def _raw_tokens(text: str) -> list[str]:
     return _TOKEN_RE.findall(normalized)
 
 
-def _canonical_tokens(raw_tokens: Iterable[str], *, evidence: bool) -> Iterator[str]:
+def _canonical_tokens(
+    raw_tokens: Iterable[str],
+    *,
+    evidence: bool,
+    cyrillic: bool | None = None,
+) -> Iterator[str]:
     stop_words = _EVIDENCE_STOP_WORDS if evidence else _STOP_WORDS
     canonical_fn = _canonical_token
     if canonical_fn is _DEFAULT_CANONICAL_TOKEN:
-        cyrillic = cyrillic_stem_enabled()
+        if cyrillic is None:
+            cyrillic = cyrillic_stem_enabled()
         cached = _canonical_token_cached
         uncached = cached.__wrapped__
         max_len = _CANONICAL_TOKEN_MAX_LENGTH
@@ -2034,6 +2040,26 @@ def _canonical_tokens(raw_tokens: Iterable[str], *, evidence: bool) -> Iterator[
         canonical = canonical_fn(token)
         if canonical and canonical not in stop_words:
             yield canonical
+
+
+def _filter_content_terms(raw_terms: Iterable[str], *, min_length: int = 1) -> list[str]:
+    """Keep unstemmed lowercase word terms accepted by default ``tokenize``."""
+    stop_words = _STOP_WORDS
+    cyrillic = cyrillic_stem_enabled()
+    cached = _canonical_token_cached
+    uncached = cached.__wrapped__
+    max_len = _CANONICAL_TOKEN_MAX_LENGTH
+    kept: list[str] = []
+    for raw in raw_terms:
+        if len(raw) < min_length:
+            continue
+        norm = raw.replace("ё", "е") if "ё" in raw else raw
+        if norm in stop_words or norm.isdigit():
+            continue
+        canonical = cached(norm, cyrillic) if len(norm) <= max_len else uncached(norm, cyrillic)
+        if canonical and canonical not in stop_words:
+            kept.append(raw)
+    return kept
 
 
 def repair_search_terms(query: str) -> str:
