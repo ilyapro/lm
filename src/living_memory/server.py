@@ -102,6 +102,10 @@ from living_memory.feedback import (
     prepared_read_feedback,
 )
 from living_memory.http_sessions import install_persistent_http_sessions
+from living_memory.systemd_listener import (
+    clear_stored_listeners_for_exec,
+    systemd_http_listener,
+)
 from living_memory import storage as storage_module
 from living_memory.storage import (
     DEFAULT_CONSOLIDATION_EMBEDDING_COMPACT_BATCH,
@@ -622,6 +626,7 @@ def _schedule_self_exec(delay_seconds: float = 0.2) -> None:
     _RESTART_PENDING = True
 
     def _exec_self() -> None:
+        clear_stored_listeners_for_exec()
         argv = [sys.executable, "-m", "living_memory.server", *sys.argv[1:]]
         os.execv(sys.executable, argv)
 
@@ -1222,7 +1227,14 @@ def run_server(
     middleware = _http_middleware("/mcp")
     if middleware:
         run_kwargs["middleware"] = middleware
-    mcp.run(**run_kwargs)
+    with systemd_http_listener(host=host, port=port) as listener:
+        if listener.fd is not None:
+            uvicorn_config["fd"] = listener.fd
+            run_kwargs["uvicorn_config"] = uvicorn_config
+        if listener.middleware:
+            middleware = [*middleware, *listener.middleware]
+            run_kwargs["middleware"] = middleware
+        mcp.run(**run_kwargs)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1253,6 +1265,9 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    except OSError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     return 0
 
 
