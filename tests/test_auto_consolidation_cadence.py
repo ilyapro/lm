@@ -188,24 +188,28 @@ def test_alternatives_crossing_an_interval_schedule_one_pass(mcp, monkeypatch, p
     assert mcp.auto_consolidation.last_result(SCOPE)["summary"]["concepts_created"]
 
 
-def test_reopen_indexes_retained_writes_without_new_progress_state(tmp_path, monkeypatch):
+@pytest.mark.parametrize("analyzed", [False, True])
+def test_reopen_indexes_retained_writes_without_new_progress_state(tmp_path, monkeypatch, analyzed):
     monkeypatch.setenv("LM_AUTO_CONSOLIDATE_POLICY", "fixed")
     path = tmp_path / "memory.sqlite3"
     with MemoryStore(path) as store:
-        for _ in range(99):
+        for _ in range(499):
             store.append_trace(TOPIC, CONTEXT)
         # Exercise opening a database with the existing active-only indexes.
         store.connection.execute("DROP INDEX idx_nodes_trace_scope")
     with MemoryStore(path) as store:
         boundary = store.append_trace(TOPIC, CONTEXT)
         later = store.append_trace(TOPIC, CONTEXT)
+        if analyzed:
+            store.connection.execute("ANALYZE nodes")
         statements = []
         store.connection.set_trace_callback(statements.append)
         assert _auto_consolidation_due(store, SCOPE, boundary.id) == 1
         store.connection.set_trace_callback(None)
         plan = [row[3] for row in store.connection.execute("EXPLAIN QUERY PLAN " + statements[0])]
-        assert any("COVERING INDEX idx_nodes_trace_scope" in detail for detail in plan)
-        assert not any("SCAN nodes" in detail for detail in plan)
+        assert "USING COVERING INDEX idx_nodes_trace_scope" in plan[0], plan
+        if not analyzed:
+            assert "SEARCH nodes" in plan[0], plan
         assert _auto_consolidation_due(store, "project:other", boundary.id) is None
         assert _auto_consolidation_due(store, SCOPE, later.id) is None
 

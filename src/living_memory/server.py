@@ -2499,7 +2499,8 @@ def _auto_consolidation_due(
 
     row = store.connection.execute(
         """
-        SELECT COUNT(*) AS count FROM nodes
+        -- Single-scope statistics can favor reading full rows up to the boundary.
+        SELECT COUNT(*) AS count FROM nodes INDEXED BY idx_nodes_trace_scope
         WHERE level = 'trace' AND scope = ?
           AND rowid <= (SELECT rowid FROM nodes WHERE id = ?)
         """,
