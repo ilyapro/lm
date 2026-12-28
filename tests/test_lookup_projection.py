@@ -148,6 +148,42 @@ def test_context_key_distinguishes_nul_from_prefix(runtime, nul_first):
     asyncio.run(scenario())
 
 
+def test_lookup_uses_last_value_for_matching_decoded_names(runtime):
+    mcp, _ = runtime
+    store = mcp.memory_store
+    # Distinct Python keys serialize to the same surrogate pair in sorted order.
+    written = store.create_node(
+        level="trace", content="Unicode names", context={"😀": "last", "\ud83d\ude00": "first"},
+    )
+    stored = store.create_node(level="trace", content="Escaped names")
+    with store.transaction():
+        store.connection.execute(
+            "UPDATE nodes SET context = ?, provenance = ? WHERE id = ?",
+            (r'{"task":1,"t\u0061sk":null}',
+             r'{"supersedes":"first","super\u0073edes":[false,123456789012345678901]}', stored.id),
+        )
+    store.create_connection(written.id, stored.id, "supersedes")
+
+    async def scenario():
+        async with Client(mcp) as client:
+            for node, key, value in [(written, "😀", "last"), (stored, "task", None)]:
+                full = (await client.call_tool("memory_lookup", {
+                    "node_id": node.id, "view": "full",
+                })).data
+                brief = (await client.call_tool("memory_lookup", {
+                    "node_id": node.id, "context_key": key,
+                })).data
+                source, = full["results"]
+                assert source["context"][key] == value
+                assert brief == full | {"results": [knowledge_node(source) | {
+                    "context": {key: value}, "superseded": source["superseded"],
+                    "superseded_by": source["superseded_by"],
+                }]}
+
+    asyncio.run(scenario())
+    assert len(_lookup_events(store)) == 4
+
+
 def test_lookup_supersedes_matches_full_provenance(runtime):
     mcp, _ = runtime
     store = mcp.memory_store
