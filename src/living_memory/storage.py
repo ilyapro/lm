@@ -1291,8 +1291,11 @@ def _recall_node_predicate(plan: ScopePlan) -> tuple[str, tuple[str, ...]]:
     return f"decayed = 0 AND scope IN ({placeholders})", scopes
 
 
+_NODE_READ_BATCH_SIZE = 999
+
+
 def _node_read_batches(
-    node_ids: Iterable[str], *, batch_size: int = 999,
+    node_ids: Iterable[str], *, batch_size: int = _NODE_READ_BATCH_SIZE,
 ) -> Iterator[list[str]]:
     """Keep each caller's bounded ID batches in deterministic SQLite primary-key order."""
     ids = sorted(set(node_ids))
@@ -3045,8 +3048,10 @@ class MemoryStore:
         self._schema_dedup_cache = None
         self._schema_dedup_cache_state = None
 
-    def _get_active_node_meta(self) -> _ActiveNodeMeta | None:
+    def _get_active_node_meta(self, *, build: bool = True) -> _ActiveNodeMeta | None:
         if not hasattr(self._conn, "create_function"):
+            return None
+        if not build and self._active_node_meta is None:
             return None
         raw_state = self._read_cache_state()
         if raw_state is None:
@@ -3054,6 +3059,8 @@ class MemoryStore:
         state = self._active_meta_domain_state(raw_state)
         if self._active_node_meta is not None and self._active_node_meta_state == state:
             return self._active_node_meta
+        if not build:
+            return None
         cursor = self._conn.cursor()
         cursor.row_factory = None
         try:
@@ -3106,13 +3113,17 @@ class MemoryStore:
         self._active_node_meta_state = state
         return meta
 
-    def _get_supersedes_index(self) -> _SupersedesIndex | None:
+    def _get_supersedes_index(self, *, build: bool = True) -> _SupersedesIndex | None:
+        if not build and self._supersedes_index is None:
+            return None
         raw_state = self._read_cache_state()
         if raw_state is None:
             return None
         state = self._connections_domain_state(raw_state)
         if self._supersedes_index is not None and self._supersedes_index_state == state:
             return self._supersedes_index
+        if not build:
+            return None
         cursor = self._conn.cursor()
         cursor.row_factory = None
         by_src_lists: dict[str, list[str]] = {}
@@ -3375,33 +3386,23 @@ class MemoryStore:
 
     def get_node_scopes(self, node_ids: Iterable[str]) -> dict[str, str]:
         """Read existing identities and authoritative scopes, including decayed nodes."""
-        meta = self._get_active_node_meta()
-        if meta is not None:
-            scope_by_id = meta.scope_by_id
-            found: dict[str, str] = {}
-            missing: list[str] = []
-            for nid in set(node_ids):
-                sc = scope_by_id.get(nid)
-                if sc is not None:
-                    found[nid] = sc
-                else:
-                    missing.append(nid)
-            if missing:
-                for chunk in _node_read_batches(missing):
-                    placeholders = ",".join("?" for _ in chunk)
-                    rows = self._conn.execute(
-                        f"SELECT id, scope FROM nodes WHERE id IN ({placeholders}) ORDER BY id", chunk
-                    ).fetchall()
-                    found.update((str(row["id"]), str(row["scope"])) for row in rows)
-            return {nid: found[nid] for nid in sorted(found)}
+        ids = set(node_ids)
+        if not ids:
+            return {}
+        # A single indexed batch can use a current cache without rebuilding it.
+        meta = self._get_active_node_meta(build=len(ids) > _NODE_READ_BATCH_SIZE)
         scopes: dict[str, str] = {}
-        for chunk in _node_read_batches(node_ids):
+        if meta is not None:
+            active = meta.scope_by_id
+            scopes = {nid: active[nid] for nid in ids if nid in active}
+            ids.difference_update(scopes)
+        for chunk in _node_read_batches(ids):
             placeholders = ",".join("?" for _ in chunk)
             rows = self._conn.execute(
                 f"SELECT id, scope FROM nodes WHERE id IN ({placeholders}) ORDER BY id", chunk
-            ).fetchall()
+            )
             scopes.update((str(row["id"]), str(row["scope"])) for row in rows)
-        return scopes
+        return scopes if meta is None else {nid: scopes[nid] for nid in sorted(scopes)}
 
     def get_node_endpoints(self, node_ids: Iterable[str]) -> dict[str, NodeEndpoint]:
         """Read current reference endpoints without materializing node bodies."""
@@ -4252,16 +4253,8 @@ class MemoryStore:
         id_set = set(node_ids)
         if not id_set:
             return []
-        idx: _SupersedesIndex | None = None
-        if len(id_set) >= 16 or self._active_node_meta is not None:
-            idx = self._get_supersedes_index()
-        elif self._supersedes_index is not None:
-            raw_state = self._read_cache_state()
-            if (
-                raw_state is not None
-                and self._supersedes_index_state == self._connections_domain_state(raw_state)
-            ):
-                idx = self._supersedes_index
+        batch_size = 400  # Each id binds once per endpoint.
+        idx = self._get_supersedes_index(build=len(id_set) > batch_size)
         if idx is not None:
             pairs: set[tuple[str, str]] = set()
             by_src = idx.targets_by_source
@@ -4277,20 +4270,19 @@ class MemoryStore:
                         pairs.add((src, nid))
             return sorted(pairs)
 
-        ids = sorted(id_set)
         pairs = set()
-        for offset in range(0, len(ids), 400):
-            batch = ids[offset : offset + 400]
+        predicate = correction_sql()
+        for batch in _node_read_batches(id_set, batch_size=batch_size):
             placeholders = ",".join("?" for _ in batch)
             rows = self._conn.execute(
                 f"""
                 SELECT source_id, target_id
                 FROM connections INDEXED BY idx_connections_source_type
-                WHERE source_id IN ({placeholders}) AND {correction_sql()}
-                UNION
+                WHERE source_id IN ({placeholders}) AND {predicate}
+                UNION ALL
                 SELECT source_id, target_id
                 FROM connections INDEXED BY idx_connections_target_type
-                WHERE target_id IN ({placeholders}) AND {correction_sql()}
+                WHERE target_id IN ({placeholders}) AND {predicate}
                 """,
                 batch + batch,
             )

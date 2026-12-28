@@ -144,9 +144,7 @@ def test_pythonhashseed_determinism_for_large_batches_and_depth2_recall(tmp_path
     assert [x for b in batches for x in b] == [f"k-{i:03d}" for i in range(250)]
 
 
-def test_supersedes_index_parity_freshness_transactions_and_readonly(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_supersedes_index_parity_freshness_transactions_and_readonly(tmp_path: Path) -> None:
     db_path = tmp_path / "sup.sqlite3"
     with MemoryStore(db_path, chunk_embedder=_StaticEncoder().embed_batch) as store, MemoryStore(db_path) as other:
         with store.transaction():
@@ -165,7 +163,7 @@ def test_supersedes_index_parity_freshness_transactions_and_readonly(
         store.soft_delete_node("old-2", "replaced")
 
         query_ids = ["old-1", "new-1", "old-2", "new-2", "dup-new", "missing"] + [
-            f"pad-{i:02d}" for i in range(12)
+            f"pad-{i:03d}" for i in range(400)
         ]
         cached_pairs = store.list_supersedes_pairs(query_ids)
         assert cached_pairs == [("new-1", "old-1"), ("new-2", "old-2")]
@@ -173,8 +171,7 @@ def test_supersedes_index_parity_freshness_transactions_and_readonly(
         assert warm_idx is not None
 
         # Parity with SQL fallback (cache bypassed)
-        with monkeypatch.context() as patch:
-            patch.setattr(store, "_get_supersedes_index", lambda: None)
+        with store.transaction():
             assert store.list_supersedes_pairs(query_ids) == cached_pairs
 
         # Stays warm across recall logging, access, map attachment, delivery, usefulness, and FTS fold
