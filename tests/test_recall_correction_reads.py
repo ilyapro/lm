@@ -1,14 +1,17 @@
 """Incident correction reads preserve membership without graph closure."""
 
 from dataclasses import asdict
+import sqlite3
 
 import pytest
 
 from fixture_vectors import fixture_vector
+import living_memory.storage as storage
 from living_memory.replay import make_ranking_service
 from living_memory.retrieval import MemoryRecallService, _Candidate
 from living_memory.scope import ScopePlan
 from living_memory.storage import MemoryStore
+from living_memory.validity import read_validity
 
 
 class Encoder:
@@ -33,17 +36,21 @@ def test_incident_pairs_keep_both_directions_across_batches_and_node_states(tmp_
             store.create_connection(source, target, "supersedes")
         store.create_connection("n000", "outside", "related")
         store.soft_delete_node("outside")
-        import sqlite3
         store.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
-        assert store.list_supersedes_pairs(iter(ids + ["n000", "missing"])) == expected
+        with store.transaction():
+            assert store.list_supersedes_pairs(iter(ids + ["n000", "missing"])) == expected
         assert store.list_supersedes_pairs(reversed(ids)) == expected
         statements = []
         store.connection.set_trace_callback(statements.append)
         assert store.list_supersedes_pairs([]) == []
+        assert store.get_node_scopes(iter(())) == {}
         assert statements == []
 
 
-def test_small_selection_does_not_walk_independent_correction_history(tmp_path):
+def test_small_selection_does_not_walk_independent_correction_history(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "_ACTIVE_NODE_META_MIN_NODES", 0)
+    plan = ScopePlan("project:focus", ("project:focus",))
+    ids = [f"g{i}v{v}" for i in range(10) for v in (3, 0)]
     with MemoryStore(tmp_path / "pairs.sqlite3") as store:
         def add_groups(start, stop):
             for group in range(start, stop):
@@ -63,10 +70,16 @@ def test_small_selection_does_not_walk_independent_correction_history(tmp_path):
 
             store.connection.set_progress_handler(progress, 1)
             try:
-                pairs = store.list_supersedes_pairs(["g0v0", "g0v3"])
+                with store.read_snapshot():
+                    validity = read_validity(store, iter(ids + ids), plan)
             finally:
                 store.connection.set_progress_handler(None, 0)
-            assert pairs == [("g0v1", "g0v0"), ("g0v3", "g0v2")]
+            assert list(validity) == ids
+            for key in ids:
+                stale = key.endswith("0")
+                assert validity[key] == {
+                    "superseded": stale, "superseded_by": [key[:-1] + "1"] if stale else [],
+                }
             return steps
 
         add_groups(0, 12)
@@ -75,6 +88,61 @@ def test_small_selection_does_not_walk_independent_correction_history(tmp_path):
         large = read_work()
         # A type-wide index scan would grow with the tenfold independent history.
         assert large < small * 2
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("drop", [False, True])
+def test_selected_validity_reuses_only_current_domains(tmp_path, monkeypatch, legacy, drop):
+    monkeypatch.setattr(storage, "_ACTIVE_NODE_META_MIN_NODES", 0)
+    path = tmp_path / "pairs.sqlite3"
+    plan = ScopePlan("project:focus", ("project:focus",))
+    with MemoryStore(path) as store, MemoryStore(path) as writer:
+        if drop:
+            store.drop_node_embedding_column()
+        for name in ("a", "b", "c", "d", "e"):
+            node(store, name)
+        store.create_connection("b", "a", "supersedes")
+        store.create_connection("d", "a", "supersedes")
+        store.soft_delete_node("b")
+        if legacy:
+            with store.transaction():
+                store.connection.execute("DELETE FROM metadata WHERE key = 'connections_revision'")
+
+        def check(refs):
+            with store.read_snapshot():
+                assert read_validity(store, ["a", "b"], plan) == {
+                    "a": {"superseded": True, "superseded_by": refs},
+                    "b": {"superseded": False, "superseded_by": []},
+                }
+
+        check(["b", "d"])
+        assert store._active_node_meta is store._supersedes_index is None
+        meta = store._get_active_node_meta()
+        assert meta is not None
+        check(["b", "d"])
+        assert store._supersedes_index is None
+        index = store._get_supersedes_index()
+        assert index is not None
+        statements = []
+        store.connection.set_trace_callback(statements.append)
+        check(["b", "d"])
+        store.connection.set_trace_callback(None)
+        assert not any("FROM connections" in sql or "'d'" in sql for sql in statements)
+        assert list(store.get_node_scopes(iter(["d", "b", "a", "absent"]))) == ["a", "b", "d"]
+
+        writer.create_connection("c", "a", "supersedes")
+        check(["b", "c", "d"])
+        with writer.transaction():
+            writer.connection.execute("UPDATE nodes SET scope = 'project:other' WHERE id = 'd'")
+        check(["b", "c"])
+        assert store._active_node_meta is meta
+        assert store._supersedes_index is index
+
+        with writer.transaction():
+            writer.connection.execute("UPDATE connections SET metadata = '{' WHERE source_id = 'c'")
+        with pytest.raises(sqlite3.OperationalError, match="malformed JSON"):
+            check([])
+        assert store.list_supersedes_pairs(["e"]) == []
 
 
 @pytest.mark.parametrize("selected", [[], ["a"], ["d"], ["a", "d"], ["a", "b", "c", "d"]])
