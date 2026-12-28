@@ -10757,22 +10757,24 @@ class MemoryStore:
         return None if row is None else _query_anchor_from_row(row)
 
     def get_query_anchor_states(
-        self, anchor_ids: Iterable[str], *, include_query: bool,
+        self, anchor_ids: Iterable[str], *, historical_ids: set[str],
     ) -> dict[str, QueryAnchorState]:
         """Validate selected rows without transferring or unpacking their vectors."""
         states = {}
         if not self._anchor_tables_present():
             return states
-        # A current-space nomination already requires the encoder column.
-        encoder = "encoder_id" if not include_query or self._anchor_has_encoder() else "NULL"
-        text = "query" if include_query else "NULL"
         for batch in _node_read_batches(anchor_ids, batch_size=self._variable_batch_size()):
-            placeholders = ",".join("?" for _ in batch)
+            # Reuse ID bindings so even a mixed batch only reads historical text.
+            params = [f"?{i}" for i in range(1, len(batch) + 1)]
+            historical = [param for key, param in zip(batch, params) if key in historical_ids]
+            text = f"CASE WHEN id IN ({','.join(historical)}) THEN query END" if historical else "NULL"
+            # Without encoder_id only historical nominations are possible.
+            encoder = "encoder_id" if len(historical) < len(batch) or self._anchor_has_encoder() else "NULL"
             rows = self._conn.execute(
                 f"""SELECT id, scope, decayed, {encoder}, {text}, created_at, updated_at,
                            dimensions, CASE WHEN typeof(embedding) = 'blob' THEN length(embedding) END,
                            reinforcement_count, usefulness_score
-                    FROM {QUERY_ANCHOR_TABLE} WHERE id IN ({placeholders})""",
+                    FROM {QUERY_ANCHOR_TABLE} WHERE id IN ({','.join(params)})""",
                 batch,
             )
             for key, scope, decayed, space, query, created, updated, dims, size, count, score in rows:
@@ -10783,7 +10785,7 @@ class MemoryStore:
                 int(count)
                 float(score)
                 states[str(key)] = QueryAnchorState(
-                    str(key), str(scope), bool(decayed), space, str(query) if include_query else None,
+                    str(key), str(scope), bool(decayed), space, _optional_str(query),
                     str(created), str(updated),
                 )
         return states

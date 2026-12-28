@@ -383,7 +383,8 @@ def _match_anchors(
             get_anchor = store.get_query_anchor
         else:
             get_anchor = read_states(
-                (key for key, _, _ in batch), include_query=any(text is not None for _, _, text in batch),
+                (key for key, _, _ in batch),
+                historical_ids={key for key, _, text in batch if text is not None},
             ).get
         for anchor_id, similarity, historical_text in batch:
             anchor = get_anchor(anchor_id)
