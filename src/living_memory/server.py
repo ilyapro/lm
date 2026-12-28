@@ -1665,6 +1665,7 @@ def _register_tools(
             delivery_history = DeliveryHistory()
             correction_refs: dict[str, list[str]] = {}
             hydrated_nodes: dict[str, Node] = {}
+            twins: dict[str, str] | None = None
 
             def resolve_nodes(nodes: Sequence[Any]) -> list[Node]:
                 # Selection and body delivery can each encounter the first collision.
@@ -1701,13 +1702,13 @@ def _register_tools(
             def select_delivery(
                 limited: list[RecallResult], residual: list[RecallResult], limit: int, relevance: QueryRelevance,
             ) -> tuple[list[RecallResult], list[RecallResult]]:
-                nonlocal delivery_history, correction_refs
+                nonlocal delivery_history, correction_refs, twins
+                pool = _delivery_pool(limited, residual, limit)
                 # Withheld slots stay in the cut, so residual candidates alone
                 # cannot use delivery evidence for replacement or shaping.
                 if session_dedup and any(not result.withheld for result in limited):
                     try:
                         with store.stream_recall_delivery_history(transport_session_id) as history_results:
-                            pool = _delivery_pool(limited, residual, limit)
                             delivery_history = DeliveryHistory(
                                 history_results,
                                 candidates={r.node_id: r.node for r in pool if not r.withheld},
@@ -1717,9 +1718,11 @@ def _register_tools(
                             "could not read recall delivery history", exc_info=True,
                         )
                         delivery_history = DeliveryHistory()
+                if pool is not limited:
+                    twins = {}
                 selected, residual = _select_distinct_results(
                     limited, residual, limit, delivery_history, relevance=relevance,
-                    resolve_nodes=resolve_nodes,
+                    resolve_nodes=resolve_nodes, pool=pool, twins=twins,
                 )
                 if hydrated_nodes:
                     if view == "full":
@@ -1741,7 +1744,7 @@ def _register_tools(
                 bodies, passages = select_recall_bodies(
                     selected, query=query, delivery_history=delivery_history, session_dedup=session_dedup,
                     snippet_ladder=snippet_ladder, snippet_max_chars=snippet_max_chars,
-                    read_passages=store.get_chunk_passages, resolve_nodes=resolve_nodes,
+                    read_passages=store.get_chunk_passages, resolve_nodes=resolve_nodes, twins=twins,
                 )
                 if recall_map_enabled:
                     # Capture projected map metadata in the same read_snapshot as
@@ -2318,6 +2321,8 @@ def _select_distinct_results(
     *,
     relevance: QueryRelevance | None = None,
     resolve_nodes: Callable[[Sequence[Any]], Sequence[Node]] | None = None,
+    pool: list[Any] | None = None,
+    twins: dict[str, str] | None = None,
 ) -> tuple[list[Any], list[Any]]:
     """Spend a bounded cut on distinct knowledge when a repeat hides a fact.
 
@@ -2330,7 +2335,8 @@ def _select_distinct_results(
     before qualification, and is evaluated only while a replacement is needed.
     """
 
-    pool = _delivery_pool(limited, residual, max_results)
+    if pool is None:
+        pool = _delivery_pool(limited, residual, max_results)
     if pool is limited:
         return limited, residual
     selected: list[Any] = []
@@ -2338,7 +2344,7 @@ def _select_distinct_results(
         (result.node for result in pool if not result.withheld),
         resolve=resolve_nodes,
     )
-    selected_groups: set[str] = set()
+    selected_groups: dict[str, str] = {}
     recipe_bearers: set[str] = set()
     for index, result in enumerate(pool):
         node = result.node
@@ -2348,19 +2354,18 @@ def _select_distinct_results(
                                 and not relevance.passes(result))
         ):
             continue
-        # The first member of an exact-identity group may have failed the gate.
-        # Its id still names the group, but only selected content occupies it.
-        group = bearer or node.id
-        if (
-            group in selected_groups
-            and not delivery_history.has_content(node)
-        ):
-            if index < len(limited) and result.current_schema:
-                recipe_bearers.add(group)
-            continue
-        selected.append(result)
+        # A group can start with a rejected candidate. Its first selected
+        # member bears every later twin, including any ranked filler.
         if not result.withheld:
-            selected_groups.add(group)
+            first = selected_groups.setdefault(bearer or node.id, node.id)
+            if first != node.id:
+                if twins is not None:
+                    twins[node.id] = first
+                if not delivery_history.has_content(node):
+                    if index < len(limited) and result.current_schema:
+                        recipe_bearers.add(first)
+                    continue
+        selected.append(result)
         if len(selected) == max_results:
             break
     selected_ids = {result.node.id for result in selected}
