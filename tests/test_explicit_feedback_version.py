@@ -51,7 +51,7 @@ def test_changed_sources_keep_delivery_and_rank_without_learning(runtime, monkey
     marks = dict(used=[full.id, full.id], irrelevant=[snippet.id])
     before = _usefulness(store, ids), _weights(store), list_query_irrelevance(store)
     if carrier == "recall":
-        source = carry(mcp, **marks)
+        source = _recall(mcp, **marks)
         source_id = source["recall_event_id"]
     elif carrier == "remember":
         source = _remember(mcp, UNRELATED_TRACE, **marks)
@@ -78,7 +78,7 @@ def test_changed_sources_keep_delivery_and_rank_without_learning(runtime, monkey
 
 
 def test_second_writer_after_resolution_cannot_redirect_marks(runtime, monkeypatch):
-    mcp, store, full, snippet, first = runtime
+    mcp, store, full, _, first = runtime
     store.update_node(full.id, content=QUERY + " replacement")
     second = _recall(mcp)["recall_event_id"]
     apply = server.apply_explicit_marks
@@ -98,7 +98,10 @@ def test_second_writer_after_resolution_cannot_redirect_marks(runtime, monkeypat
     assert _explicit(store) == [] and store.list_query_anchors(scope=SCOPE) == []
     assert _usefulness(store, [full.id]) == [0]
 
-    fresh = _recall(mcp)["recall_event_id"]
+    store.update_node(full.id, content=QUERY + " new edition")
+    shown = _recall(mcp)
+    assert any(r["id"] == full.id and r["content"] == QUERY + " new edition" for r in shown["results"])
+    fresh = shown["recall_event_id"]
     assert fresh not in (first, second)
     for _ in range(2):
         assert carry(mcp, used=[full.id])["feedback_marks"]["accepted"] == 1
@@ -121,3 +124,34 @@ def test_excerpt_uses_source_digest_and_mixed_batch_keeps_current_mark(runtime):
     anchor, = store.list_query_anchors(scope=SCOPE)
     edge, = store.list_query_anchor_edges(anchor_id=anchor.id)
     assert edge.target_id == snippet.id
+
+
+@pytest.mark.parametrize("receipt", [
+    {}, {"delivery": "full"}, {"delivery": {"kind": "session_duplicate"}},
+    {"delivery": {"kind": "snippet", "delivered_sha256": "a" * 64}},
+    {"delivery": {"kind": "full", "content_sha256": "invalid"}},
+])
+def test_no_source_proof_keeps_newest_delivery(runtime, receipt):
+    mcp, store, full, _, _ = runtime
+    event = store.record_recall_event(
+        query=QUERY, scope=SCOPE, ambient_context={"transport_session_id": TRANSPORT},
+        results=[{"node_id": full.id, **receipt}],
+    )
+    store.update_node(full.id, content="new content")
+    assert carry(mcp, used=[full.id])["feedback_marks"]["accepted"] == 1
+    assert [row[:2] for row in _explicit(store)] == [(event.id, full.id)]
+
+
+def test_unavailable_version_read_keeps_carrier_without_credit(runtime, monkeypatch):
+    mcp, store, full, snippet, _ = runtime
+
+    def fail(versions):
+        raise RuntimeError("unavailable source fingerprints")
+
+    monkeypatch.setattr(store, "changed_node_contents", fail)
+    result = _remember(mcp, UNRELATED_TRACE, used=[full.id], irrelevant=[snippet.id])
+    assert store.get_node(result["node"]["id"]).content == UNRELATED_TRACE
+    assert result["feedback_marks"] == {
+        "accepted": 0, "dropped": 2, "by_reason": {"unconfirmed": 2},
+    }
+    assert not _explicit(store) and not store.list_query_anchors(scope=SCOPE)
