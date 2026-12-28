@@ -19,6 +19,7 @@ from living_memory.health_audit import (
     storage_metrics,
 )
 from living_memory.models import (
+    NODE_LEVELS,
     Connection,
     Node,
     RetrievalPolicyFloors,
@@ -132,7 +133,7 @@ def memory_status(store: MemoryStore, scope: str | None = None) -> dict[str, Any
         else:
             active = {
                 level: values["active"] for level, values in counts["by_level"].items()
-                if values["active"] or level in ("trace", "concept", "schema")
+                if values["active"] or level in NODE_LEVELS
             }
             scopes = {normalized_scope: active} if counts["active"] else {}
             coverage = {"scopes": scopes, "scope_count": len(scopes)}
@@ -219,9 +220,7 @@ def count_nodes(store: MemoryStore, scope: str | None = None) -> dict[str, Any]:
     ).fetchall()
 
     by_level = {
-        "trace": {"active": 0, "decayed": 0, "total": 0},
-        "concept": {"active": 0, "decayed": 0, "total": 0},
-        "schema": {"active": 0, "decayed": 0, "total": 0},
+        level: {"active": 0, "decayed": 0, "total": 0} for level in NODE_LEVELS
     }
     for row in rows:
         level = str(row["level"])
@@ -287,8 +286,7 @@ def coverage_summary(store: MemoryStore, scope: str | None = None) -> dict[str, 
     for row in rows:
         item_scope = str(row["scope"])
         level = str(row["level"])
-        scopes.setdefault(item_scope, {"trace": 0, "concept": 0, "schema": 0})
-        scopes[item_scope][level] = int(row["count"])
+        scopes.setdefault(item_scope, dict.fromkeys(NODE_LEVELS, 0))[level] = int(row["count"])
     return {"scopes": scopes, "scope_count": len(scopes)}
 
 
@@ -399,7 +397,7 @@ def _population_summary(
     active = int(row["active"] or 0)
     trace_active = int(row["trace_active"] or 0)
     by_level = {}
-    for level in ("trace", "concept", "schema"):
+    for level in NODE_LEVELS:
         level_active = int(row[f"{level}_active"] or 0)
         level_decayed = int(row[f"{level}_decayed"] or 0)
         by_level[level] = {

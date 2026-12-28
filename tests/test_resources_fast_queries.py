@@ -444,9 +444,7 @@ def test_scoped_population_across_index_upgrade(tmp_path, fixed_now):
             )
         for level in ("trace", "schema", "future"):
             _insert_node(store, level, scope=scope, level=level, decayed=1, timestamp="")
-        for i in range(32):
-            _insert_node(store, f"other-{i}", scope=f"project:other-{i // 2}",
-                         level="trace" if i % 2 else "schema", timestamp="2025-01-01T00:00:00Z")
+        _insert_node(store, "foreign", scope="global", timestamp="2025-01-01T00:00:00Z")
         conn = store.connection
         conn.execute("DROP INDEX idx_nodes_nontrace_scope")
         conn.execute("CREATE INDEX idx_nodes_concepts_level_id ON nodes(level, id) "
@@ -475,10 +473,20 @@ def test_scoped_population_across_index_upgrade(tmp_path, fixed_now):
             assert memory_health(store, scope=s, top_stale=2) == dict(
                 report, storage=storage_metrics(store),
             )
+        assert memory_status(store, scope) == expected
+        conn.execute("ANALYZE nodes")
+        assert memory_status(store, scope) == expected
+
+
+def test_population_seeks_even_if_statistics_only_know_one_scope(tmp_path):
+    with MemoryStore(tmp_path / "seeks.sqlite3") as store:
+        conn = store.connection
+        with store.transaction():
+            for i in range(128):
+                store.create_node(level="trace" if i % 2 else "concept", content=f"item {i}")
         for analyzed in (False, True):
             if analyzed:
                 conn.execute("ANALYZE nodes")
-            assert memory_status(store, scope) == expected
             for call in (memory_status, memory_health):
                 queries = _nodes_queries(store, lambda: call(store, scope="project:empty"))
                 sql = next(q for q in queries if "AS trace_active" in q)
