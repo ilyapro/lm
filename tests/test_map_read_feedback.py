@@ -61,15 +61,15 @@ def test_shared_medoid_reopens_only_the_read_work(runtime, source):
             node_id = member(shown["A"])
             assert node_id == member(shown["B"])
 
-            args = {}
-            if source != "ordinary":
-                args["map_event_id"] = shown["B" if source == "B" else "A"]["recall_event_id"]
-            if source == "unknown":
-                args["map_event_id"] = "unknown"
+            event = shown["B" if source == "B" else "A"]["recall_event_id"]
+            if source == "ordinary":
+                event = None
+            elif source == "unknown":
+                event = "unknown"
             if source == "failed":
                 store.connection.execute("""CREATE TEMP TRIGGER reject_map_read BEFORE INSERT
                     ON recall_map_reads BEGIN SELECT RAISE(ABORT, 'unavailable'); END""")
-            read = await call(client, "memory_lookup", node_id=node_id, **args)
+            read = await call(client, "memory_lookup", node_id=node_id, map_event_id=event)
             entry, = read["results"]
             assert entry["id"] == node_id
             assert ("feedback_ref" in entry) == (source in ("A", "B"))
@@ -81,6 +81,29 @@ def test_shared_medoid_reopens_only_the_read_work(runtime, source):
                 payload = response["recall_map"]
                 assert bool(payload["clusters"]) == followed
                 assert payload.get("curtailed", False) != followed
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("at,streak", [("12:00:00", 0), ("12:00:01", 3)])
+def test_confirmed_read_keeps_offer_window_across_node_changes(runtime, monkeypatch, at, streak):
+    mcp, store, clock = runtime
+    monkeypatch.setenv("LM_LOOKUP_CREDIT_WINDOW_SECONDS", "90000")
+
+    async def scenario():
+        async with Client(mcp) as client:
+            for _ in range(3):
+                shown = await recall(client, ambient_context={"task": "A"})
+            node_id = member(shown)
+            await recall(client, ambient_context={"task": "B"})
+            clock[0] = f"2026-01-02T{at}Z"
+            read = await call(client, "memory_lookup", node_id=node_id, map_event_id=shown["recall_event_id"])
+            ref = read["results"][0]["feedback_ref"]
+            store.update_node(node_id, level="concept")
+            store.update_node(node_id, content="Changed after the read.")
+            assert verdict(store, task="A").streak == streak
+            marked = await recall(client, "amber", used=[ref])
+            assert marked["feedback_marks"]["by_reason"] == {"not_delivered": 1}
 
     asyncio.run(scenario())
 
