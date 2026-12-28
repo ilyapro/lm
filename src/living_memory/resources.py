@@ -540,7 +540,7 @@ def _health_population(
 
     def dated_traces() -> Iterator[tuple[str, float]]:
         for row in age_rows:
-            density.add(row)
+            density.add(row["rowid"], row["content"])
             ref = row["last_accessed"] or row["timestamp"]
             if not ref:
                 continue

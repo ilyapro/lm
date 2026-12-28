@@ -88,8 +88,8 @@ def duplicate_density(store: MemoryStore, *, scope: str | None = None) -> dict[s
         params,
     )) as rows:
         density = _TraceDensity(store)
-        for row in rows:
-            density.add(row)
+        for rowid, content in rows:
+            density.add(rowid, content)
         return density.result()
 
 
@@ -99,22 +99,25 @@ class _TraceDensity:
     def __init__(self, store: MemoryStore) -> None:
         self.connection = store.connection
         self.total = 0
-        self.first: dict[int, int] = {}
+        self.first: dict[int, int | str] = {}
+        self.lookups = 0
         self.exact: set[str] = set()
         self.pending: dict[str, int] = {}
 
-    def add(self, row: sqlite3.Row) -> None:
+    def add(self, rowid: int, content: str | None) -> None:
         self.total += 1
-        content = row["content"]
         if content is None:
             return
         # Short strings cost about as much as a hash and rowid.
         if len(content) <= 64:
             self.exact.add(content)
             return
-        rowid = row["rowid"]
         first = self.first.setdefault(hash(content), rowid)
-        if first != rowid:
+        if first == rowid or first == content:
+            return
+        if isinstance(first, str):
+            self.exact.add(content)
+        else:
             self.pending[content] = first
             if len(self.pending) >= 256:
                 self._compare()
@@ -122,12 +125,18 @@ class _TraceDensity:
     def _compare(self) -> None:
         if not self.pending:
             return
+        # Once lookups outnumber distinct hashes, keep recurring representatives
+        # directly so cycling through a small vocabulary stops issuing queries.
+        keep = self.lookups >= len(self.first)
         with closing(self.connection.execute(
             "SELECT content FROM json_each(?) AS ids JOIN nodes ON nodes.rowid = ids.value",
             (json.dumps(list(set(self.pending.values()))),),
         )) as rows:
-            for row in rows:
-                self.pending.pop(row["content"], None)
+            for (content,) in rows:
+                self.lookups += 1
+                if keep:
+                    self.first[hash(content)] = content
+                self.pending.pop(content, None)
         # Each first text is counted once by first. Only true hash collisions remain.
         self.exact.update(self.pending)
         self.pending.clear()
