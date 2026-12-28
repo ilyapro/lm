@@ -98,7 +98,6 @@ def test_projection_happens_after_cap_and_uses_current_results_without_history()
         store.connection.execute("UPDATE recall_events SET results = '{' WHERE id = ?", (old.id,))
         store.connection.execute("UPDATE recall_events SET results = ? WHERE id = ?",
                                  ('[{"node_id":"current"},{"node_id":"current"}]', current.id))
-        store.connection.execute("DROP TABLE recall_history_result_nodes")
         for reader in (store.pending_recall_events, store.pending_recall_query_inputs):
             selected, = reader(scope=SCOPE, context=CONTEXT, limit=1)
             assert selected.id == current.id and selected.result_ids == ["current", "current"]

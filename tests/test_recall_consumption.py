@@ -18,7 +18,7 @@ from living_memory.storage import MemoryStore
 SCOPE = "project:consumption"
 QUERY = "cobalt routing"
 TABLES = (
-    "nodes", "recall_events", "recall_history_events", "recall_history_result_nodes",
+    "nodes", "recall_events", "recall_history_events",
     "recall_delivery_history", "recall_delivery_history_state",
 )
 
