@@ -448,8 +448,9 @@ def test_same_session_delivers_current_content_and_preserves_feedback(tmp_path, 
             changed, entry, body = await recall(used=[node.id])
             assert entry["delivery"] == "full" and "OMEGA" in body["content"]
             assert "ALPHA" not in body["content"]
-            assert changed["feedback_marks"]["accepted"] == 1
-            _, entry, _ = await recall(irrelevant=[node.id])
+            assert changed["feedback_marks"]["by_reason"] == {"content_changed": 1}
+            current, entry, _ = await recall(irrelevant=[node.id])
+            assert current["feedback_marks"]["accepted"] == 1
             assert entry["delivery"] == "session_duplicate"
             remembered = _structured(await client.call_tool("memory_remember", {
                 "content": "ZEPHYR authorization outcome: gate OMEGA checked.",
