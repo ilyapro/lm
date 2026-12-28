@@ -380,9 +380,8 @@ def load_lookup_follows(
     lookups after that instant, so a post-cutoff fetch can never leak into the
     pre-cutoff weight trajectory of an event that closed before the cutoff.
 
-    Older snapshots predate the ledger (the table arrived with the
-    lookup-consumed recall-map signal); such a database yields zero follows
-    and ``table_present=False`` instead of an exception.
+    Snapshots without a lookup request ledger yield zero observed follows
+    and ``table_present=False``.
 
     The ``followed_and_grounded`` / ``followed_only`` counters read
     ``result.grounded`` as currently set, so run this after

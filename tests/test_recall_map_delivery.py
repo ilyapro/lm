@@ -392,73 +392,15 @@ def test_attach_recall_map_overwrites_and_rejects_unknown_events(
         assert len(history) == 1
         assert history[0]["recall_map"]["pool"] == 4
 
+        changes = store.connection.total_changes
+        store.attach_recall_map(event.id, history[0]["recall_map"])
+        assert store.connection.total_changes == changes
+
         store.attach_recall_map(event.id, None)
         assert store.recent_recall_map_history() == []
 
         with pytest.raises(KeyError):
             store.attach_recall_map("01NOSUCHEVENT", {"clusters": []})
-
-
-# --- (e2) A card that was offered, and actually read --------------------------
-
-
-def test_a_lookup_of_a_delivered_medoid_is_the_only_outcome_that_moves(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Fetching a delivered medoid changes only its lookup outcome."""
-
-    # Frozen clock, so the delivery window and the lookup instant are exact.
-    # The sweep has to go with it: seeds stamped in 2026 against a real-clock
-    # TTL would be swept before the query ever ran.
-    monkeypatch.setenv("LM_DECAY_SWEEP_INTERVAL_SEC", "0")
-    monkeypatch.setattr(storage_module, "_utc_now", lambda: "2026-01-01T00:00:00Z")
-
-    mcp = _server(tmp_path / "memory.sqlite3")
-    store = mcp.memory_store
-    _seed(store)
-    medoid_id = store.append_trace(
-        "deployment failure canary-window medoid the map will offer",
-        {"scope": MAP_SCOPE, "procedure_id": "canary-window"},
-    ).id
-
-    class _Stub:
-        def to_dict(self) -> dict[str, Any]:
-            return {"clusters": [{"label": "canary window", "count": 6,
-                                  "medoid": {"node_id": medoid_id}}], "pool": 6}
-
-    monkeypatch.setattr(RecallMapBuilder, "build", lambda self, results, **kwargs: _Stub())
-    assert _recall(mcp, max_results=3)["recall_map"]["clusters"]
-
-    def ledger() -> dict[str, Any]:
-        return dict(
-            store.connection.execute(
-                """
-                SELECT transport_matched, transport_consumed, fallback_consumed,
-                       lookup_consumed
-                FROM recall_delivery_history WHERE node_id = ?
-                """,
-                (medoid_id,),
-            ).fetchone()
-        )
-
-    # Delivered into a database that has never seen a lookup: unknown, not
-    # absent. Nothing about this delivery is a verdict yet.
-    assert ledger() == {
-        "transport_matched": None,
-        "transport_consumed": None,
-        "fallback_consumed": None,
-        "lookup_consumed": None,
-    }
-
-    monkeypatch.setattr(storage_module, "_utc_now", lambda: "2026-01-01T04:00:00Z")
-    assert mcp.tools["memory_lookup"](node_id=medoid_id)["count"] == 1
-
-    assert ledger() == {
-        "transport_matched": None,
-        "transport_consumed": None,
-        "fallback_consumed": None,
-        "lookup_consumed": 1,
-    }
 
 
 # --- (f) The column arrives on databases that predate it ---------------------

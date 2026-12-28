@@ -522,12 +522,7 @@ def test_memory_lookup_id_fetch_leaves_the_node_untouched(
         mcp.tools["memory_lookup"](node_id=target_id)
 
     assert snapshot() == before
-    # No recall event, so no delivery, no pending feedback, no ledger window.
     assert len(store.list_recall_events()) == before_events
-    assert store.connection.execute(
-        "SELECT COUNT(*) FROM recall_delivery_history"
-    ).fetchone()[0] == 0
-    # ...and the lookups themselves were recorded all the same.
     assert len(_lookup_events(store)) == 5
 
     # --- Delivered on this transport, policy off: still untouched ----------

@@ -50,7 +50,6 @@ def _is_write_sql(sql: str) -> bool:
 def _backdate_recall_event(store: MemoryStore, event_id: str, created_at: datetime) -> None:
     ts = _iso(created_at)
     hist_ts = _hist_iso(created_at)
-    outcome_end = _hist_iso(created_at + timedelta(hours=24))
     with store.transaction():
         store.connection.execute(
             "UPDATE recall_events SET created_at = ? WHERE id = ?",
@@ -59,10 +58,6 @@ def _backdate_recall_event(store: MemoryStore, event_id: str, created_at: dateti
         store.connection.execute(
             "UPDATE recall_history_events SET occurred_at = ? WHERE recall_event_id = ?",
             (hist_ts, event_id),
-        )
-        store.connection.execute(
-            "UPDATE recall_delivery_history SET delivered_at = ?, outcome_end = ? WHERE delivery_event_id = ?",
-            (hist_ts, outcome_end, event_id),
         )
         store.connection.execute(
             "UPDATE recall_map_observations SET offered_at = ? WHERE action = 'offer' AND event_id = ?",
@@ -812,7 +807,6 @@ def test_prune_recall_telemetry_cleans_orphan_child_tables_preserving_invariants
 
         hubs_before = hubs.hub_ids(store.connection, min_queries=2)
         demotions_before = hubs.hub_demotions(store)
-        epoch_before = store._first_recorded_lookup_at()
         assert hubs_before == {live_hub.id: 2}
         assert set(demotions_before) == {live_hub.id}
 
@@ -834,7 +828,6 @@ def test_prune_recall_telemetry_cleans_orphan_child_tables_preserving_invariants
         # 100% invariant hub suppression verdicts & demotions & lookup observability epoch!
         assert hubs.hub_ids(store.connection, min_queries=2) == hubs_before
         assert hubs.hub_demotions(store) == demotions_before
-        assert store._first_recorded_lookup_at() == epoch_before
 
         # Exact survivors in recall_lookup_events: epoch, map_read(live_hub only), recent.
         kept_lookups = {
@@ -1063,11 +1056,6 @@ def test_recall_telemetry_prune_queries_avoid_temp_btree_and_match_fallback_pari
                 "history_events",
                 "SELECT recall_event_id FROM recall_history_events WHERE occurred_at < ? LIMIT 10",
                 (cutoff_hist_event,),
-            ),
-            (
-                "delivery_history",
-                "SELECT delivery_event_id FROM recall_delivery_history WHERE outcome_end < ? LIMIT 10",
-                (cutoff_hist,),
             ),
             (
                 "dropped_marks",

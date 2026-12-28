@@ -332,11 +332,9 @@ CONSOLIDATION_EMBEDDING_TABLE = "consolidation_embeddings"
 #: ``_RECALL_EXPLICIT_CREDIT_SCHEMA_SQL``.
 RECALL_CREDIT_BASES: tuple[str, ...] = ("grounded", "lookup", "explicit")
 
-# Lookup windows cover organic tail results and delivered map medoids.
+# Work follow-ups and retention share the map offer horizon.
 RECALL_DELIVERY_HISTORY_HORIZON_HOURS = 24
-RECALL_DELIVERY_HISTORY_HEAD_CUT = 3
 RECALL_DELIVERY_HISTORY_ITEMS_PER_EVENT = 6
-_RECALL_DELIVERY_HISTORY_FORMAT = 2
 #: numpy dtype string for a stored chunk BLOB. Part of the read contract that
 #: the vector channel consumes: ``np.frombuffer(blob, dtype=CHUNK_EMBEDDING_DTYPE)``.
 CHUNK_EMBEDDING_DTYPE = "<f4"
@@ -836,35 +834,7 @@ _RECALL_ATTESTATION_SCHEMA_SQL = """
         WHERE source_session_key IS NOT NULL;
 """
 
-_DELIVERY_TABLE_SQL = f"""
-    CREATE TABLE IF NOT EXISTS {RECALL_DELIVERY_HISTORY_TABLE} (
-        delivery_event_id TEXT NOT NULL
-            REFERENCES {RECALL_HISTORY_EVENT_TABLE}(recall_event_id),
-        node_id TEXT NOT NULL,
-        delivered_at TEXT NOT NULL,
-        outcome_end TEXT NOT NULL,
-        transport_session_id TEXT,
-        scope TEXT NOT NULL,
-        task TEXT,
-        -- Historical repeat-recall flags. NULL means unmeasured.
-        transport_matched INTEGER
-            CHECK (transport_matched IN (0, 1)),
-        transport_consumed INTEGER
-            CHECK (transport_consumed IN (0, 1)),
-        fallback_consumed INTEGER
-            CHECK (fallback_consumed IN (0, 1)),
-        -- Tri-state on purpose: 1 followed, 0 observed-and-not-followed,
-        -- NULL unobservable.  NULL is not a third flavour of "no": it is the
-        -- honest answer for a window that closed before this server recorded
-        -- lookups at all, and a reader that cannot tell the two apart would
-        -- read a cold start as the whole corpus being ignored.
-        lookup_consumed INTEGER
-            CHECK (lookup_consumed IS NULL OR lookup_consumed IN (0, 1)),
-        PRIMARY KEY (delivery_event_id, node_id)
-    ) WITHOUT ROWID;
-"""
-
-_RECALL_DELIVERY_HISTORY_SCHEMA_SQL = f"""
+_RECALL_OBSERVATIONS_SCHEMA_SQL = f"""
     -- A map can be attached after other recalls or lookups have committed.
     -- SQLite assigns positions inside the transaction that records each action.
     CREATE TABLE IF NOT EXISTS recall_map_observations (
@@ -881,14 +851,6 @@ _RECALL_DELIVERY_HISTORY_SCHEMA_SQL = f"""
         ON recall_map_observations(offered_at)
         WHERE action = 'offer' AND offered_at IS NOT NULL;
 
-    CREATE TABLE IF NOT EXISTS {RECALL_HISTORY_EVENT_TABLE} (
-        recall_event_id TEXT PRIMARY KEY REFERENCES recall_events(id),
-        occurred_at TEXT NOT NULL,
-        transport_session_id TEXT,
-        scope TEXT NOT NULL,
-        task TEXT
-    );
-
     -- One row per (id-fetch call, requested node id).  Missing ids are kept:
     -- the event records what was *asked for*, and asking for a node that is
     -- gone is still a follow of the card that offered it.  No foreign key to
@@ -901,30 +863,11 @@ _RECALL_DELIVERY_HISTORY_SCHEMA_SQL = f"""
         PRIMARY KEY (lookup_event_id, node_id)
     ) WITHOUT ROWID;
 
-    CREATE TABLE IF NOT EXISTS {RECALL_DELIVERY_HISTORY_STATE_TABLE} (
-        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-        format_version INTEGER NOT NULL,
-        complete INTEGER NOT NULL CHECK (complete IN (0, 1)),
-        unavailable_reason TEXT,
-        updated_at TEXT NOT NULL,
-        CHECK (
-            (complete = 1 AND unavailable_reason IS NULL)
-            OR (complete = 0 AND unavailable_reason IS NOT NULL)
-        )
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_recall_history_events_occurred
-        ON {RECALL_HISTORY_EVENT_TABLE}(occurred_at);
-
-    -- Both directions of the lookup correlation are range probes on this
-    -- index: a new delivery asks "was this node fetched in (delivered_at,
-    -- outcome_end]" and a new lookup asks the ledger the mirror question.
+    -- Current-work follow-ups probe each offered medoid over a time range.
     CREATE INDEX IF NOT EXISTS idx_recall_lookup_events_node_time
         ON {RECALL_LOOKUP_EVENT_TABLE}(node_id, occurred_at);
 
-    -- Serves the MIN(occurred_at) observability epoch alone.  The composite
-    -- index above cannot: its leading column is node_id, so the earliest
-    -- lookup overall is not at either of its ends.
+    -- Retention preserves the first observed lookup for replay.
     CREATE INDEX IF NOT EXISTS idx_recall_lookup_events_time
         ON {RECALL_LOOKUP_EVENT_TABLE}(occurred_at);
 """
@@ -1549,18 +1492,12 @@ class RecallAttestation:
 
 @dataclass(slots=True)
 class RecallSelection:
-    """One response's selection, shared by its event, map and delivery receipt."""
+    """Ordered body receipts for the selected recall results."""
 
-    summaries: list[dict[str, Any]] = field(default_factory=list)
-    encoded: str = "[]"
-    node_ids: list[str] = field(default_factory=list)
     receipts: list[dict[str, str]] = field(default_factory=list)
 
     def clear(self) -> None:
         self.receipts.clear()
-        self.summaries.clear()
-        self.encoded = "[]"
-        self.node_ids.clear()
 
 
 @dataclass(frozen=True)
@@ -5342,7 +5279,6 @@ class MemoryStore:
 
         Ordered body receipts from the selection are optional. If their
         insertion fails, roll back that insert and save the bare selection.
-        Map attribution uses the exact results encoded by the successful insert.
 
         By default return the full SQLite-derived event. ``event_id_only``
         returns the writer's identity without reading and decoding the event
@@ -5418,7 +5354,7 @@ class MemoryStore:
                     None if depth is None else str(depth), int(max_results),
                 )
 
-                def insert(summaries: list[dict[str, Any]]) -> str:
+                def insert(summaries: list[dict[str, Any]]) -> None:
                     encoded = _json_dumps(summaries)
                     self._conn.execute(
                         """
@@ -5434,9 +5370,7 @@ class MemoryStore:
                         (*header, encoded, agent, task, session_id, transport_session_id,
                          now, encoded_recall_map, task_pattern),
                     )
-                    return encoded
 
-                result_ids = _recall_result_node_ids(normalized_results)
                 if selection is not None and selection.receipts:
                     try:
                         delivered = [
@@ -5444,19 +5378,17 @@ class MemoryStore:
                             for item, receipt in zip(normalized_results, selection.receipts, strict=True)
                         ]
                         with self.transaction():
-                            encoded_results = insert(delivered)
+                            insert(delivered)
                     except Exception:
                         if not self._conn.in_transaction:
                             raise  # SQLite rolled back the required access write too.
                         logging.getLogger(__name__).warning(
                             "could not record recall delivery for event %s", event_id, exc_info=True,
                         )
-                        encoded_results = insert(normalized_results)
-                    else:
-                        normalized_results = delivered
+                        insert(normalized_results)
                     selection.receipts.clear()
                 else:
-                    encoded_results = insert(normalized_results)
+                    insert(normalized_results)
                 self._conn.execute(
                     "INSERT INTO recall_map_observations(action, event_id) VALUES ('recall', ?)",
                     (event_id,),
@@ -5469,13 +5401,7 @@ class MemoryStore:
                     transport_session_id=transport_session_id,
                     scope=scope,
                     task=task,
-                    result_ids=result_ids,
-                    recall_map=recall_map,
                 )
-                if selection is not None:
-                    selection.summaries = normalized_results
-                    selection.encoded = encoded_results
-                    selection.node_ids = result_ids
                 event = event_id if event_id_only else self.get_recall_event(event_id)
         return selected, event
 
@@ -5497,21 +5423,22 @@ class MemoryStore:
     ) -> None:
         """Record the map served with an already-recorded recall event.
 
-        Persist the payload and its delivery attribution atomically. An
-        unknown ``event_id`` raises ``KeyError``.
+        Persist the payload and its offer position atomically. Unknown
+        ``event_id`` raises ``KeyError``. The optional ``selection`` keyword
+        is accepted for compatibility and has no effect on the offer.
         """
 
         encoded = _encode_recall_map(recall_map)
         with self.transaction():
             row = self._conn.execute(
                 """UPDATE recall_events SET recall_map = ? WHERE id = ? AND recall_map IS NOT ?
-                   RETURNING NULLIF(results, ?) AS results, scope, task, task_pattern, transport_session_id""",
-                (encoded, event_id, encoded, selection.encoded if selection else None),
+                   RETURNING scope, task, task_pattern, transport_session_id""",
+                (encoded, event_id, encoded),
             ).fetchone()
             if row is None:
                 # Retrying the same attachment keeps its original offer boundary.
                 row = self._conn.execute(
-                    "SELECT results FROM recall_events WHERE id = ?", (event_id,),
+                    "SELECT 1 FROM recall_events WHERE id = ?", (event_id,),
                 ).fetchone()
                 if row is None:
                     raise KeyError(event_id)
@@ -5523,30 +5450,6 @@ class MemoryStore:
             else:
                 self._record_map_offer(event_id, _utc_now(), row["scope"], row["task"],
                                        row["task_pattern"], row["transport_session_id"])
-            history = self._conn.execute(
-                f"""SELECT h.occurred_at, h.transport_session_id, h.scope, h.task,
-                           d.node_id, d.lookup_consumed
-                    FROM {RECALL_HISTORY_EVENT_TABLE} h
-                    LEFT JOIN {RECALL_DELIVERY_HISTORY_TABLE} d ON d.delivery_event_id = h.recall_event_id
-                    WHERE h.recall_event_id = ?""",
-                (event_id,),
-            ).fetchall()
-            if not history:
-                self._mark_recall_history_unavailable("history_event_missing")
-                return
-            # Reuse only the exact selection still on disk under the writer lock.
-            if selection is not None and row["results"] is None:
-                result_ids = selection.node_ids
-            else:
-                parsed = _decode_recall_results(row["results"])
-                if parsed is None:
-                    self._mark_recall_history_unavailable("malformed_legacy_results")
-                    return
-                result_ids = _recall_result_node_ids(parsed)
-            self._replace_recall_history_deliveries(
-                event_id, recall_map, result_ids=result_ids, event=history[0][:4],
-                existing={r["node_id"]: r["lookup_consumed"] for r in history if r["node_id"] is not None},
-            )
 
     def record_lookup_event(
         self,
@@ -5555,7 +5458,7 @@ class MemoryStore:
         transport_session_id: str | None = None,
         occurred_at: str | datetime | None = None,
     ) -> str | None:
-        """Persist one ``memory_lookup`` id-fetch and correlate it forward.
+        """Persist one ``memory_lookup`` id-fetch and its preceding work.
 
         The write is about the *request*: every id the caller asked for is
         recorded, including ids that resolved to nothing, and nothing else is.
@@ -5612,44 +5515,7 @@ class MemoryStore:
                        VALUES ('lookup', ?, ?)""",
                     (event_id, work.key),
                 )
-            self._apply_recall_lookup_consumer(
-                occurred_at=instant, node_ids=requested
-            )
         return event_id
-
-    def _apply_recall_lookup_consumer(
-        self, *, occurred_at: str, node_ids: Sequence[str]
-    ) -> None:
-        """Mark every open delivery window this lookup lands inside as followed.
-
-        A card and its fetch can use different connections. Match the node
-        globally in (delivered_at, outcome_end], including unknown windows.
-        """
-
-        self._conn.executemany(
-            f"""
-            UPDATE {RECALL_DELIVERY_HISTORY_TABLE}
-            SET lookup_consumed = 1
-            WHERE node_id = ?
-              AND delivered_at < ? AND outcome_end >= ?
-            """,
-            ((node_id, occurred_at, occurred_at) for node_id in node_ids),
-        )
-
-    def _first_recorded_lookup_at(self) -> str | None:
-        """The instant this database first observed a lookup, or None.
-
-        The observability epoch for the tri-state.  A delivery window that
-        closed before it could not have produced a lookup event no matter what
-        the reader did, so its outcome is unknown rather than absent.  Derived
-        from the data instead of stored as a marker so a rebuild reaches the
-        same verdict as the online path from the same rows.
-        """
-
-        row = self._conn.execute(
-            f"SELECT MIN(occurred_at) AS first_at FROM {RECALL_LOOKUP_EVENT_TABLE}"
-        ).fetchone()
-        return None if row is None else _optional_str(row["first_at"])
 
     # ------------------------------------------------------------------
     # Recall credit ledger
@@ -5928,7 +5794,6 @@ class MemoryStore:
         and storage errors propagate. Non-array bodies and non-object results
         cannot prove delivery. No unrelated bodies or ambient context are
         transferred. The first eligible occurrence of each id wins.
-        No delivery-history projection or its availability state is consulted.
         Transport always identifies its own deliveries. Explicit callers may
         also supply a durable session: reconnects require equal session, no
         both-present task/agent conflicts, and either the same recall scope
@@ -6051,145 +5916,16 @@ class MemoryStore:
         transport_session_id: str | None,
         scope: str,
         task: str | None,
-        result_ids: Sequence[str],
-        recall_map: Mapping[str, Any] | None,
     ) -> None:
-        """Normalize one event and its deliveries."""
-
+        """Index the event instant for lookup attribution and retention."""
         normalized_at = _normalize_recall_history_instant(occurred_at)
-        if normalized_at is None:  # pragma: no cover - _utc_now is canonical
-            self._mark_recall_history_unavailable("malformed_event_timestamp")
+        if normalized_at is None:
             return
-        inserted = self._conn.execute(
-            f"""
-            INSERT INTO {RECALL_HISTORY_EVENT_TABLE} (
-                recall_event_id, occurred_at, transport_session_id, scope, task
-            ) VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(recall_event_id) DO NOTHING
-            """,
-            (event_id, normalized_at, transport_session_id, scope, task),
-        ).rowcount == 1
-        if not inserted:
-            self._conn.execute(
-                f"""
-                UPDATE {RECALL_HISTORY_EVENT_TABLE}
-                SET occurred_at = ?, transport_session_id = ?, scope = ?, task = ?
-                WHERE recall_event_id = ?
-                """,
-                (normalized_at, transport_session_id, scope, task, event_id),
-            )
-        self._replace_recall_history_deliveries(
-            event_id,
-            recall_map,
-            result_ids=result_ids,
-            event=(normalized_at, transport_session_id, scope, task),
-            existing={} if inserted else None,
-        )
-
-    def _replace_recall_history_deliveries(
-        self,
-        event_id: str,
-        recall_map: Mapping[str, Any] | None,
-        *,
-        result_ids: Sequence[str],
-        event: tuple[str, str | None, str, str | None],
-        existing: dict[str, int | None] | None,
-    ) -> None:
-        """Reconcile the organic/map union without discarding historical flags on retained rows."""
-
-        delivered_at, transport_session_id, scope, task = event
-        delivered_ids = _organic_tail_node_ids(result_ids)
-        delivered_ids.extend(_recall_map_medoid_ids(recall_map))
-        delivered_ids = list(dict.fromkeys(delivered_ids))
-        outcome_end = _shift_recall_history_hours(
-            delivered_at, RECALL_DELIVERY_HISTORY_HORIZON_HOURS
-        )
-        if outcome_end is None:  # pragma: no cover - normalized table invariant
-            self._mark_recall_history_unavailable("malformed_event_timestamp")
-            return
-        if existing is None or existing.keys() - set(delivered_ids):
-            marks = ",".join("?" for _ in delivered_ids)
-            self._conn.execute(
-                f"DELETE FROM {RECALL_DELIVERY_HISTORY_TABLE} "
-                f"WHERE delivery_event_id = ? AND node_id NOT IN ({marks})",
-                (event_id, *delivered_ids),
-            )
-        if existing:
-            # Lookups eagerly mark hits. An unrelated first lookup can also
-            # make a previously unknown absence observable at late attach.
-            if None in existing.values():
-                first_lookup = self._first_recorded_lookup_at()
-                if first_lookup is not None and first_lookup <= outcome_end:
-                    self._conn.execute(
-                        f"""UPDATE {RECALL_DELIVERY_HISTORY_TABLE}
-                            SET lookup_consumed = 0
-                            WHERE delivery_event_id = ? AND lookup_consumed IS NULL""",
-                        (event_id,),
-                    )
-            delivered_ids = [node_id for node_id in delivered_ids if node_id not in existing]
-        if not delivered_ids:
-            return
-        lookup_consumed = self._lookup_outcomes(delivered_ids, delivered_at, outcome_end)
-        self._conn.executemany(
-            f"""
-            INSERT INTO {RECALL_DELIVERY_HISTORY_TABLE} (
-                delivery_event_id, node_id, delivered_at, outcome_end,
-                transport_session_id, scope, task, lookup_consumed
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(delivery_event_id, node_id) DO UPDATE SET
-                delivered_at = excluded.delivered_at, outcome_end = excluded.outcome_end,
-                transport_session_id = excluded.transport_session_id,
-                scope = excluded.scope, task = excluded.task,
-                lookup_consumed = excluded.lookup_consumed
-            """,
-            (
-                (
-                    event_id,
-                    node_id,
-                    delivered_at,
-                    outcome_end,
-                    transport_session_id,
-                    scope,
-                    task,
-                    None if lookup_consumed is None
-                    else int(node_id in lookup_consumed),
-                )
-                for node_id in delivered_ids
-            ),
-        )
-
-    def _lookup_outcomes(
-        self, node_ids: Sequence[str], delivered_at: str, outcome_end: str,
-    ) -> set[str] | None:
-        """A rebuild can resolve an unknown absence once the lookup epoch is known."""
-        first_lookup_at = self._first_recorded_lookup_at()
-        if first_lookup_at is None or outcome_end < first_lookup_at:
-            return None
-        marks = ",".join("?" for _ in node_ids)
-        return {
-            str(row["node_id"])
-            for row in self._conn.execute(
-                f"""
-                SELECT DISTINCT node_id FROM {RECALL_LOOKUP_EVENT_TABLE}
-                WHERE node_id IN ({marks}) AND occurred_at > ? AND occurred_at <= ?
-                """,
-                (*node_ids, delivered_at, outcome_end),
-            )
-        }
-
-    def _mark_recall_history_unavailable(self, reason: str) -> None:
         self._conn.execute(
-            f"""
-            INSERT INTO {RECALL_DELIVERY_HISTORY_STATE_TABLE} (
-                singleton, format_version, complete, unavailable_reason, updated_at
-            ) VALUES (1, ?, 0, ?, ?)
-            ON CONFLICT(singleton) DO UPDATE SET
-                format_version = excluded.format_version,
-                complete = 0,
-                unavailable_reason = excluded.unavailable_reason,
-                updated_at = excluded.updated_at
-            """,
-            (_RECALL_DELIVERY_HISTORY_FORMAT, reason, _utc_now()),
+            f"""INSERT INTO {RECALL_HISTORY_EVENT_TABLE} (
+                    recall_event_id, occurred_at, transport_session_id, scope, task
+                ) VALUES (?, ?, ?, ?, ?)""",
+            (event_id, normalized_at, transport_session_id, scope, task),
         )
 
     def _recent_recall_rows(
@@ -6293,7 +6029,6 @@ class MemoryStore:
 
         Recall events include mapless results. A confirmed map read takes its
         work from the offer. Other ids keep the lookup's preceding recall work.
-        Corpus-wide outcomes are independent.
         ``None`` means the observation exceeded its bound, not non-use.
         """
 
@@ -11903,15 +11638,14 @@ class MemoryStore:
             self._conn.executescript(_RECALL_EXPLICIT_CREDIT_SCHEMA_SQL)
             self._conn.executescript(_RECALL_FEEDBACK_MARKS_SCHEMA_SQL)
             self._conn.executescript(_CONSOLIDATION_EMBEDDING_SCHEMA_SQL)
-            self._conn.executescript(_RECALL_DELIVERY_HISTORY_SCHEMA_SQL)
+            self._conn.executescript(_RECALL_OBSERVATIONS_SCHEMA_SQL)
             if QUERY_IRRELEVANCE_TABLE in self._present_tables(QUERY_IRRELEVANCE_TABLE):
                 self._conn.execute(
                     f"CREATE INDEX IF NOT EXISTS idx_query_irrelevance_zero_updated "
                     f"ON {QUERY_IRRELEVANCE_TABLE}(updated_at) WHERE weight <= 0.0"
                 )
             with self.transaction(immediate=True):
-                self._ensure_delivery_history()
-                self._backfill_recall_delivery_history()
+                self._ensure_recall_history_events()
             self._create_legacy_embedding_index()
             self._backfill_missing_content_fingerprints()
             self._invalidate_derived_proxy_chunks()
@@ -12230,122 +11964,66 @@ class MemoryStore:
                     self._conn.execute(f"DROP INDEX IF EXISTS {name}")
                 self._conn.execute(ddl)
 
-    def _ensure_delivery_history(self) -> None:
-        """Install the lookup ledger under the initialization writer lock."""
+    def _ensure_recall_history_events(self) -> None:
+        """Create and populate normalized event headers in one writer transaction."""
         conn = self._conn
-        table = RECALL_DELIVERY_HISTORY_TABLE
-        columns = {row["name"]: row for row in conn.execute(f"PRAGMA table_info({table})")}
+        present = self._present_tables(
+            RECALL_HISTORY_EVENT_TABLE, RECALL_DELIVERY_HISTORY_TABLE, RECALL_DELIVERY_HISTORY_STATE_TABLE,
+        )
+        restore = RECALL_HISTORY_EVENT_TABLE not in present
+        conn.execute(f"""CREATE TABLE IF NOT EXISTS {RECALL_HISTORY_EVENT_TABLE} (
+            recall_event_id TEXT PRIMARY KEY REFERENCES recall_events(id),
+            occurred_at TEXT NOT NULL,
+            transport_session_id TEXT,
+            scope TEXT NOT NULL,
+            task TEXT
+        )""")
+        conn.execute(f"CREATE INDEX IF NOT EXISTS idx_recall_history_events_occurred "
+                     f"ON {RECALL_HISTORY_EVENT_TABLE}(occurred_at)")
         for index in (
             "idx_recall_history_events_transport_time",
             "idx_recall_history_events_scope_task_time",
             "idx_recall_delivery_history_transport_time",
             "idx_recall_delivery_history_scope_task_time",
             "idx_recall_delivery_history_node_matured",
+            "idx_recall_delivery_history_node_window",
         ):
             conn.execute(f"DROP INDEX IF EXISTS {index}")
-        if columns and (columns["transport_matched"]["notnull"] or "lookup_consumed" not in columns):
-            # SQLite cannot relax NOT NULL in place. Copy the original columns
-            # verbatim, including zeroes. A pre-lookup ledger gains a NULL column.
-            objects = conn.execute(
-                "SELECT sql FROM sqlite_master WHERE tbl_name = ? "
-                "AND type IN ('index', 'trigger') AND sql IS NOT NULL", (table,),
-            ).fetchall()
-            conn.execute(f"CREATE TEMP TABLE saved_deliveries AS SELECT * FROM {table}")
-            conn.execute(f"DROP TABLE {table}")
-            conn.execute(_DELIVERY_TABLE_SQL)
-            names = ", ".join(columns)
-            conn.execute(f"INSERT INTO {table} ({names}) SELECT * FROM temp.saved_deliveries")
-            conn.execute("DROP TABLE temp.saved_deliveries")
-            for obj in objects:
-                conn.execute(obj["sql"])
-        else:
-            conn.execute(_DELIVERY_TABLE_SQL)
-        conn.execute(
-            f"CREATE INDEX IF NOT EXISTS idx_recall_delivery_history_node_window "
-            f"ON {table}(node_id, outcome_end)"
-        )
-        conn.execute(
-            f"CREATE INDEX IF NOT EXISTS idx_recall_delivery_history_outcome_end "
-            f"ON {table}(outcome_end)"
-        )
+        if RECALL_DELIVERY_HISTORY_TABLE in present:
+            # Keep historical observations intact until their normal expiry.
+            table = RECALL_DELIVERY_HISTORY_TABLE
+            if not any(row["name"] == "lookup_consumed" for row in conn.execute(f"PRAGMA table_info({table})")):
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN lookup_consumed INTEGER "
+                             "CHECK (lookup_consumed IN (0, 1))")
+            conn.execute(f"CREATE INDEX IF NOT EXISTS idx_recall_delivery_history_outcome_end "
+                         f"ON {table}(outcome_end)")
 
-    def _backfill_recall_delivery_history(self) -> None:
-        """Reconcile deliveries from recall events and recorded lookups.
+        if RECALL_DELIVERY_HISTORY_STATE_TABLE in present:
+            # A missing commit marker means an interrupted header backfill.
+            # Never advertise coverage for deliveries we do not measure.
+            state = RECALL_DELIVERY_HISTORY_STATE_TABLE
+            prior = conn.execute(f"SELECT complete FROM {state} WHERE singleton = 1").fetchone()
+            if prior is None:
+                restore = True
+            if prior is None or prior["complete"]:
+                conn.execute(f"""INSERT INTO {state}
+                    (singleton, format_version, complete, unavailable_reason, updated_at)
+                    VALUES (1, 2, 0, 'not_recorded', ?)
+                    ON CONFLICT(singleton) DO UPDATE SET complete = 0,
+                        unavailable_reason = excluded.unavailable_reason, updated_at = excluded.updated_at""",
+                    (_utc_now(),),
+                )
 
-        One state row is the commit marker.  A completed reconstruction and a
-        recorded malformed-legacy verdict are both terminal and therefore
-        cheap on every later open.  If the process dies before the marker is
-        written, SQLite rolls the surrounding initialization transaction back;
-        the next open starts the reconstruction again.
-
-        Historical result rows remain subject only to telemetry retention.
-        """
-
-        state = self._conn.execute(
-            f"""
-            SELECT format_version, complete, unavailable_reason
-            FROM {RECALL_DELIVERY_HISTORY_STATE_TABLE}
-            WHERE singleton = 1
-            """
-        ).fetchone()
-        if (
-            state is not None
-            and int(state["format_version"]) == _RECALL_DELIVERY_HISTORY_FORMAT
-            and (int(state["complete"]) or state["unavailable_reason"] is not None)
-        ):
-            return
-
-        class MalformedHistory(Exception):
-            pass
-
-        rows = self._conn.execute(
-            """
-            SELECT id, created_at, transport_session_id, scope, task,
-                   results, recall_map
-            FROM recall_events
-            ORDER BY created_at, rowid
-            """
-        )
-        # Stream inside a savepoint. A bad row rolls back the partial rebuild
-        # while the unavailable verdict still commits with the schema.
-        try:
-            with closing(rows), self.transaction():
-                for row in rows:
-                    occurred_at = _normalize_recall_history_instant(row["created_at"])
-                    if occurred_at is None:
-                        raise MalformedHistory("malformed_legacy_timestamp")
-                    results = _decode_recall_results(row["results"])
-                    if results is None:
-                        raise MalformedHistory("malformed_legacy_results")
-                    map_ok, recall_map = _decode_recall_map(row["recall_map"])
-                    if not map_ok:
-                        raise MalformedHistory("malformed_legacy_recall_map")
-                    self._record_recall_history_event(
-                        event_id=str(row["id"]),
-                        occurred_at=occurred_at,
-                        transport_session_id=_optional_str(row["transport_session_id"] or None),
-                        scope=str(row["scope"]),
-                        task=_optional_str(row["task"] or None),
-                        result_ids=_recall_result_node_ids(results),
-                        recall_map=recall_map,
-                    )
-        except MalformedHistory as exc:
-            self._mark_recall_history_unavailable(str(exc))
-            return
-
-        self._conn.execute(
-            f"""
-            INSERT INTO {RECALL_DELIVERY_HISTORY_STATE_TABLE} (
-                singleton, format_version, complete, unavailable_reason, updated_at
-            ) VALUES (1, ?, 1, NULL, ?)
-            ON CONFLICT(singleton) DO UPDATE SET
-                format_version = excluded.format_version,
-                complete = 1,
-                unavailable_reason = NULL,
-                updated_at = excluded.updated_at
-            """,
-            (_RECALL_DELIVERY_HISTORY_FORMAT, _utc_now()),
-        )
+        if restore:
+            for row in conn.execute(f"""
+                SELECT id, created_at, transport_session_id, scope, task FROM recall_events e
+                WHERE NOT EXISTS (SELECT 1 FROM {RECALL_HISTORY_EVENT_TABLE} h WHERE h.recall_event_id = e.id)
+            """):
+                self._record_recall_history_event(
+                    event_id=row["id"], occurred_at=row["created_at"],
+                    transport_session_id=_optional_str(row["transport_session_id"] or None),
+                    scope=row["scope"], task=_optional_str(row["task"] or None),
+                )
 
     def _create_legacy_embedding_index(self) -> None:
         """Create the pre-chunk vector index, but only while its column exists."""
@@ -12889,55 +12567,14 @@ def _shift_recall_history_hours(value: str, hours: int) -> str | None:
     )
 
 
-def _decode_recall_results(value: Any) -> list[dict[str, Any]] | None:
-    """Decode legacy results; ``None`` means the top-level data is malformed."""
-
-    if isinstance(value, list):
-        parsed = value
-    else:
-        try:
-            parsed = json.loads(str(value or "[]"))
-        except (TypeError, ValueError):
-            return None
-    if not isinstance(parsed, list):
-        return None
-    # The frozen evaluator ignores non-object entries rather than inventing an
-    # identity for them; preserve that narrow fail-open behaviour.
-    return [dict(item) for item in parsed if isinstance(item, Mapping)]
-
-
-def _decode_recall_map(value: Any) -> tuple[bool, dict[str, Any] | None]:
-    """Decode a stored map, distinguishing SQL NULL from malformed JSON."""
-
-    if value is None or value == "":
-        return True, None
-    if isinstance(value, Mapping):
-        return True, dict(value)
-    try:
-        parsed = json.loads(str(value))
-    except (TypeError, ValueError):
-        return False, None
-    if not isinstance(parsed, Mapping):
-        return False, None
-    return True, dict(parsed)
-
-
 def _recall_result_node_ids(results: Sequence[Mapping[str, Any]]) -> list[str]:
-    """The evaluator's result-id sequence, before tail slicing."""
+    """Ordered result ids for current-work follow-ups."""
 
     return [
         str(item["node_id"])
         for item in results
         if isinstance(item, Mapping) and item.get("node_id")
     ]
-
-
-def _organic_tail_node_ids(result_ids: Sequence[str]) -> list[str]:
-    """Frozen organic delivery: result-id ranks 3..8, de-duplicated there."""
-
-    start = RECALL_DELIVERY_HISTORY_HEAD_CUT
-    stop = start + RECALL_DELIVERY_HISTORY_ITEMS_PER_EVENT
-    return list(dict.fromkeys(str(node_id) for node_id in result_ids[start:stop]))
 
 
 def _recall_map_medoid_ids(recall_map: Mapping[str, Any] | None) -> list[str]:
