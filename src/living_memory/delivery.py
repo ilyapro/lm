@@ -109,7 +109,7 @@ from typing import TYPE_CHECKING, Any
 
 from .resources import node_to_dict
 from .models import Node, SourcePassage, duplicate_bearers
-from .source_text import passage_spans
+from .source_text import evidence_spans, passage_spans
 from .validity import validity_fields
 
 if TYPE_CHECKING:
@@ -151,7 +151,6 @@ _CLEAN_BOUNDARIES = ("\n\n", "\n", ". ", " ")
 _SPARSE_SCORE_KEYS = ("score", "bm25_score", "vector_score", "graph_score", "trigger_score")
 _SPARSE_NULL_NODE_KEYS = ("agent", "task", "decay_reason")
 _WORD = re.compile(r"[^\W_]+", re.UNICODE)
-_EVIDENCE_RECORD = re.compile(r"(?m)^- ([A-Za-z0-9]{12,}): ")
 
 
 def snippet_max_chars_from_env() -> int:
@@ -562,8 +561,7 @@ def _relevant_excerpt(
 ) -> str:
     """Select bounded source-labelled passages without changing the stored node.
 
-    Case carriers use consolidation's ``- <source id>: <record>`` format. A
-    selected passage retains both its source id and the evidence-only heading.
+    Case passages retain the carrier's source label and evidence-only heading.
     Passages use paragraph breaks and conservative sentence-end hints, including
     in long single-line records. Soft line wraps stay within the passage. Ties retain
     original order. All conservative passages overlapping a verified semantic
@@ -587,21 +585,16 @@ def _relevant_excerpt(
     spans = []
     paragraphs = []
 
-    def append_passages(start: int, end: int, prefix: str, record: int) -> None:
+    heading, records = evidence_spans(content)
+    for record, (prefix, start, end) in enumerate(records):
         for left, right, paragraph in passage_spans(content[start:end]):
-            units.append((prefix, content[start + left:start + right], record))
+            passage = content[start + left:start + right]
+            # In a compact excerpt only real labels should start a list line.
+            if prefix:
+                passage = passage.replace("\n- ", "\n> - ")
+            units.append((prefix, passage, record))
             spans.append((start + left, start + right))
             paragraphs.append((record, paragraph))
-
-    if content.startswith("Evidence: ") and (matches := list(_EVIDENCE_RECORD.finditer(content))):
-        heading = content[: matches[0].start()].strip()
-        for index, match in enumerate(matches):
-            end = matches[index + 1].start() if index + 1 < len(matches) else len(content)
-            source_id = match.group(1)
-            append_passages(match.end(), end, f"- {source_id}: ", index)
-    else:
-        heading = ""
-        append_passages(0, len(content), "", 0)
     if not units:
         return _truncate_at_boundary(content, budget)
 
@@ -622,9 +615,7 @@ def _relevant_excerpt(
 
         record_scores = []
         if heading and units[0][2] != units[-1][2]:
-            for index, match in enumerate(matches):
-                end = matches[index + 1].start() if index + 1 < len(matches) else len(content)
-                record_scores.append(score(content[match.end():end]))
+            record_scores = [score(content[start:end]) for _, start, end in records]
 
         def relevance(index: int) -> tuple[int, int, int, int, int]:
             # A source record may establish the topic in one passage and state its

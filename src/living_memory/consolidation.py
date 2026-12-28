@@ -55,7 +55,7 @@ from living_memory.storage import (
     _record_embedding_space,
     new_ulid,
 )
-from living_memory.source_text import PASSAGE_SEPARATOR, passage_spans
+from living_memory.source_text import PASSAGE_SEPARATOR, format_evidence, passage_spans
 from living_memory.temporal import parse_timestamp
 
 _LOG = logging.getLogger(__name__)
@@ -1750,11 +1750,11 @@ def _format_schema_content(trigger: str, steps: Iterable[str]) -> str:
 def _format_evidence_content(
     store: MemoryStore | _SourceObservation, trigger: str, records: Iterable[Node],
 ) -> str:
-    lines = [f"Evidence: {trigger} (case records, not steps)"]
-    for record in sorted(records, key=lambda node: (node.timestamp or "", node.id), reverse=True):
-        if not record.decayed and not _is_superseded(store, record.id):
-            lines.append(f"- {record.id}: {record.content.strip()}")
-    return "\n".join(lines)
+    ordered = sorted(records, key=lambda node: (node.timestamp or "", node.id), reverse=True)
+    return format_evidence(trigger, (
+        (record.id, record.content) for record in ordered
+        if not record.decayed and not _is_superseded(store, record.id)
+    ))
 
 
 def _connect_schema_to_traces(

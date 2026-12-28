@@ -850,7 +850,7 @@ def test_distinct_query_pairs_break_word_ties_in_source_order(evidence) -> None:
         label = "- 000000000003: "
         content = (heading + f"- 000000000001: {repeated}\n- 000000000002: \n"
                    + label + winner + f"\n- 000000000004: {tied}")
-        expected = heading + label + winner
+        expected = heading + "[Unverified source labels]\n" + label + winner
     else:
         content = "\n\n".join([repeated, winner, tied])
         expected = winner

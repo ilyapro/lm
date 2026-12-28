@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import re
 
 
@@ -45,3 +46,45 @@ def passage_spans(text: str) -> list[tuple[int, int, int]]:
         append(start, len(paragraph))
         paragraph_start = next_start
     return passages
+
+
+_EVIDENCE = "Evidence: "
+_FENCE = re.compile(r"(?m)^-{3,}$")
+_LEGACY_LABEL = re.compile(r"(?m)^- [A-Za-z0-9]{12,}: ")
+
+
+def format_evidence(trigger: str, records: Iterable[tuple[str, str]]) -> str:
+    """Fence every label with the same line, absent from all verbatim bodies."""
+    heading = f"{_EVIDENCE}{' '.join(trigger.splitlines())} (case records, not steps)"
+    lines = [f"- {source}: {body}" for source, body in records]
+    widths = {len(match[0]) for line in lines for match in _FENCE.finditer(line)}
+    width = 3
+    while width in widths:
+        width += 1
+    return ("\n" + "-" * width + "\n").join([heading, *lines])
+
+
+def evidence_spans(content: str) -> tuple[str, list[tuple[str, int, int]]]:
+    """Return display heading and (label, start, end) in stored character offsets."""
+    if content.startswith(_EVIDENCE):
+        heading, _, _ = content.partition("\n")
+        fence = _FENCE.match(content, len(heading) + 1)
+        if fence:
+            separator = "\n" + fence[0] + "\n"
+            labels = list(re.finditer(separator + r"(- [^:\n]+: )", content))
+            return heading, [
+                (label[1], label.end(), labels[i + 1].start() if i + 1 < len(labels) else len(content))
+                for i, label in enumerate(labels)
+            ]
+
+        # Unframed labels are textual hints only. Even a real ID may be a quote.
+        labels = list(_LEGACY_LABEL.finditer(content))
+        if labels:
+            heading = content[:labels[0].start()].strip()
+            if len(labels) > 1:
+                heading += "\n[Unverified source labels]"
+            return heading, [
+                (label[0], label.end(), labels[i + 1].start() - 1 if i + 1 < len(labels) else len(content))
+                for i, label in enumerate(labels)
+            ]
+    return "", [("", 0, len(content))]
