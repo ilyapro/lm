@@ -1,15 +1,18 @@
 """Learning follows the source of each delivery, including across lookup snapshots."""
 
+import asyncio
 import hashlib
 
 import pytest
+from fastmcp import Client
 
 from living_memory import feedback, grounding
 from living_memory.attestation import attest_recall_usage
 from living_memory.irrelevance import list_query_irrelevance
+from living_memory.server import create_mcp_server
 from living_memory.storage import MemoryStore
 from test_explicit_feedback import (
-    BODIES, QUERY, SCOPE, TRANSPORT, UNRELATED_TRACE, _clean_env, _recall, _remember, _weights,
+    AMBIENT, BODIES, QUERY, SCOPE, TRANSPORT, UNRELATED_TRACE, _clean_env, _marks, _recall, _remember, _weights,
 )
 from test_explicit_feedback_version import carry, runtime
 from test_feedback_source_facts import CONTENT, CONTEXT, sources
@@ -225,3 +228,67 @@ def test_lookup_does_not_fall_back_to_older_matching_delivery(runtime):
     assert mcp.tools["memory_lookup"](node_id=full.id)["results"][0]["content"] == full.content
     assert (_snapshot(store, [full.id]), _weights(store)) == before
     assert len(_lookup_events(store)) == 1
+
+
+@pytest.mark.parametrize("kind", ["session_duplicate", "twin_duplicate", "below_threshold"])
+@pytest.mark.parametrize("route", ["used", "lookup", "remember", "attest"])
+@pytest.mark.parametrize("changed", [False, True])
+def test_feedback_on_selected_references(tmp_path, monkeypatch, kind, route, changed):
+    withheld = kind == "below_threshold"
+    monkeypatch.setenv("LM_RECALL_MIN_SCORE", "9" if withheld else "off")
+    monkeypatch.setenv("LM_DELIVERY_SESSION_DEDUP", "1")
+    monkeypatch.setenv("LM_EXPLICIT_FEEDBACK_POLICY", "credit")
+    mcp = create_mcp_server(tmp_path / "references.sqlite3", expose_attest=True)
+    store = mcp.memory_store
+    source = QUERY + " " + BODIES[0]
+    params = {"query": QUERY, "scope": SCOPE, "depth": 0, "ambient_context": AMBIENT}
+
+    async def scenario(client):
+        if kind == "session_duplicate":
+            first = (await client.call_tool("memory_recall", params)).data
+            assert first["results"][0]["delivery"] == "full"
+        response = (await client.call_tool("memory_recall", params)).data
+        event = response["recall_event_id"]
+        entry, = [r for r in response["results"] if r["delivery"] == kind]
+        target = entry["id"]
+        current = BODIES[3] if changed else source
+        if changed:
+            store.update_node(target, content=current)
+
+        eligible = not changed and (not withheld or route in ("used", "lookup"))
+        if route == "used":
+            answer = (await client.call_tool("memory_recall", {
+                **params, "query": "", "used": [target],
+            })).data
+            assert answer["feedback_marks"]["by_reason"] == ({"content_changed": 1} if changed else {})
+            assert _marks(store)[0]["recall_event_id"] == event
+        elif route == "lookup":
+            answer = (await client.call_tool("memory_lookup", {"node_id": target})).data
+            assert answer["results"][0]["content"] == current
+        elif route == "remember":
+            answer = (await client.call_tool("memory_remember", {
+                "content": "Confirmed " + current, "context": {"scope": SCOPE, **AMBIENT},
+            })).data
+            assert event in answer["implicit_feedback"]["recall_event_ids"]
+        else:
+            answer = (await client.call_tool("memory_attest", {
+                "recall_event_id": event, "evidence": [current],
+            })).data
+            assert (target in answer["grounded_node_ids"]) == eligible
+
+        if route != "attest":
+            assert (target in store.credited_node_ids(event)) == eligible
+        assert (store.get_node(target).usefulness_score > 0) == eligible
+
+    async def run():
+        async with Client(mcp) as client:
+            await scenario(client)
+
+    try:
+        store.create_node(level="concept", content=source, context={"scope": SCOPE})
+        if kind == "twin_duplicate":
+            store.create_node(level="trace", content=source, context={"scope": SCOPE})
+        asyncio.run(run())
+    finally:
+        mcp.auto_consolidation.close()
+        store.close()
