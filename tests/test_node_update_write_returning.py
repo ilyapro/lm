@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -231,3 +232,49 @@ def test_update_after_embedding_column_drop_returns_the_persisted_row(
         assert updated == store.get_node(node.id)
         assert updated.usefulness_score == 0.6
         assert updated.embedding is None
+
+
+def test_soft_delete_returns_its_own_row_across_a_second_commit(tmp_path, monkeypatch):
+    path = tmp_path / "memory.sqlite3"
+    with MemoryStore(path) as store, MemoryStore(path) as peer:
+        node = _create_node(store)
+        transaction = store.transaction
+        committed = []
+
+        @contextmanager
+        def interleave():
+            with transaction():
+                yield
+            committed.append(peer.get_node(node.id))
+            peer.soft_delete_node(node.id, "second")
+
+        monkeypatch.setattr(store, "transaction", interleave)
+        deleted, statements = _trace_statements(store, lambda: store.soft_delete_node(node.id, "first"))
+
+        assert not _full_identity_reads(statements)
+        assert committed == [deleted]
+        assert deleted.decayed and deleted.decay_reason == "first"
+        assert peer.get_node(node.id).decay_reason == "second"
+
+
+def test_soft_delete_rolls_back_failed_decode_inside_outer_write(tmp_path, monkeypatch):
+    decode = storage._node_from_row
+
+    def reject_retired(row):
+        if row["decayed"]:
+            raise ValueError("invalid retired row")
+        return decode(row)
+
+    with MemoryStore(tmp_path / "memory.sqlite3") as store:
+        with store.transaction(immediate=True):
+            node = _create_node(store)
+            chunks = store.list_node_chunks(node.id)
+            assert chunks
+            with pytest.raises(KeyError, match="missing"):
+                store.soft_delete_node("missing")
+            monkeypatch.setattr(storage, "_node_from_row", reject_retired)
+            with pytest.raises(ValueError, match="invalid retired row"):
+                store.soft_delete_node(node.id)
+            assert store.get_node(node.id) == node
+            assert store.list_node_chunks(node.id) == chunks
+        assert store.get_node(node.id) == node

@@ -6,7 +6,7 @@ from weakref import WeakValueDictionary
 
 import pytest
 
-from living_memory import decay
+from living_memory import decay, storage
 from living_memory.decay import soft_delete_expired
 from living_memory.storage import MemoryStore
 
@@ -230,13 +230,13 @@ def test_candidate_retention_is_bounded_and_only_selected_nodes_are_loaded(monke
                 ((f"old-{index:06d}",) for index in reversed(range(5000))),
             )
         loaded = []
-        get_node = store.get_node
+        decode = storage._node_from_row
 
-        def observe_load(node_id):
-            loaded.append(node_id)
-            return get_node(node_id)
+        def observe_load(row, **kwargs):
+            loaded.append(row["id"])
+            return decode(row, **kwargs)
 
-        monkeypatch.setattr(store, "get_node", observe_load)
+        monkeypatch.setattr(storage, "_node_from_row", observe_load)
         retired = soft_delete_expired(
             store, now=NOW, ttl_days=7, ttl_anchor="created",
             decay_concept_covered=False, max_expired=cap,
@@ -246,7 +246,7 @@ def test_candidate_retention_is_bounded_and_only_selected_nodes_are_loaded(monke
         assert [(node.id, node.decay_reason) for node in retired] == [
             (node_id, "ttl expired") for node_id in expected
         ]
-        assert set(loaded) == set(expected)
+        assert loaded == expected
         assert parsed == 5000
         # The selector and generator may also hold a constant number of current
         # or just-replaced references in addition to the selected batch.
