@@ -251,19 +251,36 @@ def test_related_batch_reads_only_requested_pairs_and_keeps_repeats_current(grap
     with store.transaction():
         store.connection.execute("UPDATE connections SET weight = 'bad' WHERE id = ?", (stray.id,))
         edge = (source, target, .6, {"keep": True})
+        following = (target, other, .4, {"keep": False})
         reads = []
         store.connection.set_trace_callback(reads.append)
         try:
-            store.merge_related_edges([edge] * 500 + [(source, target, .2, {"add": True})])
+            store.merge_related_edges([edge, following, (source, target, .2, {"add": True})])
         finally:
             store.connection.set_trace_callback(None)
         pair_reads = [sql for sql in reads if "FROM connections" in sql or "JOIN connections" in sql]
-        assert 0 < len(pair_reads) < 10
+        assert len(pair_reads) == 1
         merged, = store.list_connections(source_id=source, target_id=target)
         assert merged.weight == .6 and merged.metadata == {"keep": True, "add": True}
         before = store.connection.total_changes
-        store.merge_related_edges([edge])
+        store.merge_related_edges([edge] * 500)
         assert store.connection.total_changes == before
+
+
+def test_related_batch_uses_current_transaction_snapshot(graph):
+    store, source, target = graph
+    edge = (source, target, .4, {"left": True})
+    with MemoryStore(store.db_path) as right:
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            with store.transaction():
+                store.list_connections()
+                committed = right.create_connection(source, target, "related", weight=.9, metadata={"right": True})
+                store.merge_related_edges([edge])
+        assert store.get_connection(committed.id) == committed
+        with store.transaction():
+            store.merge_related_edges([edge])
+        merged = store.get_connection(committed.id)
+        assert merged.weight == .9 and merged.metadata == {"left": True, "right": True}
 
 
 def test_related_batch_rolls_back_on_invalid_history_or_missing_endpoint(graph):

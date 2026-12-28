@@ -4085,7 +4085,11 @@ class MemoryStore:
     def merge_related_edges(
         self, edges: Sequence[tuple[str, str, float, dict[str, Any]]],
     ) -> None:
-        """Apply ordered contributions using only the current transaction's rows."""
+        """Read exact pairs and apply contributions in order.
+
+        Only the enclosing transaction keeps a batch read current. Without
+        one, reserve a writer separately for each contribution.
+        """
         if not self._conn.in_transaction:
             for source, target, weight, metadata in edges:
                 self.create_connection(
@@ -4160,8 +4164,12 @@ class MemoryStore:
 
         metadata_json = metadata_json or _json_dumps(metadata_data)
         unchanged = existing is not None and weight == existing[0] and metadata_json == previous_json
-        copy_marker = relation_type in ("related", "supersedes") and metadata_data.get("kind") == _DUPLICATE_CONTENT_KIND
-        if unchanged and not copy_marker and relation_type != "supersedes":
+        copy_marker = (
+            relation_type in ("related", "supersedes")
+            and metadata_data.get("kind") == _DUPLICATE_CONTENT_KIND
+        )
+        correction = is_correction(relation_type, metadata_data)
+        if unchanged and not (copy_marker or correction):
             return None
 
         # A batch keeps the same per-write savepoint as create_connection.
@@ -4195,7 +4203,7 @@ class MemoryStore:
             duplicate = copy_marker and any(
                 node.id == source_id for node in self.list_duplicate_replacements(target_id)
             )
-            if is_correction(relation_type, metadata_data) or duplicate:
+            if correction or duplicate:
                 self._follow_replacement_with_anchor_edges(source_id, target_id, now=now)
             return row
 
