@@ -38,12 +38,12 @@ def mcp(tmp_path, monkeypatch):
         instance.memory_store.close()
 
 
-def seed(mcp):
+def seed(mcp, context_size=131072):
     store = mcp.memory_store
     source = store.append_trace(CONTENT, CONTEXT)
     event = store.record_recall_event(
         query="cobalt certificate renewal", scope=CONTEXT["scope"],
-        ambient_context={**CONTEXT, "context_data": "z" * 131072},
+        ambient_context={**CONTEXT, "context_data": "z" * context_size},
         results=[{"node_id": source.id, "bm25_score": 1.0,
                   "delivery": {"kind": "full"}, "extra": {"preserved": [1, 2, 3]}}],
     )
@@ -63,42 +63,50 @@ def consume(mcp, route, source, event):
     return source.id, result
 
 
+def closure_rows(store, monkeypatch):
+    rows = []
+
+    def observe(cursor, values):
+        row = sqlite3.Row(cursor, values)
+        if "feedback_trace_id" in row.keys():
+            rows.append((row.keys(), values))
+        return row
+
+    monkeypatch.setattr(store.connection, "row_factory", observe)
+    return rows
+
+
+@pytest.mark.parametrize("context_size", [0, 131072])
 @pytest.mark.parametrize("route", ["remember", "teach", "attest"])
-def test_actual_consumers_preserve_payload_without_full_closure_readback(mcp, monkeypatch, route):
+def test_actual_consumers_preserve_payload_without_full_closure_readback(
+    mcp, monkeypatch, route, context_size,
+):
     store = mcp.memory_store
-    source, event = seed(mcp)
+    source, event = seed(mcp, context_size)
     original_close = store.mark_recall_event_feedback
     original_decode = storage._recall_event_from_row
-    closing = False
-    closure_calls, decoded, closure_sql = [], [], []
+    closure_calls, decoded, rows = [], [], []
 
     def decode(row):
-        decoded.append((closing, row["id"], len(row["ambient_context"])))
-        return original_decode(row)
+        assert not closure_calls
+        decoded.append(original_decode(row))
+        return decoded[-1]
 
     def close(*args, **kwargs):
-        nonlocal closing
+        assert decoded and all(read == event for read in decoded)
         closure_calls.append((args, kwargs))
-        closing = True
-        try:
-            return original_close(*args, **kwargs)
-        finally:
-            closing = False
+        with monkeypatch.context() as observe:
+            returned = closure_rows(store, observe)
+            result = original_close(*args, **kwargs)
+            rows.extend(returned)
+            return result
 
-    # Keep the ordinary writer/override dispatch, and observe only closure's
-    # work. Full authoritative reads before closure are still required.
     with monkeypatch.context() as observe:
         observe.setattr(store, "mark_recall_event_feedback", close)
         observe.setattr(storage, "_recall_event_from_row", decode)
-        store.connection.set_trace_callback(lambda sql: closure_sql.append(sql) if closing else None)
-        try:
-            trace_id, result = consume(mcp, route, source, event)
-        finally:
-            store.connection.set_trace_callback(None)
+        trace_id, result = consume(mcp, route, source, event)
     assert closure_calls == [((event.id, trace_id), {"trace_id_only": True})]
-    assert decoded and all(not inside and identity == event.id and size > 131072
-                           for inside, identity, size in decoded)
-    assert not any("SELECT * FROM recall_events" in sql for sql in closure_sql)
+    assert rows == [(["feedback_trace_id"], (trace_id,))]
     closed = store.get_recall_event(event.id)
     assert closed.feedback_applied_at
     assert closed == replace(event, feedback_applied=True, feedback_trace_id=trace_id,
@@ -138,18 +146,31 @@ def test_attestation_uses_saved_attribution_in_completion_and_replay(mcp):
     assert consume(mcp, "attest", source, event)[1] == dict(result, replay=True)
 
 
+@pytest.mark.parametrize("context_size", [0, 131072])
 @pytest.mark.parametrize("trace_id_only", [False, True])
-def test_closure_result_and_timestamp_keep_sqlite_affinity(monkeypatch, trace_id_only):
+def test_closure_returns_only_requested_columns_with_sqlite_affinity(
+    monkeypatch, trace_id_only, context_size,
+):
     with MemoryStore(":memory:") as store:
         trace = store.append_trace("Consumer", node_id="1")
-        event = store.record_recall_event(query="query", scope=CONTEXT["scope"])
+        event = store.record_recall_event(
+            query="query", scope=CONTEXT["scope"], ambient_context={"data": "z" * context_size},
+        )
         monkeypatch.setattr(storage, "_utc_now", lambda: 1234567890)
-        result = store.mark_recall_event_feedback(event.id, 1, trace_id_only=trace_id_only)
-        assert (result if trace_id_only else result.feedback_trace_id) == trace.id == "1"
-        closed = store.get_recall_event(event.id)
-        assert closed.feedback_applied_at == "1234567890"
-        if not trace_id_only:
-            assert result == closed
+        with monkeypatch.context() as observe:
+            rows = closure_rows(store, observe)
+            result = store.mark_recall_event_feedback(event.id, 1, trace_id_only=trace_id_only)
+        saved = store.connection.execute(
+            "SELECT * FROM recall_events WHERE id = ?", (event.id,),
+        ).fetchone()
+        assert saved["feedback_trace_id"] == trace.id == "1"
+        assert saved["feedback_applied_at"] == "1234567890"
+        if trace_id_only:
+            assert rows == [(["feedback_trace_id"], (trace.id,))]
+            assert result == trace.id
+        else:
+            assert rows == [(saved.keys(), tuple(saved))]
+            assert result == store.get_recall_event(event.id)
 
 
 @pytest.mark.parametrize("trace_id_only", [False, True])
