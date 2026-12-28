@@ -232,7 +232,7 @@ def test_raw_degree_controls_tied_neighbor_at_variable_limit(tmp_path, degree, w
             store.connection.execute("UPDATE connections SET created_at = '2000-01-01'")
 
         # Only a low-degree a joins c's bulk frontier and wins the tie against c->d.
-        ids = ["c", "z", "a", "missing"]
+        ids = ["c", "z", "a", "missing", "x", "y", "w"]
         plan = resolve_scope(scope="project:graph")
         store.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, len(ids))
         full = store.list_recall_connections(ids, limit=1, plan=plan)
