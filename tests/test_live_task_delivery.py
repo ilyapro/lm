@@ -43,7 +43,7 @@ def _isolated_env(source: Path) -> dict[str, str]:
 
     env = os.environ.copy()
     root_src = (ROOT / "src").resolve()
-    parts = [str(source)]
+    parts = [str(source.resolve())]
     inherited = [
         part for part in env.get("PYTHONPATH", "").split(os.pathsep)
         if part and Path(part).resolve() != root_src and part not in parts
@@ -57,8 +57,83 @@ def _isolated_env(source: Path) -> dict[str, str]:
     return env
 
 
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.check_output(
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
+        cwd=repo, text=True,
+    ).strip()
+
+
+def _commit(repo: Path, message: str) -> str:
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", message)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _init_source_repo(repo: Path, source_root: Path = ROOT) -> Path:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-q")
+    shutil.copytree(
+        source_root / "src/living_memory",
+        repo / "src/living_memory",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    shutil.copyfile(source_root / "pyproject.toml", repo / "pyproject.toml")
+    return repo
+
+
+def _different_server_source(serving: str) -> str:
+    other = serving.replace(
+        "return bool(expected) and secrets.compare_digest(",
+        "return (bool(expected) is True) and secrets.compare_digest(",
+    )
+    assert other != serving
+    return other
+
+
+def _wait_for_process_clock_past(repo: Path) -> None:
+    """Wait until new /proc start timestamps strictly exceed snapshot file times.
+
+    /proc/stat btime is floored to whole seconds while file mtime/ctime use the
+    wall clock, so a child spawned right after copying sources can otherwise
+    appear older than the files it loads.
+    """
+
+    paths = [repo / "pyproject.toml", *(repo / "src/living_memory").rglob("*.py")]
+    newest_ns = max(
+        max(stat.st_mtime_ns, stat.st_ctime_ns)
+        for stat in (path.stat() for path in paths)
+    )
+    boot_seconds = next(
+        int(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines()
+        if line.startswith("btime ")
+    )
+    ticks_per_sec = os.sysconf("SC_CLK_TCK")
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        uptime = float(Path("/proc/uptime").read_text().split()[0])
+        clock_ns = boot_seconds * 1_000_000_000 + (
+            (int(uptime * ticks_per_sec) - 1) * 1_000_000_000 // ticks_per_sec
+        )
+        if clock_ns > newest_ns:
+            return
+        remaining = (newest_ns - clock_ns) / 1_000_000_000
+        time.sleep(min(max(remaining, 0.01), 0.1))
+    raise AssertionError("process start clock did not advance past snapshot timestamps")
+
+
+@pytest.fixture(scope="module")
+def published_repo(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path | str]:
+    """Own one isolated Git publication of the working sources under test."""
+
+    repo = _init_source_repo(tmp_path_factory.mktemp("published-repo"))
+    commit = _commit(repo, "published snapshot")
+    _wait_for_process_clock_past(repo)
+    return {"root": repo, "commit": commit}
+
+
 @pytest.fixture
-def isolated_reader(tmp_path: Path, request, monkeypatch):
+def isolated_reader(tmp_path: Path, request, monkeypatch, published_repo: dict[str, Path | str]):
     pytest.importorskip("fastmcp")
     monkeypatch.setenv("LIVING_MEMORY_EMBEDDING_BACKEND", "hash")
     database = tmp_path / "isolated.sqlite3"
@@ -69,15 +144,17 @@ def isolated_reader(tmp_path: Path, request, monkeypatch):
     )
     mcp.memory_store.close()
     port = _port()
-    source = ROOT / "src"
+    repo_root = Path(published_repo["root"])
+    source = repo_root / "src"
     if getattr(request, "param", None) == "changed-functions":
         source = tmp_path / "changed-src"
-        shutil.copytree(ROOT / "src/living_memory", source / "living_memory")
+        shutil.copytree(
+            repo_root / "src/living_memory",
+            source / "living_memory",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
         server = source / "living_memory/server.py"
-        server.write_text(server.read_text().replace(
-            "return bool(expected) and secrets.compare_digest(",
-            "return (bool(expected) is True) and secrets.compare_digest(",
-        ))
+        server.write_text(_different_server_source(server.read_text()))
     env = _isolated_env(source)
     env["LIVING_MEMORY_EMBEDDING_BACKEND"] = "hash"
     env["LM_AUTH_TOKEN"] = "isolated-delivery-fixture-token"
@@ -128,7 +205,14 @@ def isolated_reader(tmp_path: Path, request, monkeypatch):
                 except OSError:
                     time.sleep(0.1)
             assert health is not None, "isolated service did not start"
-            yield {"port": port, "health": health, "node_id": node.id, "env": env}
+            yield {
+                "port": port,
+                "health": health,
+                "node_id": node.id,
+                "env": env,
+                "repo": repo_root,
+                "commit": str(published_repo["commit"]),
+            }
         finally:
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGTERM)
@@ -154,12 +238,10 @@ def _invoke(reader: dict, cases_file: Path, output: Path, *, stale: bool = False
     if scope is not None:
         command.extend(["--scope", scope])
     if native:
-        revision = commit or subprocess.check_output(
-            ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True,
-        ).strip()
         command.extend([
-            "--native-completion", "--installed-root", str(ROOT),
-            "--published-commit", revision, "--loaded-path", "src/living_memory/storage.py",
+            "--native-completion", "--installed-root", str(reader["repo"]),
+            "--published-commit", commit or reader["commit"],
+            "--loaded-path", "src/living_memory/storage.py",
         ])
     return subprocess.run(command, env=reader["env"], text=True, capture_output=True, timeout=90)
 
@@ -233,6 +315,7 @@ def test_native_projection_binds_process_published_code_and_fresh_public_respons
     observation = json.loads(result.stdout)
     assert observation == json.loads(output.read_text())
     assert observation["behavior_passed"] is True
+    assert observation["loaded_commit"] == isolated_reader["commit"]
     loaded = observation["loaded_bytes"]
     # Discover the consumer's imports independently from the observer's AST
     # traversal. Limiting the search path excludes third-party dependencies.
@@ -292,10 +375,20 @@ def test_native_projection_rejects_foreign_loaded_code(
     assert "CANNOT CHECK" in result.stderr
 
 
-def _compare(reader, installed_root, *, port=None, repository=ROOT, revision=None, contribution=None):
-    revision = revision or subprocess.check_output(
-        ["git", "-C", str(repository), "rev-parse", "HEAD"], text=True,
-    ).strip()
+def _compare(
+    reader,
+    installed_root: Path | None = None,
+    *,
+    port: int | None = None,
+    repository: Path | None = None,
+    revision: str | None = None,
+    contribution: str | None = None,
+):
+    repository = repository or reader["repo"]
+    installed_root = installed_root or reader["repo"]
+    revision = revision or (
+        reader["commit"] if repository == reader["repo"] else _git(repository, "rev-parse", "HEAD")
+    )
     result = subprocess.run(
         [sys.executable, str(SCRIPT), "compare", "--port", str(port or reader["port"]),
          "--candidate-root", str(repository), "--published-commit", revision,
@@ -309,12 +402,16 @@ def _compare(reader, installed_root, *, port=None, repository=ROOT, revision=Non
 
 
 def test_compare_candidate_reports_disk_and_process_independently(isolated_reader, tmp_path):
-    code, report = _compare(isolated_reader, ROOT)
+    code, report = _compare(isolated_reader)
     assert code == 0, report
     assert report["process"]["candidate_digest"] == isolated_reader["health"]["code_identity"]["digest"]
     assert report["disk"]["status"] == report["process"]["status"] == "match"
 
-    shutil.copytree(ROOT / "src/living_memory", tmp_path / "src/living_memory")
+    shutil.copytree(
+        isolated_reader["repo"] / "src/living_memory",
+        tmp_path / "src/living_memory",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
     changed = "src/living_memory/models.py"
     (tmp_path / changed).write_text("# changed")
     extra = "src/living_memory/extra.py"
@@ -325,7 +422,7 @@ def test_compare_candidate_reports_disk_and_process_independently(isolated_reade
     assert report["disk"]["status"] == "mismatch"
     assert set(report["disk"]["different_paths"]) == {"pyproject.toml", changed, extra}
 
-    code, report = _compare(isolated_reader, ROOT, port=_port())
+    code, report = _compare(isolated_reader, port=_port())
     assert code == 2
     assert report["disk"]["status"] == "match"
     assert report["process"]["status"] == "unknown"
@@ -333,7 +430,7 @@ def test_compare_candidate_reports_disk_and_process_independently(isolated_reade
 
 @pytest.mark.parametrize("isolated_reader", ["changed-functions"], indirect=True)
 def test_compare_candidate_detects_different_serving_functions(isolated_reader):
-    code, report = _compare(isolated_reader, ROOT)
+    code, report = _compare(isolated_reader)
     assert code == 1
     assert report["disk"]["status"] == "match"
     assert report["process"]["status"] == "mismatch"
@@ -341,39 +438,20 @@ def test_compare_candidate_detects_different_serving_functions(isolated_reader):
 
 
 def test_compare_contribution_in_successor(isolated_reader, tmp_path):
-    repo = tmp_path / "repo"
-
-    def git(*args):
-        return subprocess.check_output(
-            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
-            cwd=repo, text=True,
-        ).strip()
-
-    def commit(message):
-        git("add", "-A")
-        git("commit", "-qm", message)
-        return git("rev-parse", "HEAD")
-
     # Keep the reader's database and logs outside the example repository.
-    repo.mkdir()
-    git("init", "-q")
-    shutil.copytree(ROOT / "src/living_memory", repo / "src/living_memory",
-                    ignore=shutil.ignore_patterns("__pycache__"))
-    shutil.copyfile(ROOT / "pyproject.toml", repo / "pyproject.toml")
+    repo = _init_source_repo(tmp_path / "repo", isolated_reader["repo"])
     models = "src/living_memory/models.py"
     current = (repo / models).read_bytes()
     (repo / models).write_bytes(current + b"\n# before delivery\n")
     server = repo / "src/living_memory/server.py"
     serving = server.read_text()
-    other = serving.replace("return bool(expected) and secrets.compare_digest(",
-                            "return (bool(expected) is True) and secrets.compare_digest(")
-    assert other != serving
+    other = _different_server_source(serving)
     server.write_text(other)
-    base = commit("base")
+    base = _commit(repo, "base")
     (repo / models).write_bytes(current)
-    tip = commit("own delivery")
+    tip = _commit(repo, "own delivery")
     server.write_text(serving)
-    published = commit("independent change to covered functions")
+    published = _commit(repo, "independent change to covered functions")
 
     def compare(revision, span=f"{base}..{tip}"):
         return _compare(isolated_reader, repo, repository=repo, revision=revision,
@@ -385,15 +463,15 @@ def test_compare_contribution_in_successor(isolated_reader, tmp_path):
     assert report["contribution"]["paths"] == [models]
     assert report["contribution"]["status"] == "match"
 
-    git("revert", "--no-edit", tip)
-    code, report = compare(git("rev-parse", "HEAD"))
+    _git(repo, "revert", "--no-edit", tip)
+    code, report = compare(_git(repo, "rev-parse", "HEAD"))
     assert code == 1, report
     assert report["contribution"]["different_paths"] == [models]
     assert report["disk"]["status"] == report["process"]["status"] == "match"
 
-    git("checkout", "-q", "-b", "next", published)
+    _git(repo, "checkout", "-q", "-b", "next", published)
     server.write_text(other)
-    successor = commit("next release while the reader still serves the previous one")
+    successor = _commit(repo, "next release while the reader still serves the previous one")
     code, report = compare(successor)
     assert code == 1, report
     assert report["contribution"]["status"] == report["disk"]["status"] == "match"
