@@ -15,6 +15,7 @@ from living_memory.server import create_mcp_server
 @pytest.fixture
 def inline_server(tmp_path, monkeypatch):
     monkeypatch.setenv("LM_RECALL_MAP", "1")
+    monkeypatch.setenv("LM_RECALL_TELEMETRY_RETENTION_DAYS", "0")
     server = create_mcp_server(tmp_path / "mcp.sqlite3")
     store = server.memory_store
     try:

@@ -392,6 +392,10 @@ def test_attach_recall_map_overwrites_and_rejects_unknown_events(
         assert len(history) == 1
         assert history[0]["recall_map"]["pool"] == 4
 
+        changes = store.connection.total_changes
+        store.attach_recall_map(event.id, history[0]["recall_map"])
+        assert store.connection.total_changes == changes
+
         store.attach_recall_map(event.id, None)
         assert store.recent_recall_map_history() == []
 
