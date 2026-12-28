@@ -1535,6 +1535,12 @@ class AnchorCorpusDelta:
     rows: tuple[AnchorMutationRow, ...]
 
 
+@dataclass(slots=True)
+class _TransactionDeltas:
+    anchors: list[AnchorCorpusDelta] = field(default_factory=list)
+    active_meta: list[tuple[Any, ...]] = field(default_factory=list)
+
+
 @dataclass(frozen=True)
 class RecallAttestation:
     """One graded submission of session evidence against one recall event.
@@ -2180,9 +2186,9 @@ class MemoryStore:
 
     _owns_read_snapshot = False
     _snapshot_cache_state: tuple[int, int, tuple[Any, ...]] | None = None
-    _anchor_delta_frames: list[list[AnchorCorpusDelta]] | None = None
+    _savepoint_serial = 0
+    _pending_deltas: _TransactionDeltas | None = None
     _anchor_delta_ring: deque[AnchorCorpusDelta] | None = None
-    _active_meta_delta_frames: list[list[tuple[Any, ...]]] | None = None
     _connection_weight_indexes_cache: tuple[int, bool] | None = None
     _covering_anchor_layout_index_cache: bool | None = None
     _active_node_meta: _ActiveNodeMeta | None = None
@@ -2227,10 +2233,7 @@ class MemoryStore:
         self._anchor_tables_cache: bool | None = None
         # Snapshot-scoped projection shared by the read-only chunk consumers.
         self._chunk_columns_snapshot: frozenset[str] | None = None
-        self._savepoint_serial = 0
-        self._anchor_delta_frames = []
         self._anchor_delta_ring = deque(maxlen=_ANCHOR_DELTA_RING_LIMIT)
-        self._active_meta_delta_frames = []
         if str(self.db_path) != ":memory:":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -2292,81 +2295,55 @@ class MemoryStore:
     @contextmanager
     def transaction(self, *, immediate: bool = False) -> Iterator[None]:
         """Compose reads/writes; optionally reserve an outer writer."""
-        frames = self._anchor_delta_frames
-        meta_frames = self._active_meta_delta_frames
-        if frames is None or (not frames and self._conn.in_transaction):
-            tracking = False
-            outer_owned = False
+        conn = self._conn
+        outer = not conn.in_transaction
+        parent = self._pending_deltas
+        if outer and parent is not None:
+            raise sqlite3.OperationalError("enclosing transaction was rolled back")
+
+        if immediate and outer:
+            conn.execute("BEGIN IMMEDIATE")
+            finish = "COMMIT"
         else:
-            tracking = True
-            outer_owned = not frames
-            frames.append([])
-            if meta_frames is not None:
-                meta_frames.append([])
+            self._savepoint_serial += 1
+            name = f"memory_write_{self._savepoint_serial}"
+            conn.execute(f"SAVEPOINT {name}")
+            finish = f"RELEASE {name}"
 
-        if immediate and not self._conn.in_transaction:
-            self._conn.execute("BEGIN IMMEDIATE")
-            committed = False
-            try:
-                yield
-                self._conn.commit()
-                committed = True
-            except BaseException:
-                self._conn.rollback()
-                raise
-            finally:
-                if tracking and frames is not None:
-                    staged = frames.pop() if frames else []
-                    staged_meta = meta_frames.pop() if meta_frames else []
-                    if outer_owned:
-                        frames.clear()
-                        if meta_frames is not None:
-                            meta_frames.clear()
-                        if committed and not self._conn.in_transaction:
-                            if staged:
-                                self._commit_anchor_deltas(staged)
-                            if staged_meta:
-                                self._commit_active_meta_deltas(staged_meta)
-            return
-
-        self._savepoint_serial = getattr(self, "_savepoint_serial", 0) + 1
-        name = f"memory_write_{self._savepoint_serial}"
-        self._conn.execute(f"SAVEPOINT {name}")
-        rolled_back = False
-        released = False
+        # A caller-owned transaction has no observable commit here.
+        pending = _TransactionDeltas() if outer or parent is not None else None
+        self._pending_deltas = pending
+        body_complete = False
         try:
             yield
-        except BaseException:
-            rolled_back = True
-            self._conn.execute(f"ROLLBACK TO {name}")
+            body_complete = True
+            conn.execute(finish)
+        except BaseException as error:
+            try:
+                if outer:
+                    conn.rollback()
+                elif conn.in_transaction:
+                    conn.execute(f"ROLLBACK TO {name}")
+                    if not body_complete:
+                        conn.execute(finish)
+            except sqlite3.Error as cleanup_error:
+                raise error from cleanup_error
             raise
         finally:
-            try:
-                self._conn.execute(f"RELEASE {name}")
-                released = True
-            finally:
-                if tracking and frames is not None:
-                    staged = frames.pop() if frames else []
-                    staged_meta = meta_frames.pop() if meta_frames else []
-                    if outer_owned:
-                        frames.clear()
-                        if meta_frames is not None:
-                            meta_frames.clear()
-                        if not rolled_back and released and not self._conn.in_transaction:
-                            if staged:
-                                self._commit_anchor_deltas(staged)
-                            if staged_meta:
-                                self._commit_active_meta_deltas(staged_meta)
-                    elif not rolled_back and released:
-                        if staged and frames:
-                            frames[-1].extend(staged)
-                        if staged_meta and meta_frames:
-                            meta_frames[-1].extend(staged_meta)
+            self._pending_deltas = parent
+
+        if pending is None:
+            return
+        if parent is not None:
+            parent.anchors.extend(pending.anchors)
+            parent.active_meta.extend(pending.active_meta)
+        elif not conn.in_transaction:
+            self._commit_anchor_deltas(pending.anchors)
+            self._commit_active_meta_deltas(pending.active_meta)
 
     def _stage_active_meta_delta(self, delta: tuple[Any, ...]) -> None:
-        frames = self._active_meta_delta_frames
-        if frames:
-            frames[-1].append(delta)
+        if self._pending_deltas is not None:
+            self._pending_deltas.active_meta.append(delta)
 
     def _read_active_node_meta_revision(self) -> int | None:
         row = self._conn.execute(
@@ -2431,9 +2408,8 @@ class MemoryStore:
             self._graph_edge_cache_state = ("rev", self._graph_edge_cache_state[1], final_rev)
 
     def _stage_anchor_delta(self, delta: AnchorCorpusDelta) -> None:
-        frames = self._anchor_delta_frames
-        if frames:
-            frames[-1].append(delta)
+        if self._pending_deltas is not None:
+            self._pending_deltas.anchors.append(delta)
 
     def _commit_anchor_deltas(self, staged: list[AnchorCorpusDelta]) -> None:
         ring = self._anchor_delta_ring
@@ -2837,7 +2813,7 @@ class MemoryStore:
             (_json_dumps(vector) if vector is not None else None,) if legacy_embedding else ()
         )
         capture_meta_delta = (
-            bool(self._active_meta_delta_frames)
+            self._pending_deltas is not None
             and self._active_node_meta is not None
             and self._active_node_meta_state is not None
             and self._active_node_meta_state[0] == "rev"
@@ -3812,7 +3788,7 @@ class MemoryStore:
         with self.transaction():
             capture_meta_delta = (
                 "scope" not in values
-                and bool(self._active_meta_delta_frames)
+                and self._pending_deltas is not None
                 and self._active_node_meta is not None
                 and self._active_node_meta_state is not None
                 and self._active_node_meta_state[0] == "rev"
@@ -3948,7 +3924,7 @@ class MemoryStore:
             capture_meta_delta = (
                 "scope" not in values
                 and "decayed" not in values
-                and bool(self._active_meta_delta_frames)
+                and self._pending_deltas is not None
                 and self._active_node_meta is not None
                 and self._active_node_meta_state is not None
                 and self._active_node_meta_state[0] == "rev"
@@ -11247,7 +11223,7 @@ class MemoryStore:
             return set()
         updated: set[str] = set()
         with self.transaction(immediate=True):
-            capture_delta = bool(self._anchor_delta_frames)
+            capture_delta = self._pending_deltas is not None
             existing: dict[str, tuple[int, str, str | None, int]] = {}
             pre_query_rev: int | None = None
             applied_rows: list[AnchorMutationRow] = []
