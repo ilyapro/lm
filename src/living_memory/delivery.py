@@ -323,24 +323,6 @@ class DeliveryHistory:
         return None if proofs and self.digest(excerpt) in proofs else excerpt
 
 
-def recall_delivery_records(
-    results: Sequence[RecallResult], shaped: Sequence[Mapping[str, Any]],
-    *, digest: Callable[[str], str] = _content_digest,
-) -> dict[str, dict[str, str]]:
-    """Record the final response's bodies, never infer them from selected ids."""
-    sources = {result.node.id: result.node.content for result in results}
-    records = {}
-    for entry in shaped:
-        node = entry.get("node", entry)
-        node_id = node["id"]
-        kind = entry["delivery"]
-        if kind in (DELIVERY_FULL, DELIVERY_SNIPPET):
-            records[node_id] = RecallBody(kind, node["content"]).receipt(sources[node_id], digest)
-        else:
-            records[node_id] = {"kind": kind}
-    return records
-
-
 @dataclass(frozen=True, slots=True)
 class RecallBody:
     delivery: str
