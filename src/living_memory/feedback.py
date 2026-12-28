@@ -9,9 +9,11 @@ from datetime import UTC, datetime, timedelta
 import logging
 import math
 import os
+import re
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
+from living_memory.delivery import DELIVERY_FULL, DELIVERY_SNIPPET
 from living_memory.embeddings import copy_vector
 from living_memory import grounding
 from living_memory.grounding import DEFAULT_MIN_CONTAINMENT
@@ -798,7 +800,7 @@ class ExplicitMark:
     accepted: bool
     reject_reason: str | None = None
     #: The delivering event header (newest eligible caller event within the window
-    #: naming the node); None for a dropped mark.
+    #: naming the node), retained when its source version has changed.
     event: RecallEventHeader | None = None
     #: 0-based position in the delivering event's results.
     rank: int | None = None
@@ -1021,7 +1023,6 @@ def apply_explicit_marks(
     outcome = ExplicitMarks(policy=policy)
     if policy == "off":
         return outcome
-    reads = {}
     try:
         marks = (
             resolved
@@ -1033,30 +1034,51 @@ def apply_explicit_marks(
         if not marks:
             return outcome
         reads = {m.node_id: m.map_lookup_id for m in marks if m.accepted and m.map_lookup_id}
-        with ExitStack() as guard:
-            if reads:
-                guard.enter_context(store.transaction())
-                current = {row["node_id"] for row in store.current_map_reads(reads)}
-                for mark in marks:
-                    if mark.accepted and mark.map_lookup_id and mark.node_id not in current:
-                        mark.accepted = False
-                        mark.reject_reason = "not_delivered"
-                        mark.event = None
-            _record_explicit_marks(store, outcome, via_tool, source_id, transport_session_id,
-                                   agent, preparation)
+        versions = {}
+        for mark in marks:
+            delivery = mark.result.get("delivery")
+            if not mark.accepted or not isinstance(delivery, Mapping):
+                continue
+            if delivery.get("kind") in (DELIVERY_FULL, DELIVERY_SNIPPET):
+                source = delivery.get("content_sha256")
+                if isinstance(source, str) and re.fullmatch(r"[0-9a-f]{64}", source):
+                    versions[mark.node_id] = source
+
+        # Recall resolved before its own event. Keep that selection, but bind
+        # validation, audit and all feedback effects to one writer snapshot.
+        with store.transaction(immediate=True):
+            changed = store.changed_node_contents(versions)
+            current = {row["node_id"] for row in store.current_map_reads(reads)} if reads else set()
+            for mark in marks:
+                if not mark.accepted:
+                    continue
+                if mark.map_lookup_id and mark.node_id not in current:
+                    mark.accepted = False
+                    mark.reject_reason = "not_delivered"
+                    mark.event = None
+                elif mark.node_id in changed:
+                    mark.accepted = False
+                    mark.reject_reason = "content_changed"
+            try:
+                _record_explicit_marks(store, outcome, via_tool, source_id, transport_session_id,
+                                       agent, preparation)
+            except Exception:
+                if reads:
+                    raise
+                # Preserve an ordinary audit that completed before acknowledgement
+                # failed. Never retry it or report acceptance without its row ids.
+                _LOG.warning("explicit feedback write failed for %s %s", via_tool, source_id, exc_info=True)
+        if outcome.mark_ids:
+            return outcome
     except Exception:
         _LOG.warning(
             "explicit feedback marks failed for %s %s", via_tool, source_id, exc_info=True
         )
-        # Ordinary audit ids survive later optional credit failures. Map
-        # validation and audit share a transaction whose exit must also succeed.
-        if reads or not outcome.mark_ids:
-            return ExplicitMarks(policy=policy, marks=[
-                replace(mark, accepted=False, event=None, rank=None,
-                        reject_reason=mark.reject_reason or "unconfirmed")
-                for mark in (outcome.marks or _explicit_mark_requests(used, irrelevant, transport_session_id))
-            ])
-    return outcome
+    return ExplicitMarks(policy=policy, marks=[
+        replace(mark, accepted=False, event=None, rank=None,
+                reject_reason=mark.reject_reason or "unconfirmed")
+        for mark in (outcome.marks or _explicit_mark_requests(used, irrelevant, transport_session_id))
+    ])
 
 
 def _record_explicit_marks(

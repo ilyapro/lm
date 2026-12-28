@@ -5965,6 +5965,17 @@ class MemoryStore:
                 if row["event_id"] in eligible and _in_delivery_window(row, earliest, latest)
             }
 
+    def changed_node_contents(self, versions: Mapping[str, str]) -> set[str]:
+        """Return ids with a known source fingerprint different from the one supplied."""
+        if not versions:
+            return set()
+        return {row[0] for row in self._conn.execute(
+            """SELECT n.id FROM json_each(?) AS request
+               JOIN nodes AS n ON n.id = request.key
+               WHERE n.content_fingerprint != '' AND n.content_fingerprint != request.value""",
+            (_json_dumps(versions),),
+        )}
+
     def current_map_reads(self, reads: Mapping[str, str]) -> list[sqlite3.Row]:
         """Read only receipts whose scope and content version still match."""
         return self._conn.execute(
