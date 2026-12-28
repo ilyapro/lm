@@ -419,15 +419,19 @@ def test_recent_exact_parity(tmp_path, limit):
         assert recent_interactions(store, limit=limit) == _reference_recent(store, limit)
 
 
-def _nodes_queries(store: MemoryStore, call) -> list[str]:
+def _queries(store: MemoryStore, call) -> list[str]:
     statements: list[str] = []
     store.connection.set_trace_callback(statements.append)
     try:
         call()
     finally:
         store.connection.set_trace_callback(None)
+    return statements
+
+
+def _nodes_queries(store: MemoryStore, call) -> list[str]:
     return [
-        statement for statement in statements
+        statement for statement in _queries(store, call)
         if "from nodes" in " ".join(statement.lower().split())
         or "join nodes" in " ".join(statement.lower().split())
     ]
@@ -509,12 +513,16 @@ def test_consolidated_node_query_counts(tmp_path, fixed_now):
             for top_stale in (0, 5):
                 queries = [
                     " ".join(statement.lower().split())
-                    for statement in _nodes_queries(
+                    for statement in _queries(
                         store,
                         lambda: memory_health(store, scope=scope, top_stale=top_stale),
                     )
                 ]
                 assert sum("as remember_window" in query for query in queries) == 1
+                assert not any("confidence" in query for query in queries)
+                assert sum(
+                    "from recall_events" in query and "created_at" in query for query in queries
+                ) == 1
                 assert sum(
                     "last_accessed, rowid, content from nodes" in query for query in queries
                 ) == 1

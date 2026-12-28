@@ -13,6 +13,7 @@ from living_memory.config import RetrievalSkewThresholds
 from living_memory.health_audit import (
     DEFAULT_LATENCY_QUERY,
     _TraceDensity,
+    _never_accessed_result,
     feedback_metrics,
     hot_recall_latency,
     instructions_metrics,
@@ -341,21 +342,28 @@ def _population_summary(
     scope: str | None = None,
     window_cutoff: str | None = None,
     include_scopes: bool = False,
-    include_health: bool = False,
 ) -> dict[str, Any]:
     """Read the requested population dimensions in one nodes pass."""
 
     scope_clause, params = _population_filter(scope)
-    health_select = ""
-    if include_health:
+    if window_cutoff is not None:
         params["cutoff"] = window_cutoff
-        health_select = """
-            , SUM(CASE WHEN decayed = 0 AND access_count = 0 THEN 1 ELSE 0 END)
-                AS never_accessed_nodes
-            , SUM(CASE WHEN level = 'trace' AND decayed = 0 AND access_count = 0
-                     THEN 1 ELSE 0 END) AS never_accessed_traces
-            , SUM(CASE WHEN level = 'trace' AND decayed = 0 AND timestamp >= :cutoff
+        metrics = """
+            SUM(CASE WHEN decayed = 0 AND access_count = 0 THEN 1 ELSE 0 END)
+                AS never_accessed_nodes,
+            SUM(CASE WHEN level = 'trace' AND decayed = 0 AND access_count = 0
+                     THEN 1 ELSE 0 END) AS never_accessed_traces,
+            SUM(CASE WHEN level = 'trace' AND decayed = 0 AND timestamp >= :cutoff
                      THEN 1 ELSE 0 END) AS remember_window
+        """
+    else:
+        metrics = """
+            COALESCE(AVG(CASE WHEN decayed = 0 THEN confidence END), 0.0)
+                AS avg_confidence,
+            COALESCE(MIN(CASE WHEN decayed = 0 THEN confidence END), 0.0)
+                AS min_confidence,
+            COALESCE(MAX(CASE WHEN decayed = 0 THEN confidence END), 0.0)
+                AS max_confidence
         """
     scopes_select = ""
     if include_scopes:
@@ -380,13 +388,7 @@ def _population_summary(
                 AS schema_decayed,
             SUM(CASE WHEN level NOT IN ('trace', 'concept', 'schema') THEN 1 ELSE 0 END)
                 AS other_levels,
-            COALESCE(AVG(CASE WHEN decayed = 0 THEN confidence END), 0.0)
-                AS avg_confidence,
-            COALESCE(MIN(CASE WHEN decayed = 0 THEN confidence END), 0.0)
-                AS min_confidence,
-            COALESCE(MAX(CASE WHEN decayed = 0 THEN confidence END), 0.0)
-                AS max_confidence
-            {health_select}
+            {metrics}
             {scopes_select}
         FROM nodes
         {scope_clause}
@@ -395,7 +397,6 @@ def _population_summary(
     ).fetchone()
 
     active = int(row["active"] or 0)
-    trace_active = int(row["trace_active"] or 0)
     by_level = {}
     for level in NODE_LEVELS:
         level_active = int(row[f"{level}_active"] or 0)
@@ -414,28 +415,19 @@ def _population_summary(
     if row["other_levels"]:
         counts = count_nodes(store, scope=scope)
 
-    access = None
-    remember_window = None
-    if include_health:
-        never_accessed_nodes = int(row["never_accessed_nodes"] or 0)
-        never_accessed_traces = int(row["never_accessed_traces"] or 0)
-        access = {
-            "active_nodes": {
-                "total": active,
-                "never_accessed": never_accessed_nodes,
-                "never_accessed_ratio": (
-                    never_accessed_nodes / active if active else None
+    if window_cutoff is not None:
+        return {
+            "counts": counts,
+            "access": {
+                "active_nodes": _never_accessed_result(
+                    active, int(row["never_accessed_nodes"] or 0)
+                ),
+                "active_traces": _never_accessed_result(
+                    by_level["trace"]["active"], int(row["never_accessed_traces"] or 0)
                 ),
             },
-            "active_traces": {
-                "total": trace_active,
-                "never_accessed": never_accessed_traces,
-                "never_accessed_ratio": (
-                    never_accessed_traces / trace_active if trace_active else None
-                ),
-            },
+            "remember_window": int(row["remember_window"] or 0),
         }
-        remember_window = int(row["remember_window"] or 0)
     return {
         "counts": counts,
         "confidence": {
@@ -444,8 +436,6 @@ def _population_summary(
             "minimum": float(row["min_confidence"]),
             "maximum": float(row["max_confidence"]),
         },
-        "access": access,
-        "remember_window": remember_window,
         "scopes": json.loads(row["scope_counts"]) if include_scopes else None,
     }
 
@@ -519,19 +509,8 @@ def _health_population(
     now = datetime.now(UTC)
     window_cutoff = (now - timedelta(hours=window_hours)).isoformat().replace("+00:00", "Z")
 
-    scope_clauses: list[str] = []
-    scope_params: list[Any] = []
-    if normalized_scope:
-        scope_clauses.append("scope = ?")
-        scope_params.append(normalized_scope)
     feedback = feedback_metrics(store, scope=normalized_scope)
-    window_clauses = list(scope_clauses) + ["created_at >= ?"]
-    recall_window = int(
-        store.connection.execute(
-            f"SELECT COUNT(*) AS c FROM recall_events WHERE {' AND '.join(window_clauses)}",
-            list(scope_params) + [window_cutoff],
-        ).fetchone()["c"]
-    )
+    population = _population_summary(store, scope=normalized_scope, window_cutoff=window_cutoff)
 
     trace_clauses = ["level = 'trace'", "decayed = 0"]
     trace_params: list[Any] = []
@@ -539,15 +518,6 @@ def _health_population(
         trace_clauses.append("scope = ?")
         trace_params.append(normalized_scope)
     trace_where = " AND ".join(trace_clauses)
-
-    population = _population_summary(
-        store,
-        scope=normalized_scope,
-        window_cutoff=window_cutoff,
-        include_health=True,
-    )
-    remember_window = population["remember_window"]
-    ratio = (recall_window / remember_window) if remember_window > 0 else None
 
     ages: list[float] = []
     density = _TraceDensity(store)
@@ -605,7 +575,13 @@ def _health_population(
     decay_pool = trace_counts["active"] + trace_counts["decayed"]
     decay_rate = (trace_counts["decayed"] / decay_pool) if decay_pool > 0 else 0.0
 
-    policy_scope = normalized_scope or "global"
+    policy = retrieval_policy_for_scope(store, normalized_scope or "global")
+    skew = retrieval_skew_metrics(store, scope=normalized_scope)
+    closure = feedback_closure_metrics(
+        store, scope=normalized_scope, window_hours=window_hours, cutoff=window_cutoff,
+    )
+    recall_window = closure["recall_events_in_window"]
+    remember_window = population["remember_window"]
     return {
         "scope": normalized_scope or "all",
         "window_hours": window_hours,
@@ -615,7 +591,7 @@ def _health_population(
             "recall_total": feedback["recall_events"],
             "recall_in_window": recall_window,
             "remember_in_window": remember_window,
-            "recall_to_remember_ratio": ratio,
+            "recall_to_remember_ratio": recall_window / remember_window if remember_window else None,
         },
         "dedup": dedup,
         "staleness": {
@@ -635,14 +611,9 @@ def _health_population(
                 for row in stale_rows
             ],
         },
-        "retrieval_policy": retrieval_policy_for_scope(store, policy_scope),
-        "retrieval_skew": retrieval_skew_metrics(store, scope=normalized_scope),
-        "feedback_closure": feedback_closure_metrics(
-            store,
-            scope=normalized_scope,
-            window_hours=window_hours,
-            cutoff=window_cutoff,
-        ),
+        "retrieval_policy": policy,
+        "retrieval_skew": skew,
+        "feedback_closure": closure,
         "feedback": feedback,
         "access": population["access"],
     }
