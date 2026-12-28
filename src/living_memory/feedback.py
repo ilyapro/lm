@@ -978,7 +978,7 @@ def _mark_deliveries(
     reads = {mark.node_id: mark.map_lookup_id for mark in eligible if mark.map_lookup_id}
     hits = _current_deliveries(
         store, [mark.node_id for mark in eligible if not mark.map_lookup_id],
-        transport, occurred_at, context=context, query_inputs_only=query_inputs_only, include_credit=False,
+        transport, occurred_at, context=context, query_inputs_only=query_inputs_only,
     )
     if reads and transport:
         instant = _lookup_instant(storage_module._utc_now() if occurred_at is None else occurred_at)
@@ -992,7 +992,7 @@ def _current_deliveries(
     store: MemoryStore, node_ids: Iterable[str], transport_session_id: str | None,
     occurred_at: str | datetime | None,
     *, context: Mapping[str, Any] | None = None,
-    query_inputs_only: bool = False, include_credit: bool = True,
+    query_inputs_only: bool = False, include_credit: bool = False,
 ) -> dict[str, dict[str, Any]]:
     requested = tuple(node_ids)
     if not transport_session_id or not requested:
@@ -1002,7 +1002,7 @@ def _current_deliveries(
     )
     if instant is None:
         return {}
-    return store.recall_deliveries(
+    return store._select_deliveries(
         transport_session_id, requested, earliest=instant - _lookup_credit_window(),
         latest=instant, limit=_LOOKUP_CREDIT_EVENT_LIMIT, context=context,
         query_inputs_only=query_inputs_only, include_credit=include_credit,
@@ -1237,7 +1237,7 @@ def _feedback_queries(
             or (_explicit_feedback_policy() == "credit" and has_explicit_marks(used, irrelevant))):
         if lookup_ids is not None:
             hits = _current_deliveries(store, lookup_ids, transport_session_id, occurred_at,
-                                       query_inputs_only=True)
+                                       query_inputs_only=True, include_credit=True)
             for hit in hits.values():
                 if not hit["credited"]:
                     add(hit["query"], hit["scope"])

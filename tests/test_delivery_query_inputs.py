@@ -41,15 +41,15 @@ def queries(store, **kwargs):
 
 
 def compare_queries(store, monkeypatch, **kwargs):
-    reader = store.recall_deliveries
+    reader = store._select_deliveries
     before = store.connection.total_changes
     outcomes = []
     for projected in (False, True):
         with monkeypatch.context() as patch:
             if not projected:
                 def full(*args, **options):
-                    return reader(*args, **{**options, "query_inputs_only": False})
-                patch.setattr(store, "recall_deliveries", full)
+                    return reader(*args, **{**options, "query_inputs_only": False, "public": True})
+                patch.setattr(store, "_select_deliveries", full)
             try:
                 outcomes.append(queries(store, **kwargs))
             except (sqlite3.Error, ValueError, TypeError) as error:
@@ -190,7 +190,7 @@ def test_narrow_rows_exclude_bodies_and_close_cursor_on_decode_failure(monkeypat
 
             def execute(self, sql, *args):
                 cursor = original_conn.execute(sql, *args)
-                if "result.key AS rank" in sql:
+                if "AS result" in sql and "json_each" in sql:
                     cursor = Rows(cursor)
                     cursors.append(cursor)
                 return cursor
@@ -239,7 +239,7 @@ def test_consumers_match_full_preflight_outputs_feedback_and_tables(tmp_path, mo
             with store.transaction():
                 store.connection.execute("UPDATE recall_events SET feedback_applied = 1")
             query_outputs, decoded = [], []
-            reader = store.recall_deliveries
+            reader = store._select_deliveries
 
             def preflight(*args, **kwargs):
                 with monkeypatch.context() as patch:
@@ -254,8 +254,8 @@ def test_consumers_match_full_preflight_outputs_feedback_and_tables(tmp_path, mo
                         patch.setattr(storage, "_json_loads", decode)
                     else:
                         def full(*args, **options):
-                            return reader(*args, **{**options, "query_inputs_only": False})
-                        patch.setattr(store, "recall_deliveries", full)
+                            return reader(*args, **{**options, "query_inputs_only": False, "public": True})
+                        patch.setattr(store, "_select_deliveries", full)
                     result = original_queries(*args, **kwargs)
                     query_outputs.append(result)
                     return result
@@ -280,8 +280,10 @@ def test_consumers_match_full_preflight_outputs_feedback_and_tables(tmp_path, mo
             # including scores needed by the authoritative feedback consumers.
             marks = feedback.resolve_explicit_marks(store, [used.id], None, "transport", NOW)
             assert marks[0].accepted and marks[0].result == item.results[0]
-            full = reader("transport", [used.id], earliest=feedback._lookup_instant("2026-10-29"),
-                          latest=feedback._lookup_instant(NOW))
+            full = store.recall_deliveries(
+                "transport", [used.id], earliest=feedback._lookup_instant("2026-10-29"),
+                latest=feedback._lookup_instant(NOW),
+            )
             assert full[used.id]["result"] == item.results[0]
             tables = [row[0] for row in store.connection.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
