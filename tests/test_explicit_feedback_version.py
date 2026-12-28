@@ -143,7 +143,7 @@ def test_no_source_proof_keeps_newest_delivery(runtime, receipt):
 
 
 def test_unavailable_version_read_keeps_carrier_without_credit(runtime, monkeypatch):
-    mcp, store, full, snippet, _ = runtime
+    mcp, store, full, snippet, event_id = runtime
 
     def fail(versions):
         raise RuntimeError("unavailable source fingerprints")
@@ -154,4 +154,7 @@ def test_unavailable_version_read_keeps_carrier_without_credit(runtime, monkeypa
     assert result["feedback_marks"] == {
         "accepted": 0, "dropped": 2, "by_reason": {"unconfirmed": 2},
     }
+    assert [(r["accepted"], r["reject_reason"], r["recall_event_id"]) for r in _marks(store)] == [
+        (0, "unconfirmed", event_id), (0, "unconfirmed", event_id),
+    ]
     assert not _explicit(store) and not store.list_query_anchors(scope=SCOPE)

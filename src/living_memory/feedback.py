@@ -95,6 +95,8 @@ EXPLICIT_MARK_REJECT_REASONS: tuple[str, ...] = (
     "conflict",
     "no_transport",
     "not_delivered",
+    "content_changed",
+    "unconfirmed",
 )
 
 # Blame multiplier for a delivered-but-ungrounded result under the
@@ -998,7 +1000,7 @@ def apply_explicit_marks(
 
     Order: resolve (unless ``resolved`` is passed — memory_recall resolves
     before recording its own event, so its marks can only name *earlier*
-    deliveries), audit every mark, then apply query-relative feedback.
+    deliveries), check source versions, audit every mark, then apply feedback.
     Under ``credit`` each accepted ``used`` mark claims
     basis ``explicit`` (``source_id`` ``mark:<audit row id>``) and, when new,
     is reinforced exactly as a grounded result at its delivered rank with
@@ -1045,7 +1047,13 @@ def apply_explicit_marks(
         # Recall resolved before its own event. Keep that selection, but bind
         # validation, audit and all feedback effects to one writer snapshot.
         with store.transaction(immediate=True):
-            changed = store.changed_node_contents(versions)
+            try:
+                rejected = store.changed_node_contents(versions)
+                reason = "content_changed"
+            except Exception:
+                _LOG.warning("explicit source verification failed", exc_info=True)
+                rejected = set(versions)
+                reason = "unconfirmed"
             current = {row["node_id"] for row in store.current_map_reads(reads)} if reads else set()
             for mark in marks:
                 if not mark.accepted:
@@ -1054,9 +1062,9 @@ def apply_explicit_marks(
                     mark.accepted = False
                     mark.reject_reason = "not_delivered"
                     mark.event = None
-                elif mark.node_id in changed:
+                elif mark.node_id in rejected:
                     mark.accepted = False
-                    mark.reject_reason = "content_changed"
+                    mark.reject_reason = reason
             try:
                 _record_explicit_marks(store, outcome, via_tool, source_id, transport_session_id,
                                        agent, preparation)
