@@ -344,3 +344,292 @@ def test_grouped_file_selected_json_failure_closes_cursor(tmp_path, monkeypatch)
         assert {f.split("\0")[1]: [r.id for r in citing] for f, citing in rows.items()} == {
             "one": [peer.id], "two": [peer.id],
         }
+
+
+def _set_raw_context(store: storage.MemoryStore, node_id: str, raw_json: str) -> None:
+    store.connection.execute("UPDATE nodes SET context = ? WHERE id = ?", (raw_json, node_id))
+
+
+@pytest.mark.parametrize("kind,key,value,counts", [
+    ("file", "files", ["src/shared.py"], (0, 1, 20)),
+    ("commit", "commit", "abc1234", (0, 1, 10)),
+])
+def test_nul_alias_peers_do_not_match_or_consume_limit(kind, key, value, counts):
+    for decoy_count in counts:
+        with storage.MemoryStore(":memory:") as store:
+            for index in range(decoy_count):
+                store.append_trace(
+                    f"Decoy {index}",
+                    {"scope": "project:edges", f"{key}\0else": value},
+                )
+            first = store.append_trace("First real", {"scope": "project:edges", key: value})
+            second = store.append_trace("Second real", {"scope": "project:edges", key: value})
+            edges = ed.derive_edges_for_new_trace(store, second)
+            assert len(edges) == 1
+            assert {edges[0].source_id, edges[0].target_id} == {first.id, second.id}
+            assert store.list_connections() == edges
+
+
+def test_r4a_nul_coexistence_both_orders_ra_decay_and_pure_rule_parity():
+    with storage.MemoryStore(":memory:") as store:
+        real_first = store.append_trace("Real first", {"scope": "project:edges", "commit": "abc1234"})
+        _set_raw_context(
+            store, real_first.id,
+            r'{"scope":"project:edges","commit":"ABC1234ff","commit\u0000else":"zzz9999"}',
+        )
+        fake_first = store.append_trace("Fake first", {"scope": "project:edges", "commit": "abc1234"})
+        _set_raw_context(
+            store, fake_first.id,
+            r'{"scope":"project:edges","commit\u0000else":"zzz9999","commit":" ABC1234ff "}',
+        )
+        fake_null_first = store.append_trace("Fake null first", {"scope": "project:edges", "commit": "abc1234"})
+        _set_raw_context(
+            store, fake_null_first.id,
+            r'{"scope":"project:edges","commit\u0000else":null,"commit":"abc123499"}',
+        )
+        fake_match_real_other = store.append_trace("Fake matches real differs", {"scope": "project:edges"})
+        _set_raw_context(
+            store, fake_match_real_other.id,
+            r'{"scope":"project:edges","commit\u0000else":"abc1234","commit":"zzz9999"}',
+        )
+        fake_ra_only = store.append_trace("Fake RA only", {"scope": "project:edges", "commit": "abc1234"})
+        _set_raw_context(
+            store, fake_ra_only.id,
+            r'{"scope":"project:edges","commit":"abc1234","is_rejected_alternative\u0000else":true}',
+        )
+        fake_ra_true_real_false = store.append_trace("Fake RA true real false", {"scope": "project:edges", "commit": "abc1234"})
+        _set_raw_context(
+            store, fake_ra_true_real_false.id,
+            r'{"scope":"project:edges","commit":"abc1234","is_rejected_alternative\u0000else":true,"is_rejected_alternative":false}',
+        )
+        fake_ra_false_real_true = store.append_trace("Fake RA false real true", {"scope": "project:edges", "commit": "abc1234"})
+        _set_raw_context(
+            store, fake_ra_false_real_true.id,
+            r'{"scope":"project:edges","commit":"abc1234","is_rejected_alternative\u0000else":false,"is_rejected_alternative":true}',
+        )
+        fake_ra_false_real_str_false = store.append_trace("Fake RA false real str false", {"scope": "project:edges", "commit": "abc1234"})
+        _set_raw_context(
+            store, fake_ra_false_real_str_false.id,
+            r'{"scope":"project:edges","commit":"abc1234","is_rejected_alternative\u0000else":false,"is_rejected_alternative":"false"}',
+        )
+        decayed = store.append_trace("Decayed", {"scope": "project:edges", "commit": "abc1234"})
+        _set_raw_context(
+            store, decayed.id,
+            r'{"scope":"project:edges","commit\u0000else":"zzz9999","commit":"abc1234"}',
+        )
+        store.soft_delete_node(decayed.id)
+
+        source = store.append_trace(
+            "Source RA",
+            {"scope": "project:edges", "commit": "abc1234", "is_rejected_alternative": True},
+        )
+        all_nodes = store.list_nodes(include_decayed=True, limit=100)
+        oracle = ed.rule_r4a_same_commit(source, all_nodes)
+        actual = ed.derive_edges_for_new_trace(store, source)
+        assert tuples(actual) == sorted(
+            (e.source_id, e.target_id, e.type, e.weight, json.dumps(e.metadata, sort_keys=True))
+            for e in oracle
+        )
+        linked_ids = {e.source_id if e.target_id == source.id else e.target_id for e in actual}
+        assert linked_ids == {
+            real_first.id,
+            fake_first.id,
+            fake_null_first.id,
+            fake_ra_only.id,
+            fake_ra_true_real_false.id,
+        }
+
+
+def test_r4b_nul_coexistence_both_orders_owner_ra_duplicates_and_pure_rule_parity():
+    with storage.MemoryStore(":memory:") as store:
+        real_first = store.append_trace("Real files first", {"scope": "project:edges"})
+        _set_raw_context(
+            store, real_first.id,
+            r'{"scope":"project:edges","files":["src/shared.py","src/shared.py"],"files\u0000else":["src/other.py"]}',
+        )
+        fake_first = store.append_trace("Fake files first", {"scope": "project:edges"})
+        _set_raw_context(
+            store, fake_first.id,
+            r'{"scope":"project:edges","files\u0000else":["src/other.py"],"files":["src/shared.py"]}',
+        )
+        fake_null_first = store.append_trace("Fake null files first", {"scope": "project:edges"})
+        _set_raw_context(
+            store, fake_null_first.id,
+            r'{"scope":"project:edges","files\u0000else":null,"files":["src/shared.py"]}',
+        )
+        fake_scalar_first = store.append_trace("Fake scalar files first", {"scope": "project:edges"})
+        _set_raw_context(
+            store, fake_scalar_first.id,
+            r'{"scope":"project:edges","files\u0000else":"not-array","files":["src/shared.py"]}',
+        )
+        real_scalar_fake_array = store.append_trace("Real scalar fake array", {"scope": "project:edges"})
+        _set_raw_context(
+            store, real_scalar_fake_array.id,
+            r'{"scope":"project:edges","files\u0000else":["src/shared.py"],"files":"src/shared.py"}',
+        )
+        fake_repo_only = store.append_trace("Fake repo falls back to scope", {"scope": "project:edges"})
+        _set_raw_context(
+            store, fake_repo_only.id,
+            r'{"scope":"project:edges","repo\u0000else":"/wrong/repo","files":["src/shared.py"]}',
+        )
+        fake_project_before_real = store.append_trace("Fake project before real", {"scope": "project:other"})
+        _set_raw_context(
+            store, fake_project_before_real.id,
+            r'{"scope":"project:other","project\u0000else":"wrong","project":"edges","files":["src/shared.py"]}',
+        )
+        fake_ra_true_real_false = store.append_trace("Fake RA true real false", {"scope": "project:edges"})
+        _set_raw_context(
+            store, fake_ra_true_real_false.id,
+            r'{"scope":"project:edges","files":["src/shared.py"],"is_rejected_alternative\u0000else":true,"is_rejected_alternative":false}',
+        )
+        fake_ra_false_real_true = store.append_trace("Fake RA false real true", {"scope": "project:edges"})
+        _set_raw_context(
+            store, fake_ra_false_real_true.id,
+            r'{"scope":"project:edges","files":["src/shared.py"],"is_rejected_alternative\u0000else":false,"is_rejected_alternative":true}',
+        )
+        repo_peer_fake_first = store.append_trace("Repo peer fake first", {"scope": "project:other"})
+        _set_raw_context(
+            store, repo_peer_fake_first.id,
+            r'{"scope":"project:other","repo\u0000else":"/wrong/repo","repo":"/code/real","files":["src/shared.py"]}',
+        )
+        worktree_peer_fake_first = store.append_trace("Worktree peer fake first", {"scope": "project:other"})
+        _set_raw_context(
+            store, worktree_peer_fake_first.id,
+            r'{"scope":"project:other","worktree\u0000else":"/wrong/wt","worktree":"/code/real/.worktrees/wt1","files":["src/shared.py"]}',
+        )
+
+        # Scope-owned source (RA=True to verify exact RA filtering).
+        source = store.append_trace(
+            "Source scope",
+            {"scope": "project:edges", "files": ["src/shared.py"], "is_rejected_alternative": True},
+        )
+        active = store.list_nodes(limit=100)
+        postings: dict[str, list[storage.Node]] = {}
+        for item in active:
+            for key, _ in file_citations(item.scope, item.context):
+                postings.setdefault(key, []).append(item)
+        oracle = ed.rule_r4b_shared_files(source, postings)
+        actual = ed.derive_edges_for_new_trace(store, source)
+        assert tuples(actual) == sorted(
+            (e.source_id, e.target_id, e.type, e.weight, json.dumps(e.metadata, sort_keys=True))
+            for e in oracle
+        )
+        linked_ids = {e.source_id if e.target_id == source.id else e.target_id for e in actual}
+        assert linked_ids == {
+            real_first.id,
+            fake_first.id,
+            fake_null_first.id,
+            fake_scalar_first.id,
+            fake_repo_only.id,
+            fake_project_before_real.id,
+            fake_ra_true_real_false.id,
+        }
+
+        # Duplicate occurrences inside a NUL-bearing node count toward MAX_FILE_FANOUT.
+        citing = ed._file_citation_candidates(store, dict(file_citations(source.scope, source.context)))
+        key = "project:edges\0src/shared.py"
+        assert [c.id for c in citing[key]].count(real_first.id) == 2
+
+        # Repo/worktree owner parity when fake repo/worktree precedes real key.
+        repo_source = store.append_trace(
+            "Repo source",
+            {"scope": "project:third", "repo": "/code/real", "files": ["src/shared.py"]},
+        )
+        repo_edges = ed.derive_edges_for_new_trace(store, repo_source)
+        assert {e.source_id if e.target_id == repo_source.id else e.target_id for e in repo_edges} == {
+            repo_peer_fake_first.id,
+            worktree_peer_fake_first.id,
+        }
+
+
+def test_r4a_r4b_ordinary_query_plans_stay_indexed_without_body_hydration(tmp_path, monkeypatch):
+    with storage.MemoryStore(tmp_path / "memory.sqlite3") as store:
+        for i in range(40):
+            store.create_node(
+                level="trace",
+                content="x" * 16384,
+                context={"scope": "project:edges", "extra": f"item-{i}"},
+                provenance={"blob": "p" * 8192},
+            )
+        peer = store.create_node(
+            level="trace",
+            content="y" * 16384,
+            context={"scope": "project:edges", "commit": "abc1234ff", "files": ["src/shared.py"]},
+            provenance={"blob": "q" * 8192},
+        )
+        note = store.append_trace(
+            "Source",
+            {"scope": "project:edges", "commit": "abc1234ff", "files": ["src/shared.py"]},
+        )
+
+        r4a_plan = [
+            row[3] for row in store.connection.execute(
+                f"""
+                EXPLAIN QUERY PLAN
+                SELECT id, decayed, {ed._COMMIT_PROJECTION_SQL} AS context_fields
+                FROM nodes
+                WHERE substr(lower(trim(json_extract(context, '$.commit'))), 1, 7) = ?
+                  AND json_extract(context, '$.commit') IS NOT NULL
+                  AND decayed = 0 AND id != ? AND instr(context, '\\u0000') = 0
+                UNION ALL
+                SELECT id, decayed, {ed._COMMIT_PROJECTION_SQL} AS context_fields
+                FROM nodes
+                WHERE instr(context, '\\u0000') > 0 AND decayed = 0 AND id != ?
+                  AND ({ed._EXACT_COMMIT_SQL}) IS NOT NULL
+                  AND substr(lower(trim({ed._EXACT_COMMIT_SQL})), 1, 7) = ?
+                LIMIT ?
+                """,
+                ("abc1234", note.id, note.id, "abc1234", ed.MAX_COMMIT_GROUP),
+            ).fetchall()
+        ]
+        assert any("idx_nodes_commit_prefix" in step for step in r4a_plan), r4a_plan
+        assert any("idx_nodes_context_nul" in step for step in r4a_plan), r4a_plan
+        assert not any(step == "SCAN nodes" for step in r4a_plan), r4a_plan
+
+        store.connection.create_function("_lm_file_citation_admit", 3, lambda *_a: True)
+        try:
+            r4b_plan = [
+                row[3] for row in store.connection.execute(
+                    f"""
+                    EXPLAIN QUERY PLAN
+                    SELECT n.id, n.decayed, entry.value, n.scope,
+                           {ed._FILE_OWNER_PROJECTION_SQL} AS owner_fields,
+                           {ed._FILE_REJECTED_PROJECTION_SQL} AS is_rejected_alternative
+                    FROM nodes AS n, json_each(n.context, '$.files') AS entry
+                    WHERE json_extract(n.context, '$.files') IS NOT NULL
+                      AND n.decayed = 0 AND instr(n.context, '\\u0000') = 0
+                      AND json_type(n.context, '$.files') = 'array'
+                      AND entry.type = 'text'
+                      AND _lm_file_citation_admit(entry.value, n.scope, {ed._FILE_OWNER_PROJECTION_SQL})
+                    UNION ALL
+                    SELECT n.id, n.decayed, entry.value, n.scope,
+                           {ed._FILE_OWNER_PROJECTION_SQL} AS owner_fields,
+                           {ed._FILE_REJECTED_PROJECTION_SQL} AS is_rejected_alternative
+                    FROM nodes AS n,
+                         json_each(
+                             (SELECT CASE WHEN f.type = 'array' THEN f.value END
+                              FROM json_each(n.context) AS f
+                              WHERE f.key = 'files' LIMIT 1)
+                         ) AS entry
+                    WHERE instr(n.context, '\\u0000') > 0 AND n.decayed = 0
+                      AND json_type(n.context) = 'object'
+                      AND entry.type = 'text'
+                      AND _lm_file_citation_admit(entry.value, n.scope, {ed._FILE_OWNER_PROJECTION_SQL})
+                    LIMIT ?
+                    """,
+                    (ed.MAX_FILE_FANOUT + 1,),
+                ).fetchall()
+            ]
+        finally:
+            store.connection.create_function("_lm_file_citation_admit", 3, None)
+        assert any("idx_nodes_files_present" in step for step in r4b_plan), r4b_plan
+        assert any("idx_nodes_context_nul" in step for step in r4b_plan), r4b_plan
+        assert not any(step == "SCAN n" for step in r4b_plan), r4b_plan
+
+        def unexpected(_row):
+            pytest.fail("ordinary derivation hydrated a full Node")
+
+        monkeypatch.setattr(storage, "_node_from_row", unexpected)
+        edges = ed.derive_edges_for_new_trace(store, note)
+        assert len(edges) == 2
+        assert {edges[0].source_id, edges[0].target_id} == {peer.id, note.id}

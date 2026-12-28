@@ -5,6 +5,10 @@ import posixpath
 from typing import Any
 
 
+FILE_OWNER_CONTEXT_KEYS: tuple[str, ...] = ("repo", "worktree", "project")
+FILE_EVIDENCE_CONTEXT_KEYS: tuple[str, ...] = (*FILE_OWNER_CONTEXT_KEYS, "files")
+
+
 def _path(value: Any) -> str | None:
     if not isinstance(value, str) or not value.strip() or "\0" in value:
         return None
@@ -74,6 +78,10 @@ def citations_for_owner(owner: str | None, files: Any) -> Iterator[tuple[str, st
                 yield key, name
 
 
+def file_owner_for_context(scope: str, context: Mapping[str, Any]) -> str | None:
+    return file_owner(scope, context.get("repo"), context.get("worktree"), context.get("project"))
+
+
 def file_citations(scope: str, context: Mapping[str, Any]) -> Iterator[tuple[str, str]]:
-    owner = file_owner(scope, context.get("repo"), context.get("worktree"), context.get("project"))
+    owner = file_owner_for_context(scope, context)
     return citations_for_owner(owner, context.get("files"))
