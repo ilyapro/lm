@@ -50,7 +50,9 @@ arrived.
 
 from __future__ import annotations
 
+from collections import defaultdict, deque
 from collections.abc import Iterable
+from contextlib import closing
 from dataclasses import dataclass
 import math
 import os
@@ -178,6 +180,123 @@ def hub_counts(
     return _hub_counts(conn, min_queries=min_queries, before=before, hubs_only=False)
 
 
+@dataclass(slots=True)
+class _Evidence:
+    first: str
+    marks: int = 0
+    anchors: int = 0
+    queries: int = 0
+
+
+def _grouped_marks(conn: sqlite3.Connection, before: str | None) -> deque[tuple[Any, ...]]:
+    # Finish the statement before observing events and anchors: a WAL reader
+    # must not keep the grouped statement's snapshot alive across those reads.
+    strings: dict[str, str] = {}
+
+    def share(value: Any) -> Any:
+        return strings.setdefault(value, value) if type(value) is str else value
+
+    clause, params = _before_clause("m.marked_at", before)
+    with closing(conn.execute(
+        f"""
+        SELECT m.node_id, m.recall_event_id, MIN(m.marked_at), COUNT(*)
+        FROM {_MARKS} m
+        WHERE m.accepted = 1 AND m.mark = 'irrelevant'{clause}
+        GROUP BY m.node_id, m.recall_event_id
+        """,
+        params,
+    )) as cursor:
+        return deque(
+            (share(node), share(event), share(stamp), count)
+            for node, event, stamp, count in cursor
+        )
+
+
+def _event_metadata(
+    conn: sqlite3.Connection, event_ids: Iterable[Any], var_limit: int,
+) -> dict[str, tuple[Any, str | None]]:
+    # Bind the original SQLite values and share the grouped rows' text IDs.
+    ids = {eid: eid for eid in event_ids}
+    scan = len(ids) > 256
+    strings: dict[str, str] = {}
+    share = strings.setdefault
+    metadata = {}
+
+    def read(sql: str, params: tuple[Any, ...] = ()) -> None:
+        with closing(conn.execute(sql, params)) as cursor:
+            for eid, query, scope in cursor:
+                if (scan and eid not in ids) or query is None:
+                    continue
+                key = ids.get(eid, eid) if type(eid) is str else str(eid)
+                if type(query) is str:
+                    query = share(query, query)
+                if scope is not None:
+                    scope = share(scope, scope) if type(scope) is str else str(scope)
+                metadata[key] = (query, scope)
+
+    select = f"SELECT id, query, scope FROM {_EVENTS}"
+    if scan:
+        read(select)
+    else:
+        keys = tuple(ids)
+        for offset in range(0, len(keys), var_limit):
+            batch = keys[offset : offset + var_limit]
+            placeholders = ",".join("?" for _ in batch)
+            read(f"{select} WHERE id IN ({placeholders})", batch)
+    return metadata
+
+
+def _irrelevant_evidence(
+    conn: sqlite3.Connection, present: set[str], rows: deque[tuple[Any, ...]], var_limit: int,
+) -> dict[str, _Evidence]:
+    """Resolve events in grouped read order and retain only per-node totals."""
+    metadata: dict[str, tuple[Any, str | None]] = {}
+    exact: dict[str, set[str]] = defaultdict(set)
+    if _EVENTS in present:
+        metadata = _event_metadata(conn, (row[1] for row in rows), var_limit)
+        if _ANCHORS in present:
+            with closing(conn.execute(f"SELECT scope, fingerprint FROM {_ANCHORS}")) as cursor:
+                for scope, fingerprint in cursor:
+                    exact[str(scope)].add(str(fingerprint))
+
+    identities: dict[str, tuple[str, str]] = {}
+    questions: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    evidence: dict[str, _Evidence] = {}
+    while rows:
+        node, event, marked_at, count = rows.popleft()
+        node_id = str(node)
+        event_id = str(event)
+        if event_id not in identities:
+            meta = metadata.pop(event_id, None)
+            if meta is None:
+                raw = anchor = f"event:{event_id}"
+            else:
+                query, scope = meta
+                scope = normalize_scope(scope or "global")
+                raw = f"query:{scope}\n{' '.join(str(query).split())}"
+                fp = recall_fingerprint(query, scope)
+                anchor = f"anchor:{scope}\n{fp}" if fp in exact.get(scope, ()) else raw
+            identities[event_id] = (raw, anchor)
+        questions[node_id].append(identities[event_id])
+        marks = int(count)
+        stamp = str(marked_at)
+        item = evidence.get(node_id)
+        if item is None:
+            evidence[node_id] = _Evidence(stamp, marks)
+        else:
+            item.marks += marks
+            if stamp < item.first:
+                item.first = stamp
+
+    # Distinct sets need only span one node, including nonadjacent legacy
+    # values that share a node ID after string conversion.
+    for node_id, pairs in questions.items():
+        item = evidence[node_id]
+        item.queries = len({raw for raw, _ in pairs})
+        item.anchors = len({anchor for _, anchor in pairs})
+    return evidence
+
+
 def _hub_counts(
     conn: sqlite3.Connection,
     *,
@@ -191,124 +310,16 @@ def _hub_counts(
     if _MARKS not in present:
         return []
 
-    strings: dict[str, str] = {}
-    intern = strings.setdefault
-
-    def shared_rows(cursor: sqlite3.Cursor) -> list[tuple[Any, ...]]:
-        # Share raw text only within this read; finish the statement before
-        # observing anchors so a WAL reader does not retain its older snapshot.
-        try:
-            return [
-                tuple(intern(value, value) if type(value) is str else value
-                      for value in row)
-                for row in cursor
-            ]
-        finally:
-            cursor.close()
-
-    clause, params = _before_clause("m.marked_at", before)
-    rows = shared_rows(conn.execute(
-        f"""
-        SELECT m.node_id, m.recall_event_id, MIN(m.marked_at), COUNT(*)
-        FROM {_MARKS} m
-        WHERE m.accepted = 1 AND m.mark = 'irrelevant'{clause}
-        GROUP BY m.node_id, m.recall_event_id
-        """,
-        params,
-    ))
+    rows = _grouped_marks(conn, before)
     if not rows:
         return []
 
     var_limit = _variable_limit(conn)
-    event_meta: dict[str, tuple[Any, str | None]] = {}
-    if _EVENTS in present:
-        raw_event_ids = list(dict.fromkeys(event_id for _, event_id, _, _ in rows))
-        if len(raw_event_ids) <= 256:
-            for offset in range(0, len(raw_event_ids), var_limit):
-                batch = raw_event_ids[offset : offset + var_limit]
-                placeholders = ",".join("?" for _ in batch)
-                cur = conn.execute(
-                    f"SELECT id, query, scope FROM {_EVENTS} WHERE id IN ({placeholders})",
-                    batch,
-                )
-                try:
-                    for eid, query, scope in cur:
-                        if query is not None:
-                            s_eid = intern(eid, eid) if type(eid) is str else str(eid)
-                            s_query = intern(query, query) if type(query) is str else query
-                            s_scope = (
-                                None
-                                if scope is None
-                                else (intern(scope, scope) if type(scope) is str else str(scope))
-                            )
-                            event_meta[s_eid] = (s_query, s_scope)
-                finally:
-                    cur.close()
-        else:
-            raw_event_set = set(raw_event_ids)
-            cur = conn.execute(f"SELECT id, query, scope FROM {_EVENTS}")
-            try:
-                for eid, query, scope in cur:
-                    if eid in raw_event_set and query is not None:
-                        s_eid = intern(eid, eid) if type(eid) is str else str(eid)
-                        s_query = intern(query, query) if type(query) is str else query
-                        s_scope = (
-                            None
-                            if scope is None
-                            else (intern(scope, scope) if type(scope) is str else str(scope))
-                        )
-                        event_meta[s_eid] = (s_query, s_scope)
-            finally:
-                cur.close()
-
-    exact_anchors: set[tuple[str, str]] = set()
-    if _ANCHORS in present and _EVENTS in present:
-        cur = conn.execute(f"SELECT scope, fingerprint FROM {_ANCHORS}")
-        try:
-            for scope, fingerprint in cur:
-                s_scope = intern(scope, scope) if type(scope) is str else str(scope)
-                exact_anchors.add((s_scope, str(fingerprint)))
-        finally:
-            cur.close()
-
-    anchor_by_event: dict[str, tuple[str, str | None]] = {}
-    anchors: dict[str, set[str]] = {}
-    queries: dict[str, set[str]] = {}
-    marks: dict[str, int] = {}
-    first: dict[str, str] = {}
-    for node_id, event_id, marked_at, count in rows:
-        node_id = str(node_id)
-        event_id = str(event_id)
-        cached = anchor_by_event.get(event_id)
-        if cached is not None:
-            raw_key, exact = cached
-        else:
-            ev = event_meta.get(event_id)
-            if ev is None:
-                raw_key, exact = f"event:{event_id}", None
-            else:
-                query, scope = ev
-                anchor_scope = normalize_scope(scope or "global")
-                raw_key = f"query:{anchor_scope}\n{' '.join(str(query).split())}"
-                fp = recall_fingerprint(query, anchor_scope)
-                exact = (
-                    f"anchor:{anchor_scope}\n{fp}"
-                    if (anchor_scope, fp) in exact_anchors
-                    else None
-                )
-            anchor_by_event[event_id] = (raw_key, exact)
-        anchor_key = exact or raw_key
-        anchors.setdefault(node_id, set()).add(anchor_key)
-        queries.setdefault(node_id, set()).add(raw_key)
-        marks[node_id] = marks.get(node_id, 0) + int(count)
-        stamp = str(marked_at)
-        if node_id not in first or stamp < first[node_id]:
-            first[node_id] = stamp
-
+    evidence = _irrelevant_evidence(conn, present, rows, var_limit)
     threshold = max(1, int(min_queries))
     used: dict[str, int] = {}
     if hubs_only:
-        candidates = [nid for nid, aset in anchors.items() if len(aset) >= threshold]
+        candidates = [nid for nid, item in evidence.items() if item.anchors >= threshold]
         if candidates:
             if _USED_MARKS_INDEX in indexes:
                 u_clause, u_params = _before_clause("m.marked_at", before)
@@ -353,9 +364,7 @@ def _hub_counts(
     pair_step = min(400, max(1, (var_limit - len(c_params)) // 2))
     if hubs_only:
         credit_candidates = [
-            (nid, first[nid])
-            for nid in anchors
-            if len(anchors[nid]) >= threshold and not used.get(nid)
+            (nid, evidence[nid].first) for nid in candidates if not used.get(nid)
         ]
         for table, predicate, index_name in _LIFTING_CREDITS:
             if table not in present or not credit_candidates:
@@ -398,7 +407,7 @@ def _hub_counts(
                     pair for pair in credit_candidates if not credits.get(pair[0])
                 ]
     else:
-        all_pairs = list(first.items())
+        all_pairs = [(nid, item.first) for nid, item in evidence.items()]
         for table, predicate, index_name in _LIFTING_CREDITS:
             if table not in present:
                 continue
@@ -426,14 +435,14 @@ def _hub_counts(
                     c_params,
                 ):
                     s_nid = str(nid)
-                    first_at = first.get(s_nid)
-                    if first_at is not None and str(credited_at) >= first_at:
+                    item = evidence.get(s_nid)
+                    if item is not None and str(credited_at) >= item.first:
                         credits[s_nid] = credits.get(s_nid, 0) + 1
 
     result = []
-    for node_id in anchors:
+    for node_id, item in evidence.items():
         hub = (
-            len(anchors[node_id]) >= threshold
+            item.anchors >= threshold
             and not used.get(node_id)
             and not credits.get(node_id)
         )
@@ -441,10 +450,10 @@ def _hub_counts(
             continue
         result.append(HubCount(
             node_id=node_id,
-            distinct_anchors=len(anchors[node_id]),
-            distinct_queries=len(queries[node_id]),
-            irrelevant_marks=marks[node_id],
-            first_irrelevant_at=first[node_id],
+            distinct_anchors=item.anchors,
+            distinct_queries=item.queries,
+            irrelevant_marks=item.marks,
+            first_irrelevant_at=item.first,
             used_marks=used.get(node_id, 0),
             credits_after_first=credits.get(node_id, 0),
             hub=hub,
