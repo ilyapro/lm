@@ -588,11 +588,7 @@ def _relevant_excerpt(
     heading, records = evidence_spans(content)
     for record, (prefix, start, end) in enumerate(records):
         for left, right, paragraph in passage_spans(content[start:end]):
-            passage = content[start + left:start + right]
-            # In a compact excerpt only real labels should start a list line.
-            if prefix:
-                passage = passage.replace("\n- ", "\n> - ")
-            units.append((prefix, passage, record))
+            units.append((prefix, content[start + left:start + right], record))
             spans.append((start + left, start + right))
             paragraphs.append((record, paragraph))
     if not units:
@@ -665,7 +661,11 @@ def _relevant_excerpt(
                     prefix = gaps[index]
                 else:
                     parts.append("\n")
-            parts.extend((prefix, passage))
+            # Quote embedded list lines even when adjoining passages are joined.
+            if heading:
+                parts.append((prefix + passage).replace("\n- ", "\n> - "))
+            else:
+                parts.extend((prefix, passage))
             previous = index
         # Keep the omission marker last, including when the excerpt is complete.
         notice = ""
