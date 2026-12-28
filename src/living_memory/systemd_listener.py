@@ -1,15 +1,17 @@
-"""Optional systemd file-descriptor store handoff for HTTP listening sockets.
+"""Optional systemd file-descriptor store handoff for a loopback HTTP listener.
 
 When a systemd service configures ``FileDescriptorStoreMax >= 1`` (with
-``FileDescriptorStorePreserve=restart`` and ``NotifyAccess=main``), systemd
-retains the bound TCP listening socket across ``systemctl restart`` and passes
-it back to the replacement process via ``LISTEN_PID`` / ``LISTEN_FDS`` /
+``FileDescriptorStorePreserve=restart`` and ``NotifyAccess=main``) and LM is
+configured on a fixed numeric loopback address (e.g. ``127.0.0.1:8765`` or
+``[::1]:8765``), systemd keeps that single TCP listening socket open across
+``systemctl restart`` and passes it back via ``LISTEN_PID`` / ``LISTEN_FDS`` /
 ``LISTEN_FDNAMES``.
 
-This keeps the kernel TCP accept queue open while the old server exits and the
-new server imports and initializes, without adding a proxy, watcher, second
-server, or on-demand socket activation after ``systemctl stop``. Outside
-systemd (or when ``FileDescriptorStoreMax=0``), this module is a no-op.
+The listener is handed to FastMCP's ordinary ``mcp.run(...)`` through
+``uvicorn_config["fd"]`` without monkeypatching ``uvicorn.Server`` or calling
+private uvicorn methods. Outside systemd, when ``FileDescriptorStoreMax=0``,
+or for any non-numeric / non-loopback / ephemeral-port configuration, startup
+stays completely unchanged.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from __future__ import annotations
 import array
 from collections.abc import Iterator, Mapping, MutableMapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 import ipaddress
 import logging
 import os
@@ -28,11 +31,20 @@ logger = logging.getLogger(__name__)
 
 LISTENER_FD_NAME = "lm-http-listener"
 SD_LISTEN_FDS_START = 3
+_DEFAULT_BACKLOG = 2048
 
 _ACTIVE_NOTIFY_SOCKET: str | None = None
 _ACTIVE_FD_NAME: str = LISTENER_FD_NAME
 
-Endpoint = tuple[int, str, int, int]
+LoopbackEndpoint = tuple[int, str, int]
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedSystemdListener:
+    """Optional fd + ASGI middleware additions for ``mcp.run(**run_kwargs)``."""
+
+    fd: int | None = None
+    middleware: tuple[Any, ...] = ()
 
 
 def _supports_fd_passing() -> bool:
@@ -75,6 +87,32 @@ def fdstore_capacity(env: Mapping[str, str] | None = None) -> int:
     return value if value >= 1 else 0
 
 
+def parse_fixed_loopback_endpoint(host: str, port: int) -> LoopbackEndpoint | None:
+    """Parse a single fixed numeric loopback ``(family, ip, port)`` or return None.
+
+    Only explicit numeric IPv4/IPv6 loopback literals (such as ``127.0.0.1`` or
+    ``::1``) with a fixed port ``1..65535`` qualify. Hostnames, wildcards,
+    non-loopback addresses, and ephemeral port ``0`` return ``None`` so they
+    keep the ordinary startup path.
+    """
+
+    if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+        return None
+    raw_host = (host or "").strip()
+    if not raw_host or "%" in raw_host:
+        return None
+    if raw_host.startswith("[") and raw_host.endswith("]"):
+        raw_host = raw_host[1:-1]
+    try:
+        addr = ipaddress.ip_address(raw_host)
+    except ValueError:
+        return None
+    if not addr.is_loopback:
+        return None
+    family = socket.AF_INET6 if addr.version == 6 else socket.AF_INET
+    return (family, addr.compressed, port)
+
+
 def _sd_notify(
     payload: bytes,
     *,
@@ -107,18 +145,16 @@ def _sd_notify(
         sock.close()
 
 
-def store_listener_fds(
-    fds: Sequence[int],
+def store_listener_fd(
+    fd: int,
     *,
     notify_address: str,
     fd_name: str = LISTENER_FD_NAME,
 ) -> bool:
-    """Store bound listening socket fd(s) in systemd's file descriptor store."""
+    """Store one bound listening socket fd in systemd's file descriptor store."""
 
-    if not fds:
-        return False
     payload = f"FDSTORE=1\nFDNAME={fd_name}\n".encode("ascii")
-    return _sd_notify(payload, notify_address=notify_address, fds=fds)
+    return _sd_notify(payload, notify_address=notify_address, fds=(fd,))
 
 
 def remove_stored_listener_fds(
@@ -133,7 +169,7 @@ def remove_stored_listener_fds(
 
 
 def clear_stored_listeners_for_exec() -> bool:
-    """Drop stored listener fd(s) before an in-process ``os.execv`` restart.
+    """Drop stored listener fd before an in-process ``os.execv`` restart.
 
     ``os.execv`` replaces the current process without a systemd restart cycle,
     so systemd would not re-pass ``LISTEN_FDS`` while still holding the port.
@@ -150,35 +186,6 @@ def clear_stored_listeners_for_exec() -> bool:
     )
 
 
-def _canonical_endpoint(family: int, sockaddr: tuple[Any, ...]) -> Endpoint:
-    raw_host = str(sockaddr[0]).split("%", 1)[0]
-    ip = ipaddress.ip_address(raw_host).compressed
-    port = int(sockaddr[1])
-    scope_id = int(sockaddr[3]) if family == socket.AF_INET6 and len(sockaddr) >= 4 else 0
-    return (family, ip, port, scope_id)
-
-
-def _expected_endpoints(host: str, port: int) -> set[Endpoint]:
-    """Resolve the exact TCP listen endpoints expected for ``(host, port)``."""
-
-    if port <= 0:
-        return set()
-    target_host = host or None
-    infos = socket.getaddrinfo(
-        target_host,
-        port,
-        socket.AF_UNSPEC,
-        socket.SOCK_STREAM,
-        0,
-        socket.AI_PASSIVE,
-    )
-    endpoints: set[Endpoint] = set()
-    for family, _socktype, _proto, _canon, sockaddr in infos:
-        if family in (socket.AF_INET, socket.AF_INET6):
-            endpoints.add(_canonical_endpoint(family, sockaddr))
-    return endpoints
-
-
 def _close_fd_quietly(fd: int) -> None:
     try:
         os.close(fd)
@@ -186,15 +193,18 @@ def _close_fd_quietly(fd: int) -> None:
         pass
 
 
-def _close_sockets_quietly(sockets: Sequence[socket.socket]) -> None:
-    for sock in sockets:
-        try:
-            sock.close()
-        except OSError:
-            pass
+def _close_socket_quietly(sock: socket.socket | None) -> None:
+    if sock is None:
+        return
+    try:
+        sock.close()
+    except OSError:
+        pass
 
 
-def _validate_listening_fd(fd: int) -> tuple[socket.socket | None, Endpoint | None, str | None]:
+def _validate_listening_fd(
+    fd: int,
+) -> tuple[socket.socket | None, LoopbackEndpoint | None, str | None]:
     """Validate that ``fd`` is a bound, listening IPv4/IPv6 TCP socket.
 
     Always takes ownership of ``fd``: returns an open ``socket.socket`` on
@@ -228,7 +238,14 @@ def _validate_listening_fd(fd: int) -> tuple[socket.socket | None, Endpoint | No
             v6only = sock.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY)
             if v6only != 1:
                 raise ValueError("IPv6 socket is not IPV6_V6ONLY")
-        endpoint = _canonical_endpoint(sock.family, sock.getsockname())
+        sockname = sock.getsockname()
+        ip_str = str(sockname[0]).split("%", 1)[0]
+        addr = ipaddress.ip_address(ip_str)
+        if not addr.is_loopback:
+            raise ValueError(f"bound address {addr.compressed} is not loopback")
+        if sock.family == socket.AF_INET6 and len(sockname) >= 4 and int(sockname[3]) != 0:
+            raise ValueError(f"unexpected IPv6 scope id {sockname[3]}")
+        endpoint: LoopbackEndpoint = (sock.family, addr.compressed, int(sockname[1]))
     except (OSError, ValueError) as exc:
         sock.close()
         return None, None, str(exc)
@@ -236,7 +253,26 @@ def _validate_listening_fd(fd: int) -> tuple[socket.socket | None, Endpoint | No
     return sock, endpoint, None
 
 
-def claim_inherited_listeners(
+def _bind_loopback_listener(endpoint: LoopbackEndpoint) -> socket.socket:
+    """Create, bind, and listen on one fixed numeric loopback endpoint."""
+
+    family, ip_str, port = endpoint
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        os.set_inheritable(sock.fileno(), False)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if family == socket.AF_INET6 and hasattr(socket, "IPV6_V6ONLY"):
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        sock.bind((ip_str, port))
+        sock.listen(_DEFAULT_BACKLOG)
+        sock.setblocking(False)
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
+def claim_inherited_listener(
     host: str,
     port: int,
     *,
@@ -244,31 +280,31 @@ def claim_inherited_listeners(
     pid: int | None = None,
     fd_name: str = LISTENER_FD_NAME,
     fd_start: int = SD_LISTEN_FDS_START,
-) -> list[socket.socket]:
-    """Claim and verify systemd-passed listening socket(s) matching ``(host, port)``.
+) -> socket.socket | None:
+    """Claim and verify a single systemd-passed loopback listening socket.
 
     Verifies PID ownership (``LISTEN_PID == current pid``), fd name
-    (``LISTEN_FDNAMES == fd_name``), socket type/family/listening state, and
-    exact bound address+port match against ``(host, port)``. Mismatched or
-    invalid sockets for ``fd_name`` are closed and evicted via
-    ``FDSTOREREMOVE=1`` so the server falls back to binding fresh.
+    (``LISTEN_FDNAMES == fd_name``), socket type/family/listening state,
+    ``IPV6_V6ONLY`` on IPv6, and exact fixed numeric loopback ``(host, port)``
+    match. Stale or invalid fds named ``fd_name`` are closed and evicted via
+    ``FDSTOREREMOVE=1``.
     """
 
     if not _supports_fd_passing():
-        return []
+        return None
 
     target_env = os.environ if env is None else env
     expected_pid = os.getpid() if pid is None else pid
 
     raw_pid = (target_env.get("LISTEN_PID") or "").strip()
     if not raw_pid:
-        return []
+        return None
     try:
         listen_pid = int(raw_pid)
     except ValueError:
-        return []
+        return None
     if listen_pid != expected_pid:
-        return []
+        return None
 
     # Ownership matches this process: consume LISTEN_* so child processes
     # never mistake them for their own inherited descriptors.
@@ -279,9 +315,9 @@ def claim_inherited_listeners(
     try:
         listen_fds = int(raw_fds)
     except ValueError:
-        return []
+        return None
     if listen_fds <= 0 or not raw_names:
-        return []
+        return None
 
     names = raw_names.split(":")
     if len(names) != listen_fds:
@@ -290,7 +326,7 @@ def claim_inherited_listeners(
             listen_fds,
             len(names),
         )
-        return []
+        return None
 
     matching_fds = [
         fd_start + idx
@@ -298,7 +334,7 @@ def claim_inherited_listeners(
         if name == fd_name
     ]
     if not matching_fds:
-        return []
+        return None
 
     for fd in matching_fds:
         try:
@@ -308,59 +344,77 @@ def claim_inherited_listeners(
 
     notify_address = _notify_socket_address(target_env)
 
-    def _reject(reason: str, opened: Sequence[socket.socket], remaining_fds: Sequence[int]) -> list[socket.socket]:
-        _close_sockets_quietly(opened)
-        for rem_fd in remaining_fds:
-            _close_fd_quietly(rem_fd)
+    def _reject(reason: str, fds_to_close: Sequence[int], sock_to_close: socket.socket | None = None) -> None:
+        _close_socket_quietly(sock_to_close)
+        for close_fd in fds_to_close:
+            _close_fd_quietly(close_fd)
         if notify_address is not None:
             remove_stored_listener_fds(notify_address=notify_address, fd_name=fd_name)
-        logger.warning(
-            "rejected systemd fdstore listener(s) (%s); binding fresh",
-            reason,
+        logger.warning("rejected systemd fdstore listener (%s); binding fresh", reason)
+
+    expected = parse_fixed_loopback_endpoint(host, port)
+    if expected is None:
+        _reject(
+            f"configured {host}:{port} is not a fixed numeric loopback endpoint",
+            matching_fds,
         )
-        return []
+        return None
 
-    try:
-        expected = _expected_endpoints(host, port)
-    except OSError as exc:
-        return _reject(f"could not resolve configured host/port ({exc})", (), matching_fds)
-    if not expected:
-        return _reject("configured port does not support fixed fdstore matching", (), matching_fds)
+    if len(matching_fds) != 1:
+        _reject(
+            f"expected 1 fd named {fd_name}, got {len(matching_fds)}",
+            matching_fds,
+        )
+        return None
 
-    claimed: list[socket.socket] = []
-    seen_endpoints: set[Endpoint] = set()
-    for idx, fd in enumerate(matching_fds):
-        sock, endpoint, err = _validate_listening_fd(fd)
-        if sock is None or endpoint is None:
-            return _reject(err or "invalid socket", claimed, matching_fds[idx + 1 :])
-        if endpoint in seen_endpoints:
-            claimed.append(sock)
-            return _reject(f"duplicate endpoint {endpoint}", claimed, matching_fds[idx + 1 :])
-        if endpoint not in expected:
-            claimed.append(sock)
-            return _reject(
-                f"bound endpoint {endpoint[1]}:{endpoint[2]} does not match configured {host}:{port}",
-                claimed,
-                matching_fds[idx + 1 :],
-            )
-        seen_endpoints.add(endpoint)
-        claimed.append(sock)
+    sock, endpoint, err = _validate_listening_fd(matching_fds[0])
+    if sock is None or endpoint is None:
+        _reject(err or "invalid socket", ())
+        return None
 
-    if seen_endpoints != expected:
-        return _reject(
-            f"inherited {len(seen_endpoints)} endpoint(s), expected {len(expected)} for {host}:{port}",
-            claimed,
+    if endpoint != expected:
+        _reject(
+            f"bound {endpoint[1]}:{endpoint[2]} does not match configured {expected[1]}:{expected[2]}",
             (),
+            sock,
         )
+        return None
 
-    for sock in claimed:
-        sock.setblocking(False)
+    sock.setblocking(False)
     logger.info(
-        "Adopted %d HTTP listening socket(s) from systemd fdstore (%s)",
-        len(claimed),
+        "Adopted HTTP listening socket %s:%d from systemd fdstore (%s)",
+        endpoint[1],
+        endpoint[2],
         fd_name,
     )
-    return claimed
+    return sock
+
+
+class _FDStoreOnLifespanStartup:
+    """Pure ASGI middleware that stores the bound listener fd on startup complete.
+
+    Runs only after ``uvicorn.Config.load()`` (including TLS cert/key loading)
+    and ASGI application lifespan startup succeed, so startup errors never
+    deposit an unusable descriptor in systemd's fdstore.
+    """
+
+    def __init__(self, app: Any, *, on_startup_complete: Any) -> None:
+        self.app = app
+        self._on_startup_complete = on_startup_complete
+        self._done = False
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") != "lifespan" or self._done:
+            await self.app(scope, receive, send)
+            return
+
+        async def wrapped_send(message: dict[str, Any]) -> None:
+            if not self._done and message.get("type") == "lifespan.startup.complete":
+                self._done = True
+                self._on_startup_complete()
+            await send(message)
+
+        await self.app(scope, receive, wrapped_send)
 
 
 @contextmanager
@@ -370,89 +424,81 @@ def systemd_http_listener(
     port: int,
     env: MutableMapping[str, str] | None = None,
     fd_name: str = LISTENER_FD_NAME,
-) -> Iterator[None]:
-    """Bridge FastMCP's uvicorn startup with systemd's file-descriptor store.
+) -> Iterator[PreparedSystemdListener]:
+    """Prepare an optional systemd-managed loopback listening fd for ``mcp.run``.
 
-    - Outside systemd (or when ``FileDescriptorStoreMax=0``), yields immediately
-      without importing or modifying ``uvicorn``.
-    - On cold start under systemd with ``$FDSTORE >= 1``, lets uvicorn bind and
-      complete startup (including TLS and ASGI lifespan), then stores the bound
-      listening socket(s) via ``FDSTORE=1``.
-    - On restart with verified inherited socket(s), hands them directly to
-      ``uvicorn.Server.serve(sockets=...)`` and emits uvicorn's normal startup
-      log line without duplicating the fdstore entry.
+    Yields ``PreparedSystemdListener(fd=None, middleware=())`` when systemd
+    FDSTORE is inactive or the target is not a fixed numeric loopback address.
+    Otherwise yields ``fd`` for ``uvicorn_config["fd"]`` and, on cold start,
+    one ASGI lifespan middleware that sends ``FDSTORE=1`` once startup completes.
     """
 
     global _ACTIVE_NOTIFY_SOCKET, _ACTIVE_FD_NAME
 
     if not _supports_fd_passing():
-        yield
+        yield PreparedSystemdListener()
         return
 
     target_env = os.environ if env is None else env
-    inherited = claim_inherited_listeners(host, port, env=target_env, fd_name=fd_name)
+    inherited = claim_inherited_listener(host, port, env=target_env, fd_name=fd_name)
     notify_address = _notify_socket_address(target_env)
-    capacity = fdstore_capacity(target_env) if port > 0 else 0
 
-    if not inherited and capacity < 1:
-        yield
+    if inherited is not None:
+        if notify_address is not None:
+            _ACTIVE_NOTIFY_SOCKET = notify_address
+            _ACTIVE_FD_NAME = fd_name
+        try:
+            yield PreparedSystemdListener(fd=inherited.fileno())
+        finally:
+            _ACTIVE_NOTIFY_SOCKET = None
+            _close_socket_quietly(inherited)
         return
 
-    import uvicorn
+    endpoint = parse_fixed_loopback_endpoint(host, port)
+    capacity = fdstore_capacity(target_env)
+    if endpoint is None or capacity < 1 or notify_address is None:
+        yield PreparedSystemdListener()
+        return
 
-    base_server_cls = uvicorn.Server
-    if inherited and notify_address is not None:
-        _ACTIVE_NOTIFY_SOCKET = notify_address
-        _ACTIVE_FD_NAME = fd_name
-
-    class _SystemdFDStoreUvicornServer(base_server_cls):  # type: ignore[valid-type, misc]
-        async def serve(self, sockets: list[socket.socket] | None = None) -> None:
-            if sockets is None and inherited:
-                sockets = list(inherited)
-            await super().serve(sockets=sockets)
-
-        async def startup(self, sockets: list[socket.socket] | None = None) -> None:
-            global _ACTIVE_NOTIFY_SOCKET, _ACTIVE_FD_NAME
-            await super().startup(sockets=sockets)
-            if not getattr(self, "started", False):
-                return
-            if inherited and sockets is not None:
-                log_started = getattr(self, "_log_started_message", None)
-                if callable(log_started):
-                    log_started(sockets)
-            elif not inherited and notify_address is not None and capacity >= 1:
-                fds: list[int] = []
-                for srv in getattr(self, "servers", ()):
-                    for sock in getattr(srv, "sockets", None) or ():
-                        fd = sock.fileno()
-                        if isinstance(fd, int) and fd >= 0:
-                            fds.append(fd)
-                if not fds:
-                    return
-                if len(fds) > capacity:
-                    logger.warning(
-                        "Skipping systemd fdstore: %d listening socket(s) exceed FDSTORE=%d",
-                        len(fds),
-                        capacity,
-                    )
-                    return
-                if store_listener_fds(
-                    fds,
-                    notify_address=notify_address,
-                    fd_name=fd_name,
-                ):
-                    _ACTIVE_NOTIFY_SOCKET = notify_address
-                    _ACTIVE_FD_NAME = fd_name
-                    logger.info(
-                        "Stored %d HTTP listening socket(s) in systemd fdstore (%s)",
-                        len(fds),
-                        fd_name,
-                    )
-
-    uvicorn.Server = _SystemdFDStoreUvicornServer  # type: ignore[misc]
     try:
-        yield
+        from starlette.middleware import Middleware
+    except ImportError:
+        yield PreparedSystemdListener()
+        return
+
+    listener = _bind_loopback_listener(endpoint)
+    stored_in_this_run = False
+
+    def _store_once() -> None:
+        nonlocal stored_in_this_run
+        global _ACTIVE_NOTIFY_SOCKET, _ACTIVE_FD_NAME
+        if store_listener_fd(
+            listener.fileno(),
+            notify_address=notify_address,
+            fd_name=fd_name,
+        ):
+            stored_in_this_run = True
+            _ACTIVE_NOTIFY_SOCKET = notify_address
+            _ACTIVE_FD_NAME = fd_name
+            logger.info(
+                "Stored HTTP listening socket %s:%d in systemd fdstore (%s)",
+                endpoint[1],
+                endpoint[2],
+                fd_name,
+            )
+
+    startup_middleware = (
+        Middleware(_FDStoreOnLifespanStartup, on_startup_complete=_store_once),
+    )
+    try:
+        yield PreparedSystemdListener(
+            fd=listener.fileno(),
+            middleware=startup_middleware,
+        )
+    except BaseException:
+        if stored_in_this_run:
+            remove_stored_listener_fds(notify_address=notify_address, fd_name=fd_name)
+        raise
     finally:
-        uvicorn.Server = base_server_cls  # type: ignore[misc]
         _ACTIVE_NOTIFY_SOCKET = None
-        _close_sockets_quietly(inherited)
+        _close_socket_quietly(listener)

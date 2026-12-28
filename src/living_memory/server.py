@@ -1227,7 +1227,13 @@ def run_server(
     middleware = _http_middleware("/mcp")
     if middleware:
         run_kwargs["middleware"] = middleware
-    with systemd_http_listener(host=host, port=port):
+    with systemd_http_listener(host=host, port=port) as listener:
+        if listener.fd is not None:
+            uvicorn_config["fd"] = listener.fd
+            run_kwargs["uvicorn_config"] = uvicorn_config
+        if listener.middleware:
+            middleware = [*middleware, *listener.middleware]
+            run_kwargs["middleware"] = middleware
         mcp.run(**run_kwargs)
 
 
@@ -1259,6 +1265,9 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    except OSError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     return 0
 
 
