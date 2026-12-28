@@ -287,7 +287,7 @@ def test_feedback_on_selected_references(tmp_path, monkeypatch, kind, route, cha
     try:
         store.create_node(level="concept", content=source, context={"scope": SCOPE})
         if kind == "twin_duplicate":
-            store.create_node(level="trace", content=source, context={"scope": SCOPE})
+            store.create_node(level="schema", content=source, context={"scope": SCOPE})
         asyncio.run(run())
     finally:
         mcp.auto_consolidation.close()
