@@ -1258,8 +1258,13 @@ class _PromptDiscovery:
     coverage: dict[str, float]
     matcher: _LexicalMatcher
 
+    seed_versions: dict[str, str] = field(default_factory=dict)
+
+    def source_version(self, content: str) -> str:
+        return self.seed_versions.get(content) or _content_fingerprint(content)
+
     def lexical_support(self, content: str) -> float:
-        version = _content_fingerprint(content)
+        version = self.source_version(content)
         if version not in self.coverage:
             self.coverage[version] = self.matcher.support(content)
         return self.coverage[version]
@@ -1745,6 +1750,7 @@ class MemoryRecallService:
         groups: dict[int, dict[str, _Candidate]] = {}
         matched_by_version: dict[str, set[str]] = {}
         matcher = _LexicalMatcher(_lexical_terms(query.text))
+        prompt = _PromptDiscovery(plan, groups, {}, matcher)
         scope_limits = {limit: _bm25_scope_limit(limit) for limit in limits}
         shared_nodes: dict[str, Node] | None = {} if len(scope_limits) > 1 else None
         rows = {}
@@ -1756,7 +1762,7 @@ class MemoryRecallService:
             candidates = groups[limit] = {}
             self._collect_bm25(query.text, plan, candidates, max_results=limit,
                                matched_by_version=matched_by_version, rows=rows.get(per_scope),
-                               shared_nodes=shared_nodes, matcher=matcher)
+                               shared_nodes=shared_nodes, prompt=prompt)
         del rows
         if query.encoder_id is not None:
             lexical_ids = set().union(*(group.keys() for group in groups.values()))
@@ -1768,10 +1774,10 @@ class MemoryRecallService:
             for limit, candidates in groups.items():
                 keep = _vector_keep_n(plan, limit)
                 winners = discovery[:keep] if keep < len(discovery) else discovery
-                self._admit_vector(plan, candidates, winners, lexical, shared_nodes=shared_nodes)
+                self._admit_vector(plan, candidates, winners, lexical, shared_nodes=shared_nodes, prompt=prompt)
         term_count = matcher.term_count
-        coverage = {version: len(matched) / term_count for version, matched in matched_by_version.items()}
-        return replace(query, prompt_discovery=_PromptDiscovery(plan, groups, coverage, matcher))
+        prompt.coverage.update((version, len(matched) / term_count) for version, matched in matched_by_version.items())
+        return replace(query, prompt_discovery=prompt)
 
     def _select_recall(
         self, prepared: _PreparedQuery, *, scope: str | None,
@@ -2641,7 +2647,10 @@ class MemoryRecallService:
         rows: Iterable[tuple[str, float]] | None = None,
         shared_nodes: dict[str, Node] | None = None,
         matcher: _LexicalMatcher | None = None,
+        prompt: _PromptDiscovery | None = None,
     ) -> None:
+        if prompt is not None:
+            matcher = prompt.matcher
         if matcher is None:
             matcher = _LexicalMatcher(_lexical_terms(query))
         term_count = matcher.term_count
@@ -2675,7 +2684,7 @@ class MemoryRecallService:
                 if matched_by_version is None:
                     matched = matcher.matched_terms(content)
                 else:
-                    version = _content_fingerprint(content)
+                    version = prompt.seed_versions[content] = prompt.source_version(content)
                     if version not in matched_by_version:
                         matched_by_version[version] = matcher.matched_terms(content)
                     matched = matched_by_version[version]
@@ -2725,8 +2734,9 @@ class MemoryRecallService:
     def _admit_vector(
         self, plan: ScopePlan, candidates: dict[str, _Candidate],
         discovery: list[_VectorMatch], lexical: list[_VectorMatch],
-        *, shared_nodes: dict[str, Node] | None = None,
+        *, shared_nodes: dict[str, Node] | None = None, prompt: _PromptDiscovery | None = None,
     ) -> None:
+        fingerprint = prompt.source_version if prompt is not None else _content_fingerprint
         # Keep vector evidence for this selector's lexical tail, including
         # winners below its discovery cutoff, before current-source admission.
         kept = [item for item in discovery if item[2] not in candidates]
@@ -2745,8 +2755,10 @@ class MemoryRecallService:
             # Hydration can span a concurrent edit. Historical source rows can
             # also retain a fingerprint predating their text. Check only the
             # bounded winners, using the version from the scored block.
-            if node is None or _content_fingerprint(node.content) != version:
+            if node is None or fingerprint(node.content) != version:
                 continue
+            if prompt is not None:
+                prompt.seed_versions[node.content] = version
             if existing is None:
                 existing = candidates[node_id] = _Candidate(node=node)
             if similarity > existing.vector_score:
