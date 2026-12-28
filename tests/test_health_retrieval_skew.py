@@ -208,17 +208,56 @@ def test_feedback_pressure_preserves_window_scope_and_payload_policy(
             stamp = (instant - timedelta(hours=hours)).isoformat().replace("+00:00", "Z")
             with store.transaction():
                 store.connection.execute(
-                    "UPDATE recall_events SET feedback_applied=?, feedback_applied_at=?, results=? WHERE id=?",
+                    """UPDATE recall_events SET created_at='2029-12-01T00:00:00Z',
+                       feedback_applied=?, feedback_applied_at=?, results=? WHERE id=?""",
                     (applied, stamp, payload, event.id),
                 )
         before = store.connection.total_changes
         report = memory_health(store, scope="project:pressure", window_hours=168)
+        assert report["feedback_closure"]["recall_events_in_window"] == 0
+        assert retrieval_skew_metrics(store)["recent_feedback_pressure"] == {
+            "window_hours": 24, "consumed_recall_events": 5,
+            "dominant_method_counts": {"bm25": 1, "vector": 1, "graph": 1},
+            "bm25_dominance_ratio": 1 / 3,
+        }
         assert store.connection.total_changes == before
         assert report["retrieval_skew"]["recent_feedback_pressure"] == {
             "window_hours": 24, "consumed_recall_events": 4,
             "dominant_method_counts": {"bm25": 1, "vector": 0, "graph": 1},
             "bm25_dominance_ratio": 0.5,
         }
+
+
+@pytest.mark.parametrize("scope", [None, "project:pressure"])
+def test_feedback_pressure_skips_older_applications(scope: str | None) -> None:
+    with MemoryStore(":memory:") as store:
+        trace = store.append_trace("feedback pressure fixture")
+        event = store.record_recall_event(query="pressure", scope="project:pressure")
+        store.mark_recall_event_feedback(event.id, trace.id)
+
+        def pressure_steps() -> int:
+            steps = 0
+
+            def progress() -> int:
+                nonlocal steps
+                steps += 1
+                return 0
+
+            store.connection.set_progress_handler(progress, 1)
+            try:
+                pressure = retrieval_skew_metrics(store, scope=scope)["recent_feedback_pressure"]
+            finally:
+                store.connection.set_progress_handler(None, 0)
+            assert pressure["consumed_recall_events"] == 1
+            return steps
+
+        small = pressure_steps()
+        store.connection.executemany(
+            """INSERT INTO recall_events(id, query, scope, created_at, feedback_applied, feedback_applied_at)
+               VALUES (?, 'old', 'project:pressure', '2000-01-01T00:00:00Z', 1, '2000-01-02T00:00:00Z')""",
+            [(str(i),) for i in range(500)],
+        )
+        assert pressure_steps() < 2 * small
 
 
 def test_feedback_pressure_does_not_retain_the_window_payloads(tmp_path: Path) -> None:
