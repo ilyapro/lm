@@ -1614,8 +1614,8 @@ def _json_member_path(key: str) -> str:
     return f'$."{encoded}"'
 
 
-def _json_path_sql_literal(key: str) -> str:
-    return "'" + _json_member_path(key).replace("'", "''") + "'"
+def _sql_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
 
 
 def _json_object_projection_sql(
@@ -1625,23 +1625,24 @@ def _json_object_projection_sql(
         raise ValueError("JSON object projection requires at least one key")
     if any("\x00" in key for key in keys):
         raise ValueError("JSON object projection keys must not contain NUL")
+    names = ", ".join(map(_sql_literal, keys))
+    paths = ", ".join(_sql_literal(_json_member_path(key)) for key in keys)
     if len(keys) == 1:
-        path = _json_path_sql_literal(keys[0])
-        projected = f"NULLIF('[' || ({column} -> {path}) || ']', '[null]')"
+        projected = f"NULLIF('[' || ({column} -> {paths}) || ']', '[null]')"
     else:
-        paths = ", ".join(_json_path_sql_literal(key) for key in keys)
         empty_array = "[" + ",".join(["null"] * len(keys)) + "]"
         projected = f"NULLIF(json_extract({column}, {paths}), '{empty_array}')"
-    # SQLite JSON path matching truncates keys at NUL (\u0000), aliasing a
-    # NUL-containing key to its prefix; fall back to full Python decoding only
-    # when a row contains \u0000, non-strict/invalid JSON, or raw BLOB bytes.
-    # A query split on this same test can supply the result for each branch.
-    nul = rf"instr({column}, '\u0000')" if has_nul is None else int(has_nul)
+    # SQLite paths take the first match and can alias a key at NUL. Count
+    # only requested decoded names and let json.loads resolve ambiguous rows.
+    # GLOB checks for the escape without computing its character offset.
+    nul = rf"{column} GLOB '*\u0000*'" if has_nul is None else int(has_nul)
     return (
         f"CASE WHEN {column} IS NULL OR {column} = '' OR {column} = '{{}}' THEN NULL"
         f" WHEN typeof({column}) = 'text' THEN CASE"
         f" WHEN {nul} OR NOT json_valid({column}) THEN 'R' || {column}"
-        f" ELSE {projected} END"
+        " ELSE (SELECT CASE WHEN count(*) = 0 THEN NULL"
+        f" WHEN count(*) > count(DISTINCT key) THEN 'R' || {column}"
+        f" ELSE {projected} END FROM json_each({column}) WHERE key IN ({names})) END"
         f" WHEN typeof({column}) = 'blob' THEN {column}"
         " ELSE NULL END"
     )
@@ -1656,8 +1657,7 @@ def _json_exact_value_sql(column: str, key: str) -> str:
     """
     if "\x00" in key:
         raise ValueError("JSON exact value key must not contain NUL")
-    key_literal = "'" + key.replace("'", "''") + "'"
-    return f"(SELECT value FROM json_each({column}) WHERE key = {key_literal} LIMIT 1)"
+    return f"(SELECT value FROM json_each({column}) WHERE key = {_sql_literal(key)} LIMIT 1)"
 
 
 _SCHEMA_TRIGGER_SQL = _json_exact_value_sql("nodes.context", "trigger")
