@@ -1654,6 +1654,7 @@ class RecallCandidateNode:
 
 RecallGraphEdge = tuple[str, str, str, float, str, int, bool, bool, float | None]
 
+_ContentHit = tuple[float, float, float, str, int]
 # Per scope, the largest unambiguous limit and its ordered (id, score) rows.
 _ContentPrefixes = dict[str | None, tuple[int, list[tuple[str, float]]]]
 
@@ -7155,6 +7156,73 @@ class MemoryStore:
                 else:
                     yield size, rows[:size]
 
+    def _content_heaps(
+        self,
+        match: str,
+        scopes: tuple[str, ...],
+        limit: int,
+        *,
+        include_unnamed: bool,
+        active_meta: _ActiveNodeMeta | None,
+    ) -> dict[str | None, list[_ContentHit]]:
+        # Keep one extra contender to detect ties across the cutoff.
+        cap = limit + 1
+        groups: dict[str | None, list[_ContentHit]] = {scope: [] for scope in scopes}
+        unnamed = None
+        if include_unnamed:
+            unnamed = groups[None] = []
+        params: tuple[Any, ...] = (match,)
+        if active_meta is not None:
+            self._conn.create_function(
+                "_lm_fts_ok", 1, active_meta.rowid_predicate(None if include_unnamed else scopes),
+            )
+            sql = (
+                "SELECT rowid, bm25(nodes_fts) FROM nodes_fts"
+                " WHERE nodes_fts MATCH ? AND _lm_fts_ok(rowid)"
+            )
+        else:
+            sql = """
+                SELECT n.rowid, bm25(nodes_fts), n.id, n.scope, n.confidence, n.usefulness_score
+                FROM nodes_fts CROSS JOIN nodes n ON n.rowid = nodes_fts.rowid
+                WHERE nodes_fts MATCH ? AND n.decayed = 0
+            """
+            if not include_unnamed:
+                sql += " AND n.scope IN (" + ",".join("?" for _ in scopes) + ")"
+                params = (match, *scopes)
+
+        by_rowid = active_meta.by_rowid if active_meta is not None else None
+        cutoff = float("inf")
+        with closing(self._conn.cursor()) as cursor:
+            cursor.row_factory = None
+            cursor.execute(sql, params)
+            while batch := cursor.fetchmany(128):
+                try:
+                    for row in batch:
+                        score = row[1]
+                        if score > cutoff:
+                            continue
+                        rowid = row[0]
+                        node_id, scope, confidence, usefulness = (
+                            by_rowid[rowid] if by_rowid is not None else row[2:]
+                        )
+                        group = groups.get(scope, unnamed)
+                        if group is None:
+                            continue
+                        if len(group) < cap:
+                            heappush(group, (-score, confidence, usefulness, node_id, rowid))
+                        elif not score > -group[0][0]:
+                            heappushpop(group, (-score, confidence, usefulness, node_id, rowid))
+                except TypeError:
+                    # Mixed legacy keys need SQLite ordering. Finish the scan
+                    # first so an engine failure still takes precedence.
+                    for _ in cursor:
+                        pass
+                    raise
+                # Heap cutoffs can only tighten, so a batch-old bound is safe.
+                if all(len(group) == cap for group in groups.values()):
+                    cutoff = max(-group[0][0] for group in groups.values())
+        return groups
+
     def _partitioned_content_winners(
         self,
         match: str,
@@ -7164,161 +7232,17 @@ class MemoryStore:
         include_unnamed: bool,
         active_meta: _ActiveNodeMeta | None = None,
     ) -> _ContentPrefixes:
-        groups: dict[str | None, list[tuple[float, float, float, str]]] = {
-            scope: [] for scope in scopes
-        }
-        if include_unnamed:
-            unnamed: list[tuple[float, float, float, str]] | None = []
-            groups[None] = unnamed
-        else:
-            unnamed = None
-
-        cap = limit + 1
-        cutoffs: dict[str | None, float] = {key: float("inf") for key in groups}
-        unfilled = len(groups)
-        max_cutoff = float("inf")
-
-        if active_meta is not None:
-            self._conn.create_function(
-                "_lm_fts_ok", 1, active_meta.rowid_predicate(None if include_unnamed else scopes),
-            )
-            with closing(self._conn.cursor()) as cursor:
-                cursor.row_factory = None
-                rows = cursor.execute(
-                    "SELECT rowid, bm25(nodes_fts) FROM nodes_fts"
-                    " WHERE nodes_fts MATCH ? AND _lm_fts_ok(rowid)",
-                    (match,),
-                ).fetchall()
-            by_rowid = active_meta.by_rowid
-            if len(groups) == 2 and len(scopes) == (1 if include_unnamed else 2):
-                s0 = scopes[0]
-                g0 = groups[s0]
-                g1 = unnamed if include_unnamed else groups[scopes[1]]
-                assert g1 is not None
-                cut0 = float("inf")
-                cut1 = float("inf")
-                max_cut = float("inf")
-                for rowid, score in rows:
-                    if score > max_cut:
-                        continue
-                    node_id, scope, confidence, usefulness = by_rowid[rowid]
-                    if scope == s0:
-                        if len(g0) < cap:
-                            heappush(g0, (-score, confidence, usefulness, node_id))
-                            if len(g0) == cap:
-                                cut0 = -g0[0][0]
-                                max_cut = cut0 if cut0 > cut1 else cut1
-                        elif score <= cut0:
-                            item = (-score, confidence, usefulness, node_id)
-                            if item > g0[0]:
-                                heapreplace(g0, item)
-                                cut0 = -g0[0][0]
-                                max_cut = cut0 if cut0 > cut1 else cut1
-                        elif score != score:
-                            heappushpop(g0, (-score, confidence, usefulness, node_id))
-                    elif include_unnamed or scope == scopes[1]:
-                        if len(g1) < cap:
-                            heappush(g1, (-score, confidence, usefulness, node_id))
-                            if len(g1) == cap:
-                                cut1 = -g1[0][0]
-                                max_cut = cut0 if cut0 > cut1 else cut1
-                        elif score <= cut1:
-                            item = (-score, confidence, usefulness, node_id)
-                            if item > g1[0]:
-                                heapreplace(g1, item)
-                                cut1 = -g1[0][0]
-                                max_cut = cut0 if cut0 > cut1 else cut1
-                        elif score != score:
-                            heappushpop(g1, (-score, confidence, usefulness, node_id))
-            else:
-                groups_get = groups.get
-                for rowid, score in rows:
-                    if score > max_cutoff:
-                        continue
-                    node_id, scope, confidence, usefulness = by_rowid[rowid]
-                    group = groups_get(scope, unnamed)
-                    if group is None:
-                        continue
-                    gkey = scope if scope in groups else None
-                    if len(group) < cap:
-                        heappush(group, (-score, confidence, usefulness, node_id))
-                        if len(group) == cap:
-                            cutoffs[gkey] = -group[0][0]
-                            unfilled -= 1
-                            if unfilled == 0:
-                                max_cutoff = max(cutoffs.values())
-                    elif score <= cutoffs[gkey]:
-                        item = (-score, confidence, usefulness, node_id)
-                        if item > group[0]:
-                            heapreplace(group, item)
-                            new_cut = -group[0][0]
-                            if new_cut != cutoffs[gkey]:
-                                cutoffs[gkey] = new_cut
-                                if unfilled == 0:
-                                    max_cutoff = max(cutoffs.values())
-                    elif score != score:
-                        # Preserve NaN comparison semantics.
-                        heappushpop(group, (-score, confidence, usefulness, node_id))
-        else:
-            if include_unnamed:
-                sql = """
-                    SELECT n.id, n.scope, bm25(nodes_fts), n.confidence, n.usefulness_score
-                    FROM nodes_fts CROSS JOIN nodes n ON n.rowid = nodes_fts.rowid
-                    WHERE nodes_fts MATCH ? AND n.decayed = 0
-                """
-                params: tuple[Any, ...] = (match,)
-            else:
-                placeholders = ",".join("?" for _ in scopes)
-                sql = f"""
-                    SELECT n.id, n.scope, bm25(nodes_fts), n.confidence, n.usefulness_score
-                    FROM nodes_fts CROSS JOIN nodes n ON n.rowid = nodes_fts.rowid
-                    WHERE nodes_fts MATCH ? AND n.decayed = 0 AND n.scope IN ({placeholders})
-                """
-                params = (match, *scopes)
-            with closing(self._conn.cursor()) as cursor:
-                cursor.row_factory = None
-                cursor.execute(sql, params)
-                groups_get = groups.get
-                for node_id, scope, score, confidence, usefulness in cursor:
-                    if score > max_cutoff:
-                        continue
-                    group = groups_get(scope, unnamed)
-                    if group is None:
-                        continue
-                    gkey = scope if scope in groups else None
-                    if len(group) < cap:
-                        heappush(group, (-score, confidence, usefulness, node_id))
-                        if len(group) == cap:
-                            cutoffs[gkey] = -group[0][0]
-                            unfilled -= 1
-                            if unfilled == 0:
-                                max_cutoff = max(cutoffs.values())
-                    elif score <= cutoffs[gkey]:
-                        item = (-score, confidence, usefulness, node_id)
-                        if item > group[0]:
-                            heapreplace(group, item)
-                            new_cut = -group[0][0]
-                            if new_cut != cutoffs[gkey]:
-                                cutoffs[gkey] = new_cut
-                                if unfilled == 0:
-                                    max_cutoff = max(cutoffs.values())
-                    elif score != score:
-                        heappushpop(group, (-score, confidence, usefulness, node_id))
-
+        groups = self._content_heaps(
+            match, scopes, limit, include_unnamed=include_unnamed, active_meta=active_meta,
+        )
         if include_unnamed:
             # Every whole-store winner is also a winner in its partition.
             groups[None] = nlargest(limit + 1, chain.from_iterable(groups.values()))
         winners: _ContentPrefixes = {}
         for scope, group in groups.items():
-            group.sort(reverse=True)
-            # SQLite's original plan decides complete ties. Include one extra
-            # contender to catch ties across the cutoff as well as within it.
-            safe_limit = next(
-                (i for i, (left, right) in enumerate(pairwise(group)) if left[:3] == right[:3]),
-                limit,
-            )
+            safe_limit = _sort_content_prefix(group, limit)
             winners[scope] = safe_limit, [
-                (str(node_id), -score) for score, _, _, node_id in group[:safe_limit]
+                (str(node_id), -score) for score, _, _, node_id, _ in group[:safe_limit]
             ]
         return winners
 
@@ -7334,38 +7258,13 @@ class MemoryStore:
             return None
         if scope is not None and not meta.has_scope(scope):
             return []
-        self._conn.create_function(
-            "_lm_fts_ok", 1, meta.rowid_predicate(None if scope is None else (scope,)),
-        )
-        with closing(self._conn.cursor()) as cursor:
-            cursor.row_factory = None
-            rows = cursor.execute(
-                "SELECT rowid, bm25(nodes_fts) FROM nodes_fts"
-                " WHERE nodes_fts MATCH ? AND _lm_fts_ok(rowid)",
-                (fts_query,),
-            ).fetchall()
-        by_rowid = meta.by_rowid
-        cap = limit + 1
-        group: list[tuple[float, float, float, str, int]] = []
-        cutoff = float("inf")
         try:
-            for rowid, score in rows:
-                if score > cutoff:
-                    continue
-                node_id, _, confidence, usefulness = by_rowid[rowid]
-                if len(group) < cap:
-                    heappush(group, (-score, confidence, usefulness, node_id, rowid))
-                    if len(group) == cap:
-                        cutoff = -group[0][0]
-                elif score <= cutoff:
-                    item = (-score, confidence, usefulness, node_id, rowid)
-                    if item > group[0]:
-                        heapreplace(group, item)
-                        cutoff = -group[0][0]
-                elif score != score:
-                    heappushpop(group, (-score, confidence, usefulness, node_id, rowid))
-            group.sort(reverse=True)
-            if any(left[:3] == right[:3] for left, right in pairwise(group)):
+            groups = self._content_heaps(
+                fts_query, () if scope is None else (scope,), limit,
+                include_unnamed=scope is None, active_meta=meta,
+            )
+            group = groups[scope]
+            if _sort_content_prefix(group, limit) < limit:
                 return None
         except TypeError:
             return None
@@ -13266,6 +13165,15 @@ def _json_loads(value: str | None, default: Any) -> Any:
 
 _FTS_QUERY_TERM_RE = re.compile(r"\w+\*?")
 _FTS_QUERY_IDENTIFIER_RE = re.compile(r"\w+(?:[-/.]\w+)+")
+
+
+def _sort_content_prefix(group: list[_ContentHit], limit: int) -> int:
+    """Sort winners and leave complete ties to SQLite's original query plan."""
+    group.sort(reverse=True)
+    return next(
+        (i for i, (left, right) in enumerate(pairwise(group)) if left[:3] == right[:3]),
+        limit,
+    )
 
 
 def _fts_query(query: str) -> str:
