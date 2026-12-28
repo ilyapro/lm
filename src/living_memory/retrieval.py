@@ -2591,46 +2591,42 @@ class MemoryRecallService:
     def _prepare_results_for_schema_dedup(
         self, results: list[RecallResult], plan: ScopePlan,
     ) -> list[RecallResult]:
-        """Populate procedural derivation metadata on concepts/schemas without full hydration."""
-        reader = getattr(self.store, "get_recall_schema_dedup_metadata", None)
-        if reader is None:
-            return self._hydrate_results(
-                results, plan, predicate=lambda r: r.node.level in ("concept", "schema"),
-            )
-        needed_ids = list(dict.fromkeys(
-            result.node_id
-            for result in results
-            if isinstance(result.node, RecallCandidateNode)
-            and result.node.level in ("concept", "schema")
-        ))
+        """Read derivations only for lightweight members of possible matches."""
+        first: dict[tuple[str, str, str], Node | RecallCandidateNode] = {}
+        needed_ids: set[str] = set()
+        for result in results:
+            node = result.node
+            if node.level not in ("concept", "schema"):
+                continue
+            if not isinstance(node, RecallCandidateNode) and (
+                node.materializer != "procedural" or not node.source_traces
+            ):
+                continue
+            key = (node.scope, node.level, node.content)
+            previous = first.get(key)
+            if previous is None:
+                first[key] = node
+                continue
+            # Count occurrences before deduplicating reads, even for the same id.
+            if isinstance(previous, RecallCandidateNode):
+                needed_ids.add(previous.id)
+            if isinstance(node, RecallCandidateNode):
+                needed_ids.add(node.id)
+
         if not needed_ids:
             return results
+        reader = getattr(self.store, "get_recall_schema_dedup_metadata", None)
+        if reader is None:
+            return self._hydrate_results(results, plan, predicate=lambda r: r.node_id in needed_ids)
         metadata = reader(needed_ids)
         if not metadata:
             return results
         prepared: list[RecallResult] = []
         for result in results:
             node = result.node
-            if isinstance(node, RecallCandidateNode) and node.level in ("concept", "schema"):
-                entry = metadata.get(node.id)
-                if entry is not None:
-                    ctx, prov, sources = entry
-                    node = RecallCandidateNode(
-                        id=node.id,
-                        level=node.level,
-                        content=node.content,
-                        scope=node.scope,
-                        task=node.task,
-                        decayed=node.decayed,
-                        access_count=node.access_count,
-                        usefulness_score=node.usefulness_score,
-                        confidence=node.confidence,
-                        is_rejected_alternative=node.is_rejected_alternative,
-                        context=ctx,
-                        provenance=prov,
-                        source_traces=sources,
-                    )
-                    result = result._with_node(node)
+            if isinstance(node, RecallCandidateNode) and node.id in metadata:
+                ctx, prov, sources = metadata[node.id]
+                result = result._with_node(replace(node, context=ctx, provenance=prov, source_traces=sources))
             prepared.append(result)
         return prepared
 

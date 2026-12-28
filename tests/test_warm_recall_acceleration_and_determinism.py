@@ -321,7 +321,6 @@ def test_bm25_short_circuit_and_rowid_readers_match_sql_oracle(
         fast_ids = store.get_recall_node_ids(all_ids, plan_r)
         fast_scopes = store.get_node_scopes(all_ids)
         fast_map_meta = store.get_recall_map_metadata(all_ids)
-        fast_dedup = store.get_recall_schema_dedup_metadata(all_ids)
         fast_trigs_all = store.schema_triggers(None)
         fast_trigs_sc = store.schema_triggers("project:accel")
         # Direct memory_recall() uses read_snapshot() in _collect_bm25 so _ActiveNodeMeta stays warm.
@@ -336,7 +335,6 @@ def test_bm25_short_circuit_and_rowid_readers_match_sql_oracle(
             patch.setattr(storage, "_ACTIVE_NODE_META_MIN_NODES", 10**9)
             store._clear_read_caches()
             patch.setattr(store, "_get_schema_triggers_cache", lambda: None)
-            patch.setattr(store, "_get_schema_dedup_cache", lambda: None)
             assert store.recall_content_ids_by_limit("harbor alpha signal", plan_r, (3, 7)) == fast_bm25_r
             assert store.recall_content_ids_by_limit("harbor alpha signal", plan_b, (3, 7)) == fast_bm25_b
             assert store.get_recall_candidates(all_ids, plan_r) == fast_cands
@@ -345,7 +343,6 @@ def test_bm25_short_circuit_and_rowid_readers_match_sql_oracle(
             assert store.get_node_scopes(all_ids) == fast_scopes
             assert "project:other-14" in fast_scopes
             assert store.get_recall_map_metadata(all_ids) == fast_map_meta
-            assert store.get_recall_schema_dedup_metadata(all_ids) == fast_dedup
             assert store.schema_triggers(None) == fast_trigs_all
             assert store.schema_triggers("project:accel") == fast_trigs_sc
             oracle_svc = MemoryRecallService(store, embedder=_StaticEncoder(), anchor_seeding=False)

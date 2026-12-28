@@ -79,13 +79,12 @@ def test_domain_revisions_survive_feedback_trace_and_maintenance_writes(
         ids = _seed_store(store)
         plan = resolve_scope(scope="project:hot", store=store)
 
-        # Warm all 5 read caches.
+        # Warm the read caches.
         meta0 = store._get_active_node_meta()
         sup0 = store._get_supersedes_index()
         graph0 = store._get_graph_edge_cache()
         trigs0 = store._get_schema_triggers_cache()
-        dedup0 = store._get_schema_dedup_cache()
-        assert all(c is not None for c in (meta0, sup0, graph0, trigs0, dedup0))
+        assert all(c is not None for c in (meta0, sup0, graph0, trigs0))
         assert store._active_node_meta_state is not None and store._active_node_meta_state[0] == "rev"
 
         # Prime graph LRU and record a recall event for explicit feedback marks.
@@ -123,12 +122,11 @@ def test_domain_revisions_survive_feedback_trace_and_maintenance_writes(
         assert any(m.accepted and m.mark == "used" for m in outcome.marks)
         assert any(m.accepted and m.mark == "irrelevant" for m in outcome.marks)
 
-        # ALL 5 caches must survive without rebuilding!
+        # Feedback leaves the read caches warm.
         assert store._get_active_node_meta() is meta0
         assert store._get_supersedes_index() is sup0
         assert store._get_graph_edge_cache() is graph0
         assert store._get_schema_triggers_cache() is trigs0
-        assert store._get_schema_dedup_cache() is dedup0
         # And _active_node_meta reflects the updated usefulness_score from explicit credit.
         updated_node = store.get_node(live_a)
         assert updated_node is not None
@@ -154,13 +152,11 @@ def test_domain_revisions_survive_feedback_trace_and_maintenance_writes(
         assert new_trace.id in meta0.scope_by_id
         assert store._get_supersedes_index() is sup0
         assert store._get_schema_triggers_cache() is trigs0
-        assert store._get_schema_dedup_cache() is dedup0
 
         # Connection insert invalidates connection-domain caches ONLY, NOT node/schema caches.
         store.create_connection(live_a, new_trace.id, "requires", weight=0.8)
         assert store._get_active_node_meta() is meta0
         assert store._get_schema_triggers_cache() is trigs0
-        assert store._get_schema_dedup_cache() is dedup0
         sup1 = store._get_supersedes_index()
         graph1 = store._get_graph_edge_cache()
         assert sup1 is not sup0
@@ -175,14 +171,12 @@ def test_domain_revisions_survive_feedback_trace_and_maintenance_writes(
         )
         assert store._get_supersedes_index() is sup1
         assert store._get_schema_triggers_cache() is not trigs0
-        assert store._get_schema_dedup_cache() is not dedup0
 
         # Uncommitted caller transaction strictly disables read caching.
         store.connection.execute("BEGIN")
         store.connection.execute("UPDATE nodes SET decayed = 1 WHERE id = ?", (live_a,))
         assert store._get_active_node_meta() is None
         assert store._get_supersedes_index() is None
-        assert store._get_schema_dedup_cache() is None
         store.connection.rollback()
         assert store._get_active_node_meta() is meta0
 
@@ -390,13 +384,13 @@ def test_explain_query_plans_avoid_temp_btree_and_use_covering_indexes(tmp_path:
             steps = plan(sql, params)
             assert not any("TEMP B-TREE" in s for s in steps), (label, steps)
 
-        # 3. Schema deduplication scans only the non-trace index.
+        # 3. Schema deduplication seeks by id.
         statements = []
         conn.set_trace_callback(statements.append)
-        store._get_schema_dedup_cache()
+        store.get_recall_schema_dedup_metadata(["a", "b"])
         conn.set_trace_callback(None)
         dedup_steps = plan(next(sql for sql in statements if "instr(provenance" in sql))
-        assert any("idx_nodes_nontrace_scope" in s for s in dedup_steps), dedup_steps
+        assert any("SEARCH nodes" in s and "id=?" in s for s in dedup_steps), dedup_steps
 
         # 4. query_anchors layout & foreign queries use covering/upgraded idx_query_anchors_scope_active.
         layout_steps = plan(

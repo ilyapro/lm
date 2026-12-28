@@ -488,7 +488,7 @@ _UNLABELLED_VECTOR_TRIGGER = """CREATE TRIGGER unlabelled_anchor_vector_update
 
 
 # Narrow domain revisions for in-memory read caches (_ActiveNodeMeta,
-# _SchemaTriggersCache, _schema_dedup_cache, _SupersedesIndex,
+# _SchemaTriggersCache, _SupersedesIndex,
 # _RecallGraphEdgeCache). Unrelated writes (recall telemetry, feedback marks,
 # query anchors, retrieval weights, node access_count/last_accessed/updated_at)
 # leave these counters untouched so read caches survive hot-path writes without
@@ -2203,8 +2203,6 @@ class MemoryStore:
     _graph_edge_cache_state: tuple[Any, ...] | None = None
     _schema_triggers_cache: _SchemaTriggersCache | None = None
     _schema_triggers_cache_state: tuple[Any, ...] | None = None
-    _schema_dedup_cache: dict[str, tuple[dict[str, Any], dict[str, Any], list[str]]] | None = None
-    _schema_dedup_cache_state: tuple[Any, ...] | None = None
 
     def __init__(
         self,
@@ -3051,7 +3049,6 @@ class MemoryStore:
                 or self._supersedes_index_state == state
                 or self._graph_edge_cache_state == state
                 or self._schema_triggers_cache_state == state
-                or self._schema_dedup_cache_state == state
             ):
                 if self._owns_read_snapshot:
                     self._snapshot_cache_state = (snap_serial, tc, state)
@@ -3092,8 +3089,6 @@ class MemoryStore:
         self._graph_edge_cache_state = None
         self._schema_triggers_cache = None
         self._schema_triggers_cache_state = None
-        self._schema_dedup_cache = None
-        self._schema_dedup_cache_state = None
 
     def _get_active_node_meta(self, *, build: bool = True) -> _ActiveNodeMeta | None:
         if not hasattr(self._conn, "create_function"):
@@ -3254,41 +3249,6 @@ class MemoryStore:
         self._schema_triggers_cache_state = state
         return cache
 
-    def _get_schema_dedup_cache(
-        self,
-    ) -> dict[str, tuple[dict[str, Any], dict[str, Any], list[str]]] | None:
-        raw_state = self._read_cache_state()
-        if raw_state is None:
-            return None
-        state = self._schema_meta_domain_state(raw_state)
-        if self._schema_dedup_cache is not None and self._schema_dedup_cache_state == state:
-            return self._schema_dedup_cache
-        cursor = self._conn.cursor()
-        cursor.row_factory = None
-        cache: dict[str, tuple[dict[str, Any], dict[str, Any], list[str]]] = {}
-        try:
-            try:
-                cursor.execute(
-                    f"{_SCHEMA_DEDUP_SELECT_SQL}"
-                    " FROM nodes WHERE level != 'trace' AND level IN ('concept', 'schema')"
-                    r" AND (instr(provenance, 'procedural') OR instr(provenance, '\u'))"
-                )
-                _collect_schema_dedup_rows(cursor, cache)
-            except sqlite3.OperationalError as exc:
-                if not str(exc).startswith("Could not decode to UTF-8 column "):
-                    raise
-                return None
-            except sqlite3.DatabaseError as exc:
-                msg = str(exc)
-                if "is prohibited" in msg or "not authorized" in msg:
-                    return None
-                raise
-        finally:
-            cursor.close()
-        self._schema_dedup_cache = cache
-        self._schema_dedup_cache_state = state
-        return cache
-
     def get_recall_node_ids(self, node_ids: Iterable[str], plan: ScopePlan) -> set[str]:
         """Read admitted identities for source paths without selecting bodies."""
         with closing(self._recall_node_rows(node_ids, plan, columns="id")) as rows:
@@ -3394,14 +3354,6 @@ class MemoryStore:
         self, node_ids: Iterable[str],
     ) -> dict[str, tuple[dict[str, Any], dict[str, Any], list[str]]]:
         """Read only procedural derivation metadata needed by ``collapse_schema_duplicates``."""
-        cached_dedup = self._get_schema_dedup_cache()
-        if cached_dedup is not None:
-            result: dict[str, tuple[dict[str, Any], dict[str, Any], list[str]]] = {}
-            for nid in node_ids:
-                entry = cached_dedup.get(nid)
-                if entry is not None:
-                    result[nid] = entry
-            return result
         metadata: dict[str, tuple[dict[str, Any], dict[str, Any], list[str]]] = {}
         for chunk in _node_read_batches(node_ids):
             placeholders = ",".join("?" for _ in chunk)
@@ -12043,8 +11995,7 @@ class MemoryStore:
                     ON nodes(level, scope)
                     WHERE level = 'trace';
 
-                -- Complement the trace range for scoped population reads
-                -- and keep schema deduplication off the trace population.
+                -- Complement the trace range for scoped population reads.
                 CREATE INDEX IF NOT EXISTS idx_nodes_nontrace_scope
                     ON nodes(scope, level)
                     WHERE level != 'trace';

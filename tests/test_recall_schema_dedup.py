@@ -211,9 +211,7 @@ def _seed_schema_row(
     return node.id
 
 
-def test_schema_dedup_projection_matches_full_node_on_nul_strategy_and_group_keys(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_schema_dedup_projection_matches_full_node_on_nul_strategy_and_group_keys() -> None:
     store = MemoryStore(":memory:")
     try:
         src = store.append_trace("Shared derivation source", {"scope": "project:alpha"})
@@ -429,33 +427,27 @@ def test_schema_dedup_projection_matches_full_node_on_nul_strategy_and_group_key
         plan = resolve_scope(scope="project:alpha", store=store)
         svc = MemoryRecallService(store, anchor_seeding=False)
 
-        for use_cache in (True, False):
-            with monkeypatch.context() as patch:
-                store._clear_read_caches()
-                if not use_cache:
-                    patch.setattr(store, "_get_schema_dedup_cache", lambda: None)
-                cands = store.get_recall_candidates(all_ids, plan)
-                ranked = [
-                    RecallResult(node=cands[nid], score=1.0 - idx * 0.001)
-                    for idx, nid in enumerate(all_ids)
-                ]
-                prepped = svc._prepare_results_for_schema_dedup(ranked, plan)
-                assert (store._schema_dedup_cache is not None) is use_cache
+        cands = store.get_recall_candidates(all_ids, plan)
+        ranked = [
+            RecallResult(node=cands[nid], score=1.0 - idx * 0.001)
+            for idx, nid in enumerate(all_ids)
+        ]
+        prepped = svc._prepare_results_for_schema_dedup(ranked, plan)
 
-                for item in prepped:
-                    assert isinstance(item.node, RecallCandidateNode)
-                    assert set(item.node.context) <= set(SCHEMA_DEDUP_CONTEXT_KEYS)
-                    assert set(item.node.provenance) <= set(SCHEMA_DEDUP_PROVENANCE_KEYS)
-                    assert "procedure" not in item.node.context
-                    assert "unrelated" not in item.node.context
+        for item in prepped:
+            assert isinstance(item.node, RecallCandidateNode)
+            assert set(item.node.context) <= set(SCHEMA_DEDUP_CONTEXT_KEYS)
+            assert set(item.node.provenance) <= set(SCHEMA_DEDUP_PROVENANCE_KEYS)
+            assert "procedure" not in item.node.context
+            assert "unrelated" not in item.node.context
 
-                kept, collapsed = collapse_schema_duplicates(prepped, env=ON)
-                assert [r.node_id for r in kept] == [r.node_id for r in oracle_kept]
-                assert [r.node_id for r in collapsed] == [r.node_id for r in oracle_collapsed]
-                assert {
-                    r.node_id: (r.node.materializer, r.node.derivation_identity)
-                    for r in prepped
-                } == oracle_identities
+        kept, collapsed = collapse_schema_duplicates(prepped, env=ON)
+        assert [r.node_id for r in kept] == [r.node_id for r in oracle_kept]
+        assert [r.node_id for r in collapsed] == [r.node_id for r in oracle_collapsed]
+        assert {
+            r.node_id: (r.node.materializer, r.node.derivation_identity)
+            for r in prepped
+        } == oracle_identities
 
         # Full storage read remains complete and untouched.
         assert store.get_node(repro_common).context["procedure"] == big_proc
@@ -463,9 +455,7 @@ def test_schema_dedup_projection_matches_full_node_on_nul_strategy_and_group_key
         store.close()
 
 
-def test_schema_dedup_malformed_and_non_object_rows_do_not_crash(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_schema_dedup_malformed_and_non_object_rows_do_not_crash() -> None:
     store = MemoryStore(":memory:")
     try:
         with store.transaction():
@@ -493,16 +483,11 @@ def test_schema_dedup_malformed_and_non_object_rows_do_not_crash(
                 )
             ids.append(n.id)
 
-        for use_cache in (True, False):
-            with monkeypatch.context() as patch:
-                store._clear_read_caches()
-                if not use_cache:
-                    patch.setattr(store, "_get_schema_dedup_cache", lambda: None)
-                meta = store.get_recall_schema_dedup_metadata(ids)
-                assert ids[0] not in meta
-                assert ids[1] not in meta
-                assert meta[ids[2]] == ({}, {"strategy": "procedural"}, [src.id])
-                assert ids[3] not in meta
+        meta = store.get_recall_schema_dedup_metadata(ids)
+        assert ids[0] not in meta
+        assert ids[1] not in meta
+        assert meta[ids[2]] == ({}, {"strategy": "procedural"}, [src.id])
+        assert ids[3] not in meta
     finally:
         store.close()
 
@@ -546,40 +531,35 @@ def test_live_recall_preserves_nul_independent_schema_and_collapses_true_duplica
         ]
 
         svc = MemoryRecallService(store, anchor_seeding=False)
-        for use_cache in (True, False):
-            with monkeypatch.context() as patch:
-                store._clear_read_caches()
-                if not use_cache:
-                    patch.setattr(store, "_get_schema_dedup_cache", lambda: None)
-                delivered = svc.memory_recall(
-                    "canary rollback revert release",
-                    scope="project:alpha",
-                    max_results=3,
-                    log_access=False,
-                    log_event=False,
-                    repair_pending=False,
-                )
-                delivered_ids = [r.node_id for r in delivered]
-                # Both independent groups survive; true duplicate collapses and frees slot #3.
-                assert common_a in delivered_ids
-                assert second_nul in delivered_ids
-                assert common_dup not in delivered_ids
-                assert len(delivered_ids) == 3
-                assert any(nid in traces for nid in delivered_ids)
+        delivered = svc.memory_recall(
+            "canary rollback revert release",
+            scope="project:alpha",
+            max_results=3,
+            log_access=False,
+            log_event=False,
+            repair_pending=False,
+        )
+        delivered_ids = [r.node_id for r in delivered]
+        # Both independent groups survive; true duplicate collapses and frees slot #3.
+        assert common_a in delivered_ids
+        assert second_nul in delivered_ids
+        assert common_dup not in delivered_ids
+        assert len(delivered_ids) == 3
+        assert any(nid in traces for nid in delivered_ids)
 
-                # Recall map on the residual still builds cleanly with full parity.
-                builder = RecallMapBuilder(store)
-                built = builder.build(
-                    svc.last_residual,
-                    scope="project:alpha",
-                    relevance=svc.last_query_relevance,
-                )
-                full_residual = [r._with_node(store.get_node(r.node_id)) for r in list(svc.last_residual)]
-                oracle_built = builder.build(
-                    full_residual,
-                    scope="project:alpha",
-                    relevance=svc.last_query_relevance,
-                )
-                assert (built.to_dict() if built else None) == (
-                    oracle_built.to_dict() if oracle_built else None
-                )
+        # Recall map on the residual still builds cleanly with full parity.
+        builder = RecallMapBuilder(store)
+        built = builder.build(
+            svc.last_residual,
+            scope="project:alpha",
+            relevance=svc.last_query_relevance,
+        )
+        full_residual = [r._with_node(store.get_node(r.node_id)) for r in list(svc.last_residual)]
+        oracle_built = builder.build(
+            full_residual,
+            scope="project:alpha",
+            relevance=svc.last_query_relevance,
+        )
+        assert (built.to_dict() if built else None) == (
+            oracle_built.to_dict() if oracle_built else None
+        )
