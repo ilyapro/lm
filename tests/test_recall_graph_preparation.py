@@ -239,23 +239,36 @@ def test_warm_source_keeps_the_independent_low_degree_frontier(tmp_path, monkeyp
 
 
 class GraphViews(MemoryRecallService):
-    def _walk_graph(self, *args, neighbors_for_nodes, source_pass=False, **kwargs):
+    def __init__(self, store):
+        super().__init__(store, embedder=Encoder())
+        self.views = []
+
+    def _walk_graph(self, *args, neighbors_for_nodes, **kwargs):
         def capture(ids):
             view = neighbors_for_nodes(ids)
-            self.views.append((source_pass, ids, view))
+            self.views.append((ids, view))
             return view
 
-        super()._walk_graph(*args, neighbors_for_nodes=capture, source_pass=source_pass, **kwargs)
+        super()._walk_graph(*args, neighbors_for_nodes=capture, **kwargs)
 
 
 @pytest.mark.parametrize("fallback", [False, True])
-@pytest.mark.parametrize("case", ["same", "drop", "partial", "untied", "projected"])
-def test_source_frontier_order_and_reads_match_independent_recall(tmp_path, monkeypatch, fallback, case):
+@pytest.mark.parametrize(("case", "incoming", "outgoing", "source_reads"), [
+    ("same", 1, 1, []),
+    ("drop", 1, 1, [("c",)]),
+    ("drop", 0.6, 1, []),
+    ("partial", 1, 1, [("c",), ("a", "c")]),
+    ("partial", 0.6, 1, [("c",)]),
+    ("projected", 0.6, 0.8, [("c",), ("a", "c")]),
+])
+def test_source_frontier_order_and_reads_match_independent_recall(
+    tmp_path, monkeypatch, fallback, case, incoming, outgoing, source_reads,
+):
     with MemoryStore(tmp_path / "graph.sqlite3") as store:
         with store.transaction():
             # A task match seeds discovery only. With two seed slots the
             # task-only root 0 displaces c until the source walk.
-            if case in ("partial", "untied"):
+            if case == "partial":
                 node(store, "0", task="needle")
                 monkeypatch.setattr(retrieval, "GRAPH_SEED_LIMIT", 2)
             node(store, "a", content="a" if case == "drop" else "needle alpha", task="needle")
@@ -263,10 +276,8 @@ def test_source_frontier_order_and_reads_match_independent_recall(tmp_path, monk
             node(store, "d")
             node(store, "x")
             metadata = {"basis": "cluster"} if case == "projected" else {}
-            store.create_connection("c", "d", "related", weight=0.8 if case == "projected" else 1,
-                                    metadata=metadata)
-            store.create_connection("a", "c", "related", weight=0.6 if case in ("untied", "projected") else 1,
-                                    metadata=metadata)
+            store.create_connection("c", "d", "related", weight=outgoing, metadata=metadata)
+            store.create_connection("a", "c", "related", weight=incoming, metadata=metadata)
             store.create_connection("c", "x", "related", weight=0.5, metadata={"basis": "co_access"})
             store.connection.execute("UPDATE connections SET created_at = '2000-01-01'")
         assert store.cacheable_read
@@ -283,44 +294,48 @@ def test_source_frontier_order_and_reads_match_independent_recall(tmp_path, monk
             return read(ids, **kwargs)
 
         monkeypatch.setattr(store, "_read_recall_connections", record)
-
-        def run():
-            service = GraphViews(store, embedder=Encoder())
-            service.views = []
-            return recall(service), service.views
-
-        actual = run()
+        service = GraphViews(store)
+        actual = recall(service)
         actual_reads = reads.copy()
         monkeypatch.setattr(MemoryStore, "cacheable_read", property(lambda self: False))
-        assert actual == run()
-        discovery = ("0", "a") if case in ("partial", "untied") else ("a", "c")
-        source_reads = {
-            "same": [], "drop": [("c",)], "partial": [("c",), ("a", "c")],
-            "untied": [("c",)], "projected": [("c",), ("a", "c")],
-        }
-        assert actual_reads == [(discovery, False)] + [(ids, True) for ids in source_reads[case]]
+        oracle = GraphViews(store)
+        assert actual == recall(oracle)
+        assert service.views == oracle.views
+        discovery = ("0", "a") if case == "partial" else ("a", "c")
+        assert actual_reads == [(discovery, False)] + [(ids, True) for ids in source_reads]
 
 
 @pytest.mark.parametrize("size", [400, 401])
-def test_multibatch_order_is_local_to_the_whole_frontier(tmp_path, monkeypatch, size):
+def test_anchor_path_uses_its_own_frontier_across_batch_boundary(tmp_path, monkeypatch, size):
     with MemoryStore(tmp_path / "graph.sqlite3") as store:
         with store.transaction():
-            candidates = {}
-            for name in [f"a{i}" for i in range(size - 1)] + ["z"]:
-                candidates[name] = retrieval._Candidate(
-                    node(store, name), bm25_score=1, lexical_score=float(name == "z"),
-                )
+            for i in range(3):
+                node(store, f"root{i}", content=f"needle root{i}")
+            for i, name in enumerate([f"a{j}" for j in range(size - 1)] + ["z"]):
+                node(store, name)
+                store.create_connection(f"root{i % 3}", name, "related", weight=0.2)
             node(store, "zz")
+            node(store, "join")
+            # At 401, a0->z arrives one batch before z->zz. Both routes
+            # to join have equal strength, so anchor order selects the path.
             store.create_connection("a0", "z", "related", weight=0.5)
             store.create_connection("z", "zz", "related")
-        monkeypatch.setattr(retrieval, "GRAPH_SEED_LIMIT", size)
-        service = GraphViews(store, embedder=Encoder())
-        service.views = []
-        service._collect_graph(resolve_scope(scope="project:graph"), candidates,
-                               max_depth=1, causal_mode=False)
-        views = [view["z"] for _, _, view in service.views]
-        assert [key for key, _ in views[0]] == (["a0", "zz"] if size > 400 else ["zz", "a0"])
-        assert [key for key, _ in views[1]] == ["zz", "a0"]
+            store.create_connection("a0", "join", "related")
+            store.create_connection("zz", "join", "related", weight=0.5)
+            anchor(store, "z")
+
+        def run(service):
+            return service.memory_recall(
+                "needle", scope="project:graph", depth=2, max_results=10,
+                log_access=False, log_event=False,
+            )
+
+        service = GraphViews(store)
+        actual = run(service)
+        assert len(service.views[1][0]) == size
+        assert next(r.path for r in actual if r.node.id == "join") == ("z", "zz", "join")
+        monkeypatch.setattr(MemoryStore, "cacheable_read", property(lambda self: False))
+        assert actual == run(GraphViews(store))
 
 
 def test_missing_neighbor_after_observation_is_filtered(tmp_path, monkeypatch):
