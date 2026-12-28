@@ -255,9 +255,9 @@ def teach_before_validity_read(store, monkeypatch, teach):
     read_pairs = store.list_supersedes_pairs
     corrections = []
     with ThreadPoolExecutor(max_workers=1) as executor, monkeypatch.context() as patch:
-        def teach_then_read_pairs(ids):
+        def teach_then_read_pairs(ids, **kwargs):
             corrections.append(executor.submit(asyncio.run, teach()).result(timeout=30))
-            return read_pairs(ids)
+            return read_pairs(ids, **kwargs)
 
         patch.setattr(store, "list_supersedes_pairs", teach_then_read_pairs)
         yield corrections

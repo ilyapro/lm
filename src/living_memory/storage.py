@@ -4306,55 +4306,48 @@ class MemoryStore:
         return reasons
 
     def list_supersedes_pairs(
-        self, node_ids: Iterable[str], *, for_recall: bool = False,
+        self, node_ids: Iterable[str], *, for_recall: bool = False, incoming_only: bool = False,
     ) -> list[tuple[str, str]]:
-        """Return unique (correction, original) pairs touching any requested id.
+        """Return sorted unique (correction, original) pairs, excluding duplicates.
 
-        Both directions matter even when the counterpart is decayed or outside
-        the caller's scope. Endpoint indexes keep a small selection from walking
-        the type-wide covering index. Known duplicate bookkeeping is excluded.
-        Return pairs in source, target order.
+        Validity selects originals only. Ranking needs both directions even
+        when the counterpart is decayed or outside the caller's scope.
         """
-
         id_set = set(node_ids)
         if not id_set:
             return []
-        # Ranking amortizes the index across recalls even for a single batch.
-        build = len(id_set) > _VALIDITY_BATCH_SIZE or (
-            for_recall and (len(id_set) >= 16 or self._active_node_meta is not None)
+        # Selected originals can reuse a current index but never build the whole graph.
+        build = not incoming_only and (
+            len(id_set) > _VALIDITY_BATCH_SIZE
+            or (for_recall and (len(id_set) >= 16 or self._active_node_meta is not None))
         )
         idx = self._get_supersedes_index(build=build)
+        pairs: set[tuple[str, str]] = set()
         if idx is not None:
-            pairs: set[tuple[str, str]] = set()
-            by_src = idx.targets_by_source
-            by_tgt = idx.sources_by_target
             for nid in id_set:
-                targets = by_src.get(nid)
-                if targets is not None:
-                    for tgt in targets:
+                for src in idx.sources_by_target.get(nid, ()):
+                    pairs.add((src, nid))
+                if not incoming_only:
+                    for tgt in idx.targets_by_source.get(nid, ()):
                         pairs.add((nid, tgt))
-                sources = by_tgt.get(nid)
-                if sources is not None:
-                    for src in sources:
-                        pairs.add((src, nid))
             return sorted(pairs)
 
-        pairs = set()
         predicate = correction_sql()
         for batch in _node_read_batches(id_set, batch_size=_VALIDITY_BATCH_SIZE):
             placeholders = ",".join("?" for _ in batch)
-            rows = self._conn.execute(
-                f"""
-                SELECT source_id, target_id
-                FROM connections INDEXED BY idx_connections_source_type
-                WHERE source_id IN ({placeholders}) AND {predicate}
-                UNION ALL
+            sql = f"""
                 SELECT source_id, target_id
                 FROM connections INDEXED BY idx_connections_target_type
                 WHERE target_id IN ({placeholders}) AND {predicate}
-                """,
-                batch + batch,
-            )
+            """
+            if not incoming_only:
+                sql += f"""
+                    UNION ALL
+                    SELECT source_id, target_id
+                    FROM connections INDEXED BY idx_connections_source_type
+                    WHERE source_id IN ({placeholders}) AND {predicate}
+                """
+            rows = self._conn.execute(sql, batch if incoming_only else batch + batch)
             pairs.update((str(row["source_id"]), str(row["target_id"])) for row in rows)
         return sorted(pairs)
 
