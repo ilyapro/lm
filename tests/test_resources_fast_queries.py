@@ -503,7 +503,7 @@ def test_density_finishes_in_the_scan_snapshot(tmp_path, report, failure):
     with MemoryStore(path) as writer, health_audit.open_read_only_store(path) as reader:
         assert writer.connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         for i, text in enumerate(("a", "b", "a")):
-            writer.create_node(node_id=str(i), level="trace", content=text * 200)
+            writer.create_node(node_id=str(i), level="trace", content=text * 200, context={"agent": str(i)})
         conn = reader.connection
         conn.execute("PRAGMA query_only = ON")
         scanned = 0
