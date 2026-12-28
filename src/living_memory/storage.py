@@ -161,13 +161,13 @@ _RETIRED_RECALL_EVENT_INDEXES: tuple[str, ...] = (
 def _recall_label_key(label: str) -> str:
     """Bound index space even for task descriptions spanning multiple pages.
 
-    Keep both ends (including bytes past embedded NULs). The complete label
-    predicate still decides equality when two long labels share their ends.
+    Keep the length and both ends, including bytes past embedded NULs.
+    Full equality still distinguishes long labels differing in the middle.
     """
     raw = f"CAST({label} AS BLOB)"
     return (
-        f"CASE WHEN length({raw}) <= 64 THEN {label} "
-        f"ELSE CAST(substr({raw}, 1, 32) || substr({raw}, -32) AS BLOB) END"
+        f"CASE WHEN length({raw}) <= 192 THEN {label} "
+        f"ELSE CAST(length({raw}) || substr({raw}, 1, 96) || substr({raw}, -96) AS BLOB) END"
     )
 
 
