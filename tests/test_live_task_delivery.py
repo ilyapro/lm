@@ -476,3 +476,381 @@ def test_compare_contribution_in_successor(isolated_reader, tmp_path):
     assert code == 1, report
     assert report["contribution"]["status"] == report["disk"]["status"] == "match"
     assert report["process"]["status"] == "mismatch"
+
+
+def _load_observer(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import observe_live_task_recall as observer
+    return observer
+
+
+def test_installed_inventory_rule_matches_for_compare_and_native(tmp_path: Path, monkeypatch) -> None:
+    observer = _load_observer(monkeypatch)
+    root = tmp_path / "checkout"
+    pkg = root / "src/living_memory"
+    pkg.mkdir(parents=True)
+    source = {
+        "src/living_memory/server.py": b"x = 1\n",
+        "src/living_memory/__init__.py": b"",
+        "pyproject.toml": b"[project]\nname = 'lm'\n",
+    }
+    for relative, data in source.items():
+        (root / relative).write_bytes(data)
+
+    late_proc = {"pid": os.getpid(), "start_ticks": str(int(1e12)), "boot_id": "fixture"}
+    early_proc = {"pid": os.getpid(), "start_ticks": "0", "boot_id": "fixture"}
+
+    assert observer._disk_comparison(root, source) == {
+        "status": "match", "different_paths": [], "candidate_files": 3,
+    }
+    state = observer._installed_sources(root, source, late_proc)
+    assert set(state) == set(source)
+
+    # Timestamps only constrain native _installed_sources, not _disk_comparison.
+    assert observer._disk_comparison(root, source)["status"] == "match"
+    with pytest.raises(observer.ObservationError):
+        observer._installed_sources(root, source, early_proc)
+
+    # Extra .py file (top-level or nested) fails both compare and native.
+    extra = pkg / "extra.py"
+    extra.write_bytes(b"extra = True\n")
+    assert observer._disk_comparison(root, source) == {
+        "status": "mismatch", "different_paths": ["src/living_memory/extra.py"], "candidate_files": 3,
+    }
+    with pytest.raises(observer.ObservationError):
+        observer._installed_sources(root, source, late_proc)
+    extra.unlink()
+
+    nested = pkg / "sub/extra.py"
+    nested.parent.mkdir()
+    nested.write_bytes(b"nested = True\n")
+    assert observer._disk_comparison(root, source)["different_paths"] == ["src/living_memory/sub/extra.py"]
+    with pytest.raises(observer.ObservationError):
+        observer._installed_sources(root, source, late_proc)
+    shutil.rmtree(nested.parent)
+
+    # Symlinked source file with identical target bytes is still rejected without following.
+    outside = tmp_path / "outside.py"
+    outside.write_bytes(source["src/living_memory/server.py"])
+    server_path = pkg / "server.py"
+    server_path.unlink()
+    server_path.symlink_to(outside)
+    assert observer._disk_comparison(root, source) == {
+        "status": "mismatch", "different_paths": ["src/living_memory/server.py"], "candidate_files": 3,
+    }
+    with pytest.raises(observer.ObservationError):
+        observer._installed_sources(root, source, late_proc)
+    server_path.unlink()
+    server_path.write_bytes(source["src/living_memory/server.py"])
+
+    # Symlinked pyproject.toml is rejected as mismatch/error without following.
+    outside_toml = tmp_path / "outside.toml"
+    outside_toml.write_bytes(source["pyproject.toml"])
+    toml_path = root / "pyproject.toml"
+    toml_path.unlink()
+    toml_path.symlink_to(outside_toml)
+    assert observer._disk_comparison(root, source) == {
+        "status": "mismatch", "different_paths": ["pyproject.toml"], "candidate_files": 3,
+    }
+    with pytest.raises(observer.ObservationError):
+        observer._installed_sources(root, source, late_proc)
+    toml_path.unlink()
+    toml_path.write_bytes(source["pyproject.toml"])
+
+    # Linked directory inside package raises ObservationError (unknown in compare, error in native).
+    outside_dir = tmp_path / "outside-dir"
+    outside_dir.mkdir()
+    linked_dir = pkg / "linked"
+    linked_dir.symlink_to(outside_dir)
+    with pytest.raises(observer.ObservationError):
+        observer._disk_comparison(root, source)
+    with pytest.raises(observer.ObservationError):
+        observer._installed_sources(root, source, late_proc)
+    linked_dir.unlink()
+
+    # Symlinked package root raises ObservationError.
+    linked_root = tmp_path / "linked-checkout"
+    (linked_root / "src").mkdir(parents=True)
+    (linked_root / "src/living_memory").symlink_to(pkg)
+    (linked_root / "pyproject.toml").write_bytes(source["pyproject.toml"])
+    with pytest.raises(observer.ObservationError):
+        observer._disk_comparison(linked_root, source)
+    with pytest.raises(observer.ObservationError):
+        observer._installed_sources(linked_root, source, late_proc)
+
+
+def test_installed_inventory_handles_fifo_and_replacements_in_bounded_child(tmp_path: Path) -> None:
+    child_code = """
+import os, signal, sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+import observe_live_task_recall as obs
+
+signal.alarm(2)
+base = Path(sys.argv[2])
+source = {
+    "src/living_memory/server.py": b"x = 1\\n",
+    "src/living_memory/__init__.py": b"",
+    "pyproject.toml": b"[project]\\nname = 'lm'\\n",
+}
+proc = {"pid": os.getpid(), "start_ticks": str(int(1e12)), "boot_id": "fixture"}
+
+def make_checkout(name: str) -> Path:
+    root = base / name
+    (root / "src/living_memory").mkdir(parents=True)
+    for rel, data in source.items():
+        (root / rel).write_bytes(data)
+    return root
+
+# 1. Static writerless FIFO replacing server.py and pyproject.toml.
+fifo_root = make_checkout("fifo")
+(fifo_root / "src/living_memory/server.py").unlink()
+os.mkfifo(fifo_root / "src/living_memory/server.py")
+disk = obs._disk_comparison(fifo_root, source)
+assert disk == {"status": "mismatch", "different_paths": ["src/living_memory/server.py"], "candidate_files": 3}, disk
+try:
+    obs._installed_sources(fifo_root, source, proc)
+except obs.ObservationError:
+    pass
+else:
+    raise AssertionError("FIFO server.py was accepted")
+
+# 2. Race: regular file replaced by writerless FIFO between lstat and open.
+race_fifo = make_checkout("race-fifo")
+real_open = os.open
+swapped = False
+def swap_to_fifo(path, flags, mode=0o777, *, dir_fd=None):
+    global swapped
+    if path == "server.py" and not swapped:
+        swapped = True
+        target = race_fifo / "src/living_memory/server.py"
+        tmp_fifo = race_fifo / "src/living_memory/.fifo-swap"
+        os.mkfifo(tmp_fifo)
+        os.replace(tmp_fifo, target)
+    return real_open(path, flags, mode, dir_fd=dir_fd)
+
+os.open = swap_to_fifo
+try:
+    disk = obs._disk_comparison(race_fifo, source)
+    assert disk == {"status": "mismatch", "different_paths": ["src/living_memory/server.py"], "candidate_files": 3}, disk
+finally:
+    os.open = real_open
+
+# 3. Race: regular file replaced by symlink between lstat and open.
+race_link = make_checkout("race-link")
+outside = base / "outside.py"
+outside.write_bytes(source["src/living_memory/server.py"])
+swapped = False
+def swap_to_link(path, flags, mode=0o777, *, dir_fd=None):
+    global swapped
+    if path == "server.py" and not swapped:
+        swapped = True
+        target = race_link / "src/living_memory/server.py"
+        tmp_link = race_link / "src/living_memory/.link-swap"
+        tmp_link.symlink_to(outside)
+        os.replace(tmp_link, target)
+    return real_open(path, flags, mode, dir_fd=dir_fd)
+
+os.open = swap_to_link
+try:
+    disk = obs._disk_comparison(race_link, source)
+    assert disk == {"status": "mismatch", "different_paths": ["src/living_memory/server.py"], "candidate_files": 3}, disk
+finally:
+    os.open = real_open
+
+# 4. Race: regular file atomically replaced during read (after open, before post-read lstat).
+race_replace = make_checkout("race-replace")
+real_read = os.read
+replaced = False
+def replace_during_read(fd, length):
+    global replaced
+    data = real_read(fd, length)
+    if not replaced and data == source["src/living_memory/server.py"]:
+        replaced = True
+        tmp_file = race_replace / "src/living_memory/.new-server.py"
+        tmp_file.write_bytes(b"x = 2\\n")
+        os.replace(tmp_file, race_replace / "src/living_memory/server.py")
+    return data
+
+os.read = replace_during_read
+try:
+    try:
+        obs._disk_comparison(race_replace, source)
+    except obs.ObservationError:
+        pass
+    else:
+        raise AssertionError("mid-read replacement was not rejected")
+finally:
+    os.read = real_read
+
+# 5. Race: opened src/living_memory directory renamed right before scandir,
+#    expected bytes written only into the detached directory.
+race_pkg = make_checkout("race-pkg")
+pkg_dir = race_pkg / "src/living_memory"
+(pkg_dir / "server.py").write_bytes(b"wrong\\n")
+assert obs._disk_comparison(race_pkg, source)["status"] == "mismatch"
+real_scandir = os.scandir
+pkg_swapped = False
+def swap_package_dir(fd):
+    global pkg_swapped
+    if not pkg_swapped and isinstance(fd, int) and os.path.samestat(os.fstat(fd), pkg_dir.stat()):
+        pkg_swapped = True
+        pkg_dir.rename(race_pkg / "detached-pkg")
+        (race_pkg / "detached-pkg/server.py").write_bytes(source["src/living_memory/server.py"])
+        pkg_dir.mkdir()
+        (pkg_dir / "server.py").write_bytes(b"changed\\n")
+    return real_scandir(fd)
+
+os.scandir = swap_package_dir
+try:
+    try:
+        obs._disk_comparison(race_pkg, source)
+    except obs.ObservationError:
+        pass
+    else:
+        raise AssertionError("swapped package directory was falsely accepted")
+finally:
+    os.scandir = real_scandir
+assert obs._disk_comparison(race_pkg, source)["status"] == "mismatch"
+
+# 6. Race: opened nested subdirectory renamed right before scandir.
+nested_source = {**source, "src/living_memory/sub/mod.py": b"y = 1\\n"}
+race_sub = make_checkout("race-sub")
+sub_dir = race_sub / "src/living_memory/sub"
+sub_dir.mkdir()
+(sub_dir / "mod.py").write_bytes(b"wrong\\n")
+sub_swapped = False
+def swap_sub_dir(fd):
+    global sub_swapped
+    if not sub_swapped and isinstance(fd, int) and os.path.samestat(os.fstat(fd), sub_dir.stat()):
+        sub_swapped = True
+        sub_dir.rename(race_sub / "detached-sub")
+        (race_sub / "detached-sub/mod.py").write_bytes(nested_source["src/living_memory/sub/mod.py"])
+        sub_dir.mkdir()
+        (sub_dir / "mod.py").write_bytes(b"changed\\n")
+    return real_scandir(fd)
+
+os.scandir = swap_sub_dir
+try:
+    try:
+        obs._installed_sources(race_sub, nested_source, proc)
+    except obs.ObservationError:
+        pass
+    else:
+        raise AssertionError("swapped nested directory was falsely accepted")
+finally:
+    os.scandir = real_scandir
+
+print("OK")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", child_code, str(ROOT / "scripts"), str(tmp_path)],
+        env=_isolated_env(ROOT / "src"),
+        text=True, capture_output=True, timeout=15,
+    )
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.stdout.strip() == "OK"
+
+
+def test_native_projection_rejects_extra_installed_source(
+    isolated_reader: dict, tmp_path: Path,
+) -> None:
+    cases = tmp_path / "native-private.json"
+    cases.write_text(json.dumps({"queries": [
+        {"query": PRIVATE_QUERY, "expected_node_id": isolated_reader["node_id"]},
+    ]}))
+    extra = isolated_reader["repo"] / "src/living_memory/extra.py"
+    output = tmp_path / "extra-receipt.json"
+    extra.write_text("extra = True\n")
+    try:
+        code, report = _compare(isolated_reader)
+        assert code == 1, report
+        assert report["disk"]["status"] == "mismatch"
+        assert report["disk"]["different_paths"] == ["src/living_memory/extra.py"]
+        assert report["process"]["status"] == "match"
+
+        result = _invoke(isolated_reader, cases, output, native=True)
+        assert result.returncode == 2
+        assert not output.exists()
+        assert "CANNOT CHECK" in result.stderr
+        emitted = result.stdout + result.stderr
+        assert PRIVATE_QUERY not in emitted
+        assert isolated_reader["env"]["LM_AUTH_TOKEN"] not in emitted
+    finally:
+        extra.unlink(missing_ok=True)
+
+
+def test_compare_reports_unknown_for_linked_package_while_preserving_process(
+    isolated_reader: dict, tmp_path: Path,
+) -> None:
+    installed = tmp_path / "linked-install"
+    (installed / "src").mkdir(parents=True)
+    (installed / "src/living_memory").symlink_to(isolated_reader["repo"] / "src/living_memory")
+    shutil.copyfile(isolated_reader["repo"] / "pyproject.toml", installed / "pyproject.toml")
+
+    code, report = _compare(isolated_reader, installed)
+    assert code == 2, report
+    assert report["disk"] == {"status": "unknown", "reason": "installed sources unavailable"}
+    assert report["process"]["status"] == "match"
+
+
+def test_published_sources_batched_matches_git_show_and_preserves_errors(
+    published_repo: dict[str, Path | str], tmp_path: Path, monkeypatch,
+) -> None:
+    observer = _load_observer(monkeypatch)
+    repo = Path(published_repo["root"])
+    commit = str(published_repo["commit"])
+
+    calls: list[tuple[str, ...]] = []
+    real_git = observer._git
+
+    def counting_git(root, *args, **kwargs):
+        calls.append(args)
+        return real_git(root, *args, **kwargs)
+
+    monkeypatch.setattr(observer, "_git", counting_git)
+    batched = observer._published_sources(repo, commit)
+    assert len(calls) == 3, calls
+    assert len(batched) >= 3
+
+    monkeypatch.setattr(observer, "_git", real_git)
+    for path, content in batched.items():
+        expected = subprocess.check_output(
+            ["git", "--no-replace-objects", "-C", str(repo), "show", f"{commit}:{path}"],
+        )
+        assert content == expected, path
+
+    # Duplicate empty blobs (two empty __init__.py) and nested package modules.
+    small = tmp_path / "small"
+    (small / "src/living_memory/sub").mkdir(parents=True)
+    (small / "src/living_memory/__init__.py").write_bytes(b"")
+    (small / "src/living_memory/sub/__init__.py").write_bytes(b"")
+    (small / "src/living_memory/server.py").write_bytes(b"a = 1\n")
+    (small / "pyproject.toml").write_bytes(b"[project]\nname = 'lm'\n")
+    _git(small, "init", "-q")
+    good_commit = _commit(small, "good")
+    loaded = observer._published_sources(small, good_commit)
+    assert loaded == {
+        "src/living_memory/__init__.py": b"",
+        "src/living_memory/sub/__init__.py": b"",
+        "src/living_memory/server.py": b"a = 1\n",
+        "pyproject.toml": b"[project]\nname = 'lm'\n",
+    }
+
+    # Missing pyproject.toml or pyproject.toml replaced by a directory raises ObservationError.
+    (small / "pyproject.toml").unlink()
+    missing_toml = _commit(small, "no toml")
+    with pytest.raises(observer.ObservationError):
+        observer._published_sources(small, missing_toml)
+
+    (small / "pyproject.toml").mkdir()
+    (small / "pyproject.toml/nested.txt").write_text("not a file")
+    dir_toml = _commit(small, "dir toml")
+    with pytest.raises(observer.ObservationError):
+        observer._published_sources(small, dir_toml)
+
+    # Non-commit object ID (tree) is rejected.
+    tree_oid = _git(small, "rev-parse", f"{good_commit}^{{tree}}")
+    with pytest.raises((observer.ObservationError, subprocess.CalledProcessError)):
+        observer._published_sources(small, tree_oid)

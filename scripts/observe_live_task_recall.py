@@ -22,6 +22,9 @@ from __future__ import annotations
 
 import argparse
 import ast
+from collections.abc import Iterator
+import contextlib
+import errno
 import hashlib
 import ipaddress
 import asyncio
@@ -31,6 +34,7 @@ import os
 from pathlib import Path
 import re
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -174,9 +178,10 @@ def _process_identity(pid: int) -> dict[str, Any]:
     }
 
 
-def _git(root: Path, *args: str) -> bytes:
+def _git(root: Path, *args: str, input: bytes | None = None) -> bytes:
     return subprocess.run(
-        ["git", "--no-replace-objects", "-C", str(root), *args], capture_output=True, check=True, timeout=20,
+        ["git", "--no-replace-objects", "-C", str(root), *args],
+        input=input, capture_output=True, check=True, timeout=20,
     ).stdout
 
 
@@ -222,11 +227,53 @@ def _verify_commit(root: Path, commit: str) -> None:
 
 def _published_sources(root: Path, commit: str) -> dict[str, bytes]:
     _verify_commit(root, commit)
-    paths = _git(root, "ls-tree", "--full-tree", "-rz", "--name-only", commit, "src/living_memory")
-    files = [os.fsdecode(path) for path in paths.split(b"\0") if path.endswith(b".py")]
-    if "src/living_memory/server.py" not in files or "src/living_memory/__init__.py" not in files:
+    tree = _git(root, "ls-tree", "--full-tree", "-rz", commit, "--", "src/living_memory", "pyproject.toml")
+    items: list[tuple[str, bytes]] = []
+    for record in tree.split(b"\0"):
+        if not record:
+            continue
+        meta, sep, raw_path = record.partition(b"\t")
+        if not sep:
+            raise ObservationError("candidate package unavailable")
+        parts = meta.split()
+        path = os.fsdecode(raw_path)
+        if path != "pyproject.toml" and not (
+            path.startswith("src/living_memory/") and path.endswith(".py")
+        ):
+            continue
+        if len(parts) != 3 or parts[1] != b"blob":
+            raise ObservationError("candidate package unavailable")
+        items.append((path, parts[2]))
+    names = {path for path, _ in items}
+    if not {"src/living_memory/server.py", "src/living_memory/__init__.py", "pyproject.toml"} <= names:
         raise ObservationError("candidate package unavailable")
-    return {path: _git(root, "show", f"{commit}:{path}") for path in [*files, "pyproject.toml"]}
+    query = b"".join(oid + b"\n" for _, oid in items)
+    raw = _git(root, "cat-file", "--batch", input=query)
+    offset = 0
+    sources: dict[str, bytes] = {}
+    for path, expected_oid in items:
+        try:
+            newline = raw.index(b"\n", offset)
+        except ValueError as exc:
+            raise ObservationError("candidate sources unavailable") from exc
+        header = raw[offset:newline].split()
+        if (
+            len(header) != 3
+            or header[0] != expected_oid
+            or header[1] != b"blob"
+            or not header[2].isdigit()
+        ):
+            raise ObservationError("candidate sources unavailable")
+        size = int(header[2])
+        start = newline + 1
+        end = start + size
+        if end >= len(raw) or raw[end:end + 1] != b"\n":
+            raise ObservationError("candidate sources unavailable")
+        sources[path] = raw[start:end]
+        offset = end + 1
+    if offset != len(raw):
+        raise ObservationError("candidate sources unavailable")
+    return sources
 
 
 def _candidate_identity(source: dict[str, bytes], installed_root: Path) -> dict[str, Any]:
@@ -275,9 +322,154 @@ instance.memory_store.close()
     return identity
 
 
+def _stat_identity(st: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+@contextlib.contextmanager
+def _open_bound_dir(
+    path: str | Path, *, dir_fd: int | None = None, required: bool = False,
+) -> Iterator[int | None]:
+    try:
+        initial = os.lstat(path, dir_fd=dir_fd)
+    except FileNotFoundError as exc:
+        if required:
+            raise ObservationError("installed source changed during read") from exc
+        yield None
+        return
+    if stat.S_ISLNK(initial.st_mode):
+        message = (
+            "installed package contains a linked directory"
+            if required else "installed package escaped checkout"
+        )
+        raise ObservationError(message)
+    if not stat.S_ISDIR(initial.st_mode):
+        if required:
+            raise ObservationError("installed source changed during read")
+        yield None
+        return
+    try:
+        fd = os.open(
+            path,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            dir_fd=dir_fd,
+        )
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            message = (
+                "installed package contains a linked directory"
+                if required else "installed package escaped checkout"
+            )
+            raise ObservationError(message) from exc
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            raise ObservationError("installed source changed during read") from exc
+        raise
+    try:
+        before = os.fstat(fd)
+        if not os.path.samestat(initial, before):
+            raise ObservationError("installed source changed during read")
+        yield fd
+        try:
+            current = os.lstat(path, dir_fd=dir_fd)
+        except FileNotFoundError as exc:
+            raise ObservationError("installed source changed during read") from exc
+        if not stat.S_ISDIR(current.st_mode) or not os.path.samestat(before, current):
+            raise ObservationError("installed source changed during read")
+    finally:
+        os.close(fd)
+
+
+def _read_regular_file(dir_fd: int, name: str) -> tuple[bytes, os.stat_result] | None:
+    initial = os.lstat(name, dir_fd=dir_fd)
+    if not stat.S_ISREG(initial.st_mode):
+        return None
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    try:
+        fd = os.open(name, flags, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENXIO):
+            return None
+        if exc.errno == errno.ENOENT:
+            raise ObservationError("installed source changed during read") from exc
+        raise
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            return None
+        chunks: list[bytes] = []
+        while chunk := os.read(fd, 65536):
+            chunks.append(chunk)
+        after = os.fstat(fd)
+    finally:
+        os.close(fd)
+    try:
+        current = os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError as exc:
+        raise ObservationError("installed source changed during read") from exc
+    if (
+        _stat_identity(initial) != _stat_identity(before)
+        or _stat_identity(before) != _stat_identity(after)
+        or _stat_identity(after) != _stat_identity(current)
+    ):
+        raise ObservationError("installed source changed during read")
+    return b"".join(chunks), after
+
+
+def _read_installed_inventory(
+    root: Path, expected: dict[str, bytes],
+) -> dict[str, tuple[bytes, os.stat_result] | None]:
+    root = root.resolve(strict=True)
+    if not root.is_dir():
+        raise ObservationError("installed root unavailable")
+    installed: dict[str, tuple[bytes, os.stat_result] | None] = {}
+
+    def walk(dir_fd: int, prefix: str) -> None:
+        with os.scandir(dir_fd) as entries:
+            for entry in entries:
+                name = entry.name
+                relative = f"{prefix}/{name}"
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except FileNotFoundError as exc:
+                    raise ObservationError("installed source changed during read") from exc
+                if stat.S_ISLNK(st.st_mode):
+                    if name.endswith(".py"):
+                        installed[relative] = None
+                    elif entry.is_dir(follow_symlinks=True):
+                        raise ObservationError("installed package contains a linked directory")
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    with _open_bound_dir(name, dir_fd=dir_fd, required=True) as sub_fd:
+                        assert sub_fd is not None
+                        walk(sub_fd, relative)
+                    continue
+                if not name.endswith(".py"):
+                    continue
+                if relative not in expected:
+                    installed[relative] = None
+                    continue
+                try:
+                    installed[relative] = _read_regular_file(dir_fd, name)
+                except FileNotFoundError as exc:
+                    raise ObservationError("installed source changed during read") from exc
+
+    with _open_bound_dir(root, required=True) as root_fd:
+        assert root_fd is not None
+        try:
+            installed["pyproject.toml"] = _read_regular_file(root_fd, "pyproject.toml")
+        except FileNotFoundError:
+            pass
+        with _open_bound_dir("src", dir_fd=root_fd) as src_fd:
+            if src_fd is not None:
+                with _open_bound_dir("living_memory", dir_fd=src_fd) as package_fd:
+                    if package_fd is not None:
+                        walk(package_fd, "src/living_memory")
+    return installed
+
+
 def _installed_sources(
     root: Path, source: dict[str, bytes], process: dict[str, Any],
-) -> dict[str, tuple[int, int, str]]:
+) -> dict[str, tuple[int, int, int, int, str]]:
     boot_seconds = next(
         int(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines()
         if line.startswith("btime ")
@@ -285,20 +477,21 @@ def _installed_sources(
     started_ns = boot_seconds * 1_000_000_000 + (
         int(process["start_ticks"]) * 1_000_000_000 // os.sysconf("SC_CLK_TCK")
     )
+    installed = _read_installed_inventory(root, source)
+    if set(installed) != set(source):
+        raise ObservationError("installed source differs or changed after reader start")
     state = {}
     for relative, expected in source.items():
-        path = root / relative
-        if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
-            raise ObservationError("installed source escaped checkout")
-        before = path.stat()
-        actual = path.read_bytes()
-        after = path.stat()
-        if (
-            actual != expected or before != after
-            or after.st_mtime_ns >= started_ns or after.st_ctime_ns >= started_ns
-        ):
+        entry = installed[relative]
+        if entry is None:
             raise ObservationError("installed source differs or changed after reader start")
-        state[relative] = (after.st_mtime_ns, after.st_ctime_ns, hashlib.sha256(actual).hexdigest())
+        actual, st = entry
+        if actual != expected or st.st_mtime_ns >= started_ns or st.st_ctime_ns >= started_ns:
+            raise ObservationError("installed source differs or changed after reader start")
+        state[relative] = (
+            st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns,
+            hashlib.sha256(actual).hexdigest(),
+        )
     return state
 
 
@@ -420,29 +613,11 @@ def _connection_options(parser: argparse.ArgumentParser) -> None:
 
 
 def _disk_comparison(root: Path, source: dict[str, bytes]) -> dict[str, Any]:
-    root = root.resolve(strict=True)
-    if not root.is_dir():
-        raise ObservationError("installed root unavailable")
-
-    def raise_error(error: OSError) -> None:
-        raise error
-
-    package = root / "src/living_memory"
-    if not package.resolve().is_relative_to(root):
-        raise ObservationError("installed package escaped checkout")
-    actual = {"pyproject.toml"} if (root / "pyproject.toml").is_file() else set()
-    if package.is_dir():
-        for directory, dirs, files in os.walk(package, onerror=raise_error):
-            if any((Path(directory) / name).is_symlink() for name in dirs):
-                raise ObservationError("installed package contains a linked directory")
-            actual.update(str((Path(directory) / name).relative_to(root))
-                          for name in files if name.endswith(".py"))
-    different = set(source) ^ actual
-    for relative in source.keys() & actual:
-        path = root / relative
-        if path.is_symlink() or not path.is_file():
-            different.add(relative)
-        elif path.read_bytes() != source[relative]:
+    installed = _read_installed_inventory(root, source)
+    different = set(source) ^ set(installed)
+    for relative in source.keys() & installed.keys():
+        entry = installed[relative]
+        if entry is None or entry[0] != source[relative]:
             different.add(relative)
     return {"status": "mismatch" if different else "match",
             "different_paths": sorted(different), "candidate_files": len(source)}
