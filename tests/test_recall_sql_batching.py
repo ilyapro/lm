@@ -15,6 +15,7 @@ import pytest
 from fastmcp import Client
 
 import living_memory.retrieval as retrieval
+import living_memory.storage as storage
 from living_memory.embeddings import EncodedVector
 from living_memory.retrieval import MemoryRecallService, _Candidate
 from living_memory.scope import resolve_scope
@@ -391,6 +392,8 @@ def test_mcp_memory_recall_reduces_all_three_sql_hotspots_preserving_payload(
     monkeypatch.setenv("LIVING_MEMORY_EMBEDDING_BACKEND", "hash")
     monkeypatch.setenv("LM_DECAY_SWEEP_INTERVAL_SEC", "0")
 
+    now = "2026-01-01T00:00:00Z"
+    monkeypatch.setattr(storage, "_utc_now", lambda: now)
     seed_db = tmp_path / "seed.sqlite3"
     with MemoryStore(seed_db) as seed_store:
         server_init = create_mcp_server(seed_db)
@@ -437,6 +440,7 @@ def test_mcp_memory_recall_reduces_all_three_sql_hotspots_preserving_payload(
         return dest
 
     async def run_arm(db_path: Path, *, unbatched_oracle: bool) -> dict:
+        nonlocal now
         server = create_mcp_server(db_path)
         store = server.memory_store
         try:
@@ -474,7 +478,9 @@ def test_mcp_memory_recall_reduces_all_three_sql_hotspots_preserving_payload(
             counts = _count_sql(store)
             responses = {}
             async with Client(server) as client:
-                for view in ("knowledge", "full"):
+                # Transport matching requires a strictly later recall in both arms.
+                for second, view in enumerate(("knowledge", "full"), start=1):
+                    now = f"2026-01-01T00:00:0{second}Z"
                     resp = await client.call_tool(
                         "memory_recall",
                         {
