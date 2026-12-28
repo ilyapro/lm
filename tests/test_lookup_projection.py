@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 import threading
 
 from fastmcp import Client
@@ -78,7 +79,7 @@ def test_native_paired_projection_work_and_full_view(runtime, monkeypatch):
     assert full == node_to_dict(store.get_node(large.id)) | {
         "superseded": False, "superseded_by": [],
     }
-    assert small_bytes == large_bytes == len("[]")
+    assert small_bytes == large_bytes == 0
     assert selected_bytes == small_bytes + len(json.dumps("selected-task"))
     assert full_bytes > 4 * 1024 * 1024
     assert small_nodes == large_nodes == selected_nodes == []
@@ -266,6 +267,21 @@ def test_recall_provenance_matches_full_reader(runtime):
         actual = store.get_node_knowledge([node.id], for_recall=True)[node.id]["provenance"]
         assert actual == expected
         assert type(actual.get("supersedes")) is type(expected.get("supersedes"))
+
+
+def test_recall_rejects_oversized_integer_in_unselected_member(runtime):
+    limit = sys.get_int_max_str_digits()
+    if not limit:
+        pytest.skip("Python integer conversion is unlimited")
+    mcp, _ = runtime
+    store = mcp.memory_store
+    node = store.create_node(level="trace", content="Malformed history")
+    with store.transaction():
+        store.connection.execute(
+            "UPDATE nodes SET provenance = ? WHERE id = ?", ('{"other":' + "9" * (limit + 1) + "}", node.id),
+        )
+    with pytest.raises(ValueError):
+        store.get_node_knowledge([node.id], for_recall=True)
 
 
 def test_projection_uses_stored_corrections_and_shared_shaping(runtime):

@@ -3520,23 +3520,20 @@ class MemoryStore:
 
         params = []
         for column, key in fields.items():
-            path = None if "\x00" in key else _json_member_path(key)
-            params.append(path)
             source = column
             fallback = ""
             if for_recall and column == "provenance":
                 # Recall requires a Python-readable object before recording access.
                 # Keep JSON5, malformed text and legacy bytes out of SQLite paths.
-                source = "CASE WHEN typeof(provenance) = 'text' AND json_valid(provenance) THEN provenance END"
-                params.append(path)
+                valid = "typeof(provenance) = 'text' AND json_valid(provenance)"
+                source = f"CASE WHEN {valid} THEN provenance END"
                 fallback = (
-                    " WHEN typeof(provenance) != 'text' OR NOT json_valid(provenance) THEN provenance"
+                    f" WHEN NOT ({valid}) THEN provenance"
                     " WHEN json_type(provenance) != 'object' OR _lm_needs_python_json(provenance) THEN provenance"
-                    " WHEN json_type(provenance, ?) IS NULL THEN NULL"
                 )
             # SQLite paths take the first match and can alias a key at NUL.
             # Check decoded names together and let json.loads resolve ambiguity.
-            params.append(key)
+            params.extend((None if "\x00" in key else _json_member_path(key), key))
             columns += (
                 f", ({source}) -> ? AS {column}_value"
                 f", CASE WHEN {column} = '{{}}' THEN NULL{fallback}"
@@ -3566,14 +3563,14 @@ class MemoryStore:
                     raw = row[f"raw_{column}"]
                     if raw is not None:
                         obj = _json_loads(raw, {})
-                        if for_recall and column == "provenance" and not isinstance(obj, dict):
-                            node[column] = obj
-                        else:
-                            node[column] = {key: obj[key]} if key in obj else {}
+                        if isinstance(obj, dict):
+                            obj = {key: obj[key]} if key in obj else {}
+                        node[column] = obj
                     else:
                         value = row[f"{column}_value"]
                         node[column] = {key: _json_loads(value, None)} if value is not None else {}
-                node["provenance"]["corrections"] = _json_loads(row["corrections"], [])
+                corrections = row["corrections"]
+                node["provenance"]["corrections"] = [] if corrections == "[]" else _json_loads(corrections, [])
                 nodes[node["id"]] = node
         return nodes
 
