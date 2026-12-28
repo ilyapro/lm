@@ -49,7 +49,6 @@ ADDITIVE_OBJECTS = _ADDITIVE_TABLES | PENDING_RECALL_INDEXES | {
     "idx_recall_map_offers_time",
     "idx_recall_map_reads_event",
     "idx_recall_history_events_occurred",
-    "idx_recall_delivery_history_outcome_end",
     "idx_recall_feedback_marks_event",
     "idx_recall_feedback_marks_rejected_time",
     "idx_recall_feedback_marks_used_node_time",

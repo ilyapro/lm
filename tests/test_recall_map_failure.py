@@ -22,9 +22,7 @@ MAP_SCOPE = "project:mapdelivery"
 MAP_QUERY = "deployment failure database migration rollback"
 MAP_FAULTS = {
     "update": "BEFORE UPDATE OF recall_map ON recall_events",
-    "attribution": """BEFORE INSERT ON recall_delivery_history
-        WHEN (SELECT recall_map FROM recall_events
-              WHERE id=NEW.delivery_event_id) IS NOT NULL""",
+    "attribution": "BEFORE INSERT ON recall_map_observations WHEN NEW.action = 'offer'",
 }
 
 
@@ -135,9 +133,8 @@ def test_map_failure_preserves_selected_response_and_feedback(
             ids = [item.get("node", item)["id"] for item in actual["results"]]
             assert [item["node_id"] for item in json.loads(event[0])] == ids
             assert event[1] is None
-            # The three head results are outside the organic tail ledger.
             assert reader.execute(
-                "SELECT node_id FROM recall_delivery_history WHERE delivery_event_id=?",
+                "SELECT position FROM recall_map_observations WHERE action='offer' AND event_id=?",
                 (actual["recall_event_id"],),
             ).fetchall() == []
             assert reader.execute(

@@ -21,7 +21,6 @@ from living_memory.retrieval import MemoryRecallService, _Candidate
 from living_memory.scope import resolve_scope
 from living_memory.server import create_mcp_server
 from living_memory.storage import (
-    RECALL_DELIVERY_HISTORY_TABLE,
     MemoryStore,
     _scope_family,
     _weights_from_row,
@@ -510,22 +509,10 @@ def test_mcp_memory_recall_reduces_all_three_sql_hotspots_preserving_payload(
                     "SELECT scope, requested_scope, resolved_scopes, query, results, recall_map FROM recall_events ORDER BY rowid"
                 )
             ]
-            deliveries = [
-                (row["node_id"], row["scope"], row["task"], row["lookup_consumed"])
-                for row in store.connection.execute(
-                    f"""
-                    SELECT d.node_id, d.scope, d.task, d.lookup_consumed
-                    FROM {RECALL_DELIVERY_HISTORY_TABLE} d
-                    JOIN recall_events e ON e.id = d.delivery_event_id
-                    ORDER BY e.rowid, d.node_id
-                    """
-                )
-            ]
             return {
                 "responses": responses,
                 "counts": counts,
                 "events": events,
-                "deliveries": deliveries,
             }
         finally:
             server.auto_consolidation.close()
@@ -536,7 +523,6 @@ def test_mcp_memory_recall_reduces_all_three_sql_hotspots_preserving_payload(
 
     assert batched["responses"] == oracle["responses"]
     assert batched["events"] == oracle["events"]
-    assert batched["deliveries"] == oracle["deliveries"]
 
     # 2 recall calls ("knowledge" + "full"):
     # - connections: 1 SQL query per call (2 total), reusing discovery adjacencies in source_pass

@@ -451,20 +451,14 @@ def test_a_medoid_lookup_inside_the_window_resets_the_streak(
 
 
 def test_a_lookup_after_the_window_closes_is_not_evidence(store: MemoryStore) -> None:
-    """Control for the lookup probe, and the reason it borrows a window.
-
-    The bound is not this module's to invent: ``recall_delivery_history``
-    already correlates a lookup with the deliveries whose frozen
-    ``(delivered_at, outcome_end]`` range contains it, and the curtail rule
-    reads that verdict rather than recomputing one. Two consumers of "was this
-    delivery followed" with two definitions of the delivery's window would
-    disagree about the same delivery, which is worse than either answer.
-    """
-
     medoids = unread_deliveries(store, CURTAIL_STREAK, task_pattern=PATTERN)
 
+    store.record_recall_event(
+        query=IDLE_QUERY, scope=SCOPE,
+        ambient_context={"task_pattern": PATTERN, "transport_session_id": "reader"},
+    )
     store.record_lookup_event(
-        [medoids[1].id],
+        [medoids[1].id], transport_session_id="reader",
         occurred_at=datetime.now(UTC)
         + timedelta(hours=RECALL_DELIVERY_HISTORY_HORIZON_HOURS + 1),
     )
@@ -474,32 +468,6 @@ def test_a_lookup_after_the_window_closes_is_not_evidence(store: MemoryStore) ->
     )
 
     assert built is not None, "a lookup outside every window must not stop the collapse"
-    assert built.curtailed is True
-
-
-def test_an_unobservable_window_is_not_a_follow(store: MemoryStore) -> None:
-    """NULL is "we could not see", and it must not read as "somebody did".
-
-    Every window that closed before this database recorded its first lookup is
-    NULL in the ledger — honestly so. Counting NULL as evidence would hand a
-    free pass to every historical delivery and switch the rule off for exactly
-    the corpus it exists to describe, so the tri-state's unknown arm is
-    silence: those deliveries keep being judged by the two probes that always
-    judged them.
-    """
-
-    unread_deliveries(store, CURTAIL_STREAK, task_pattern=PATTERN)
-    ledger = store.connection.execute(
-        "SELECT lookup_consumed FROM recall_delivery_history"
-    ).fetchall()
-    assert ledger, "the deliveries reached the ledger"
-    assert all(row["lookup_consumed"] is None for row in ledger)
-
-    built = RecallMapBuilder(store).build(
-        residual(store), scope=SCOPE, task=turn(99), task_pattern=PATTERN
-    )
-
-    assert built is not None
     assert built.curtailed is True
 
 

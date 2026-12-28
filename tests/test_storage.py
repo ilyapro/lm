@@ -150,8 +150,8 @@ def test_storage_schema_has_uniform_nodes_fts_edges_indexes_and_weights(tmp_path
         assert "recall_events" in tables
         assert RECALL_HISTORY_EVENT_TABLE in tables
         assert RECALL_HISTORY_RESULT_TABLE not in tables
-        assert RECALL_DELIVERY_HISTORY_TABLE in tables
-        assert RECALL_DELIVERY_HISTORY_STATE_TABLE in tables
+        assert RECALL_DELIVERY_HISTORY_TABLE not in tables
+        assert RECALL_DELIVERY_HISTORY_STATE_TABLE not in tables
         assert RECALL_LOOKUP_EVENT_TABLE in tables
         assert "recall_fingerprints" not in tables
         assert "retrieval_weights" in tables
@@ -649,202 +649,42 @@ def _organic_tail(node_id: str, prefix: str) -> list[dict[str, object]]:
     ]
 
 
-@pytest.mark.parametrize(
-    ("delivery", "consumer", "hit"),
-    [
-        ("2026-03-01T01:00:00+01:00", "2026-03-01T00:00:00Z", 0),
-        ("2026-03-01T00:00:00.123456Z", "2026-03-02T00:00:00.123456Z", 1),
-        ("2026-03-01T00:00:00.123456Z", "2026-03-02T00:00:00.123457Z", 0),
-        ("1000-01-01T00:00:00Z", "1000-01-01T00:00:00.000001Z", 1),
-        ("9999-12-29T23:59:59Z", "9999-12-30T23:59:59Z", 1),
-    ],
-)
-def test_lookup_window_precision(monkeypatch, delivery, consumer, hit):
-    with MemoryStore(":memory:") as store:
-        store.record_lookup_event(["epoch"], occurred_at=delivery)
-        _record_event_at(
-            store, monkeypatch, delivery, results=_organic_tail("A", "D"), transport="T"
-        )
-        store.record_lookup_event(["A"], occurred_at=consumer)
-        assert _lookup_column(store, "A") == [hit]
-
-
-def test_attach_recall_map_adds_medoid_and_resolves_existing_lookup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    with MemoryStore(tmp_path / "memory.sqlite3") as store:
-        delivery = _record_event_at(
-            store,
-            monkeypatch,
-            "2026-02-01T00:00:00Z",
-            results=[{"node_id": "ONLY-A-HEAD-RESULT"}],
-            transport="map-transport",
-        )
-        store.record_lookup_event(["MAP-MEDOID"], occurred_at="2026-02-01T01:00:00Z")
-        store.attach_recall_map(
-            delivery.id,
-            {
-                "clusters": [
-                    {"medoid": {"node_id": "MAP-MEDOID"}},
-                    # The organic/map union de-duplicates within one event.
-                    {"medoid": {"node_id": "MAP-MEDOID"}},
-                ]
-            },
-        )
-
-        rows = store.connection.execute(
-            f"""SELECT delivery_event_id, node_id, lookup_consumed
-                FROM {RECALL_DELIVERY_HISTORY_TABLE}"""
-        ).fetchall()
-        assert [tuple(row) for row in rows] == [(delivery.id, "MAP-MEDOID", 1)]
-
-
-@pytest.mark.parametrize(
-    ("lookup_at", "expected"),
-    [
-        (None, [None, None]),
-        ("2026-02-02T00:00:01Z", [None, None]),
-        ("2026-02-02T00:00:00Z", [1, 0]),
-    ],
-)
-def test_attach_reuses_current_union_and_resolves_lookup_epoch(
-    tmp_path, monkeypatch, lookup_at, expected,
-):
-    with MemoryStore(tmp_path / "history.db") as store:
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_restore_event_times_for_lookup_work_without_decoding_bodies(tmp_path, monkeypatch, interrupted):
+    db = tmp_path / "events.db"
+    with MemoryStore(db) as store:
         event = _record_event_at(
-            store, monkeypatch, "2026-02-01T00:00:00Z",
-            results=_organic_tail("A", "test") + [{"node_id": "B"}],
+            store, monkeypatch, "2026-03-01T01:00:00.123456+01:00", results=[], transport="T",
         )
-        if lookup_at:
-            store.record_lookup_event(["A"], occurred_at=lookup_at)
+        with store.transaction():
+            store.connection.execute("UPDATE recall_events SET results = '{'")
+            if interrupted:
+                store.connection.execute("DELETE FROM recall_history_events")
+                store.connection.execute(_HISTORY_STATE)
+            else:
+                store.connection.execute("DROP TABLE recall_history_events")
 
-        def outcomes():
-            return [tuple(row) for row in store.connection.execute(
-                """SELECT node_id, lookup_consumed FROM recall_delivery_history
-                   WHERE delivery_event_id = ? ORDER BY node_id""", (event.id,)
-            )]
-
-        empty = {"clusters": [], "pool": 4}
-        overlap = {"clusters": [{"medoid": {"node_id": "B"}}], "pool": 3}
-        previous_payload = None
-        for payload in (empty, overlap, overlap, None):
-            before = store.connection.total_changes
-            prior = outcomes()
-            store.attach_recall_map(event.id, payload)
-            assert outcomes() == list(zip(("A", "B"), expected))
-            # Only a changed payload and its offer position need writes,
-            # plus any newly observable absence in the delivery ledger.
-            assert store.connection.total_changes - before == 2 * (previous_payload != payload) + sum(
-                old != new for (_, old), new in zip(prior, expected)
+    with MemoryStore(db) as store:
+        assert [tuple(row) for row in store.connection.execute(
+            "SELECT recall_event_id, occurred_at FROM recall_history_events"
+        )] == [(event.id, "2026-03-01T00:00:00.123456Z")]
+        for microsecond in (123455, 123456):
+            store.record_lookup_event(
+                ["A"], transport_session_id="T", occurred_at=f"2026-03-01T00:00:00.{microsecond}Z",
             )
-            previous_payload = payload
-            assert [row["recall_map"] for row in store.recent_recall_map_history()] == (
-                [payload] if payload is not None else []
-            )
-
-        extra = {"clusters": [{"medoid": {"node_id": "C"}}]}
-        for replacement in (empty, None):
-            store.attach_recall_map(event.id, extra)
-            assert [key for key, _ in outcomes()] == ["A", "B", "C"]
-            store.attach_recall_map(event.id, replacement)
-            assert outcomes() == list(zip(("A", "B"), expected))
-
-
-@pytest.mark.parametrize(
-    ("damage", "reason"),
-    [
-        ("DELETE FROM recall_history_events", "history_event_missing"),
-        ("UPDATE recall_events SET results = '{}'", "malformed_legacy_results"),
-        ("DELETE FROM recall_delivery_history", None),
-    ],
-)
-def test_attach_checks_stored_history_before_reusing_it(tmp_path, monkeypatch, damage, reason):
-    with MemoryStore(tmp_path / "history.db") as store:
-        event = _record_event_at(
-            store, monkeypatch, "2026-02-01T00:00:00Z", results=_organic_tail("A", "test")
-        )
-        # Remove dependents before the parent to keep the fixture referentially valid.
-        if reason == "history_event_missing":
-            store.connection.execute("DELETE FROM recall_delivery_history")
-        store.connection.execute(damage)
-        store.attach_recall_map(event.id, {"clusters": []})
-        assert store.connection.execute(
-            "SELECT unavailable_reason FROM recall_delivery_history_state"
-        ).fetchone()[0] == reason
-        if reason is None:
-            assert [row[0] for row in store.connection.execute(
-                "SELECT node_id FROM recall_delivery_history"
-            )] == ["A"]
-
-
-def test_recall_history_backfill_is_idempotent_and_malformed_legacy_is_unavailable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    db = tmp_path / "legacy.sqlite3"
+        assert [row[0] for row in store.connection.execute(
+            "SELECT work_key FROM recall_map_observations WHERE action='lookup'"
+        )] == ['["project:history","work","task-a"]']
+        with store.transaction():
+            store.connection.execute("DELETE FROM recall_history_events")
     with MemoryStore(db) as store:
-        _record_event_at(
-            store,
-            monkeypatch,
-            "2026-04-01T00:00:00Z",
-            results=_organic_tail("LEGACY-NODE", "LEGACY"),
-        )
-        for table in (
-            RECALL_DELIVERY_HISTORY_TABLE,
-            RECALL_HISTORY_EVENT_TABLE,
-            RECALL_DELIVERY_HISTORY_STATE_TABLE,
-        ):
-            store.connection.execute(f"DELETE FROM {table}")
-        store.connection.commit()
-
-    with MemoryStore(db) as store:
-        rebuilt = store.connection.execute(
-            f"""SELECT node_id, delivered_at, outcome_end, transport_matched,
-                       transport_consumed, fallback_consumed, lookup_consumed
-                FROM {RECALL_DELIVERY_HISTORY_TABLE}"""
-        ).fetchall()
-        assert [tuple(row) for row in rebuilt] == [
-            ("LEGACY-NODE", "2026-04-01T00:00:00.000000Z",
-             "2026-04-02T00:00:00.000000Z", None, None, None, None),
-        ]
-        row_count = store.connection.execute(
-            f"SELECT COUNT(*) FROM {RECALL_DELIVERY_HISTORY_TABLE}"
-        ).fetchone()[0]
-
-    with MemoryStore(db) as store:
-        assert store.connection.execute(
-            f"SELECT COUNT(*) FROM {RECALL_DELIVERY_HISTORY_TABLE}"
-        ).fetchone()[0] == row_count
-        bad = _record_event_at(
-            store, monkeypatch, "2026-04-02T00:00:00Z", results=_organic_tail("BAD", "TAIL")
-        )
-        store.connection.execute("UPDATE recall_events SET results = '{' WHERE id = ?", (bad.id,))
-        for table in (
-            RECALL_DELIVERY_HISTORY_TABLE,
-            RECALL_HISTORY_EVENT_TABLE,
-            RECALL_DELIVERY_HISTORY_STATE_TABLE,
-        ):
-            store.connection.execute(f"DELETE FROM {table}")
-        store.connection.commit()
-
-    with MemoryStore(db) as store:
-        state = store.connection.execute(
-            f"SELECT complete, unavailable_reason FROM {RECALL_DELIVERY_HISTORY_STATE_TABLE}"
-        ).fetchone()
-        assert tuple(state) == (0, "malformed_legacy_results")
         assert not store.connection.execute("SELECT 1 FROM recall_history_events").fetchone()
 
 
-def _lookup_column(store: MemoryStore, node_id: str) -> list:
-    return [
-        row["lookup_consumed"]
-        for row in store.connection.execute(
-            f"""
-            SELECT lookup_consumed FROM {RECALL_DELIVERY_HISTORY_TABLE}
-            WHERE node_id = ? ORDER BY delivered_at
-            """,
-            (node_id,),
-        )
-    ]
+_HISTORY_STATE = """CREATE TABLE recall_delivery_history_state (
+    singleton INTEGER PRIMARY KEY, format_version INTEGER NOT NULL,
+    complete INTEGER NOT NULL, unavailable_reason TEXT, updated_at TEXT NOT NULL
+)"""
 
 
 def test_record_lookup_event_stores_exactly_what_was_requested(
@@ -873,21 +713,19 @@ def test_record_lookup_event_stores_exactly_what_was_requested(
 
         # Lazy iterators preserve first-occurrence order and exact non-blank bytes,
         # while dropping blank-after-strip and None inputs.
-        seen_order: list[str] = []
-        apply_consumer = store._apply_recall_lookup_consumer
-
-        def record_order(*, occurred_at: str, node_ids) -> None:
-            seen_order.extend(node_ids)
-            apply_consumer(occurred_at=occurred_at, node_ids=node_ids)
-
-        store._apply_recall_lookup_consumer = record_order  # type: ignore[method-assign]
+        inserts = []
+        store.connection.set_trace_callback(inserts.append)
         lazy_event_id = store.record_lookup_event(
             (item for item in ("q ", "  ", None, "q", "q ", 42, "42", " q")),  # type: ignore[arg-type]
             transport_session_id="agent-transport",
             occurred_at="2026-08-01T00:00:01Z",
         )
         assert lazy_event_id
-        assert seen_order == ["q ", "q", "42", " q"]
+        store.connection.set_trace_callback(None)
+        statements = [sql for sql in inserts if "INSERT INTO recall_lookup_events" in sql]
+        assert len(statements) == 4
+        for sql, key in zip(statements, ["q ", "q", "42", " q"]):
+            assert f"'{key}'" in sql
         lazy_rows = [
             row["node_id"]
             for row in store.connection.execute(
@@ -913,216 +751,8 @@ def test_record_lookup_event_stores_exactly_what_was_requested(
             store.record_lookup_event(["ASKED-A"], occurred_at="not a timestamp")
 
 
-def test_lookup_consumption_is_global_and_bounded_by_the_open_window(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    with MemoryStore(tmp_path / "memory.sqlite3") as store:
-        # An unrelated lookup first, so the delivery below lands inside the
-        # observable era and its windows resolve to a known 0 rather than NULL.
-        store.record_lookup_event(
-            ["EPOCH-ONLY"], occurred_at="2026-05-31T00:00:00Z"
-        )
-        _record_event_at(
-            store,
-            monkeypatch,
-            "2026-06-01T00:00:00Z",
-            results=[
-                {"node_id": f"HEAD-{index}"} for index in range(3)
-            ] + [
-                {"node_id": "BOUND-OPEN"},
-                {"node_id": "BOUND-MID"},
-                {"node_id": "BOUND-END"},
-                {"node_id": "BOUND-LATE"},
-            ],
-            transport="delivering-transport",
-        )
-        assert _lookup_column(store, "BOUND-MID") == [0]
-
-        # (delivered_at, outcome_end]: open at the left, closed at the right.
-        store.record_lookup_event(
-            ["BOUND-OPEN"], occurred_at="2026-06-01T00:00:00Z"
-        )
-        store.record_lookup_event(
-            ["BOUND-END"], occurred_at="2026-06-02T00:00:00Z"
-        )
-        store.record_lookup_event(
-            ["BOUND-LATE"], occurred_at="2026-06-02T00:00:00.000001Z"
-        )
-        # Mid-window, from a transport that never saw the delivery — the
-        # dashboard-probe-vs-agent split the global correlation exists for.
-        store.record_lookup_event(
-            ["BOUND-MID"],
-            transport_session_id="a-completely-different-transport",
-            occurred_at="2026-06-01T12:00:00Z",
-        )
-
-        assert _lookup_column(store, "BOUND-OPEN") == [0]
-        assert _lookup_column(store, "BOUND-END") == [1]
-        assert _lookup_column(store, "BOUND-LATE") == [0]
-        assert _lookup_column(store, "BOUND-MID") == [1]
-
-        # Both directions of the correlation are index range probes, not
-        # scans: this runs on the live lookup path and on every delivery.
-        def plan(sql: str) -> str:
-            return " ".join(
-                row["detail"]
-                for row in store.connection.execute(f"EXPLAIN QUERY PLAN {sql}")
-            )
-
-        assert "idx_recall_lookup_events_node_time" in plan(
-            f"""
-            SELECT DISTINCT node_id FROM {RECALL_LOOKUP_EVENT_TABLE}
-            WHERE node_id IN ('BOUND-MID')
-              AND occurred_at > '2026-06-01T00:00:00.000000Z'
-              AND occurred_at <= '2026-06-02T00:00:00.000000Z'
-            """
-        )
-        assert "idx_recall_lookup_events_time" in plan(
-            f"SELECT MIN(occurred_at) FROM {RECALL_LOOKUP_EVENT_TABLE}"
-        )
-        assert "idx_recall_delivery_history_node_window (node_id=? AND outcome_end>?)" in plan(
-            f"""
-            UPDATE {RECALL_DELIVERY_HISTORY_TABLE} SET lookup_consumed = 1
-            WHERE node_id = 'BOUND-MID'
-              AND delivered_at < '2026-06-01T12:00:00.000000Z'
-              AND outcome_end >= '2026-06-01T12:00:00.000000Z'
-            """
-        )
-
-        # The lookup path touches the lookup column and nothing else.
-        frozen = store.connection.execute(
-            f"""
-            SELECT DISTINCT transport_matched, transport_consumed,
-                            fallback_consumed
-            FROM {RECALL_DELIVERY_HISTORY_TABLE}
-            """
-        ).fetchall()
-        assert [tuple(row) for row in frozen] == [(None, None, None)]
-
-
-def test_rebuilt_windows_predating_the_first_lookup_are_unknown_not_absent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    db = tmp_path / "coldstart.sqlite3"
-
-    def rebuild() -> None:
-        """Force the reconstruction the format bump performs on a live file."""
-
-        with MemoryStore(db) as store:
-            for table in (
-                RECALL_DELIVERY_HISTORY_TABLE,
-                RECALL_HISTORY_EVENT_TABLE,
-                RECALL_DELIVERY_HISTORY_STATE_TABLE,
-            ):
-                store.connection.execute(f"DELETE FROM {table}")
-            store.connection.commit()
-
-    with MemoryStore(db) as store:
-        _record_event_at(
-            store,
-            monkeypatch,
-            "2026-07-01T00:00:00Z",
-            results=_organic_tail("OLD-NODE", "OLD"),
-        )
-
-    # (a) No lookup was ever recorded: day one, and every window is unknown.
-    rebuild()
-    with MemoryStore(db) as store:
-        assert _lookup_column(store, "OLD-NODE") == [None]
-
-        # (b) The first lookup arrives long after this window closed. It still
-        # says nothing about the window, so the window stays unknown — the
-        # false-absence this rule exists to prevent.
-        store.record_lookup_event(
-            ["UNRELATED"], occurred_at="2026-07-10T00:00:00Z"
-        )
-    rebuild()
-    with MemoryStore(db) as store:
-        assert _lookup_column(store, "OLD-NODE") == [None]
-
-        # (c) A lookup predating the window makes it observable. It is outside
-        # the window, so the answer is a known absence: 0, not NULL.
-        store.record_lookup_event(
-            ["OLD-NODE"], occurred_at="2026-06-30T12:00:00Z"
-        )
-    rebuild()
-    with MemoryStore(db) as store:
-        assert _lookup_column(store, "OLD-NODE") == [0]
-        # The primary record survives its own rebuild.
-        assert store.connection.execute(
-            f"SELECT COUNT(*) FROM {RECALL_LOOKUP_EVENT_TABLE}"
-        ).fetchone()[0] == 2
-
-
-def test_delivery_window_index_replaces_matured_order_once(tmp_path: Path) -> None:
-    db = tmp_path / "history.sqlite3"
-    with MemoryStore(db) as store:
-        store.connection.executescript("""
-            DROP INDEX idx_recall_delivery_history_node_window;
-            CREATE INDEX idx_recall_delivery_history_node_matured
-                ON recall_delivery_history(node_id, outcome_end DESC, delivered_at DESC,
-                    (CASE WHEN transport_matched = 1
-                     THEN transport_consumed ELSE fallback_consumed END) DESC,
-                    delivery_event_id DESC);
-        """)
-
-    with MemoryStore(db) as store:
-        conn = store.connection
-        indexes = {row["name"] for row in conn.execute("PRAGMA index_list(recall_delivery_history)")}
-        assert "idx_recall_delivery_history_node_matured" not in indexes
-        assert [row["name"] for row in conn.execute(
-            "PRAGMA index_info(idx_recall_delivery_history_node_window)"
-        )] == ["node_id", "outcome_end"]
-        version = conn.execute("PRAGMA schema_version").fetchone()[0]
-        with store.transaction(immediate=True):
-            store._ensure_delivery_history()
-        assert conn.execute("PRAGMA schema_version").fetchone()[0] == version
-
-
-def test_lookup_column_is_added_to_a_ledger_that_predates_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    db = tmp_path / "prelookup.sqlite3"
-    with MemoryStore(db) as store:
-        _record_event_at(
-            store,
-            monkeypatch,
-            "2026-10-01T00:00:00Z",
-            results=_organic_tail("PRE-NODE", "PRE"),
-        )
-
-    # A file written by the release before this one: no column, and a state
-    # row still claiming the previous ledger format.
-    connection = sqlite3.connect(db)
-    connection.execute(
-        f"ALTER TABLE {RECALL_DELIVERY_HISTORY_TABLE} DROP COLUMN lookup_consumed"
-    )
-    connection.execute(
-        f"UPDATE {RECALL_DELIVERY_HISTORY_STATE_TABLE} SET format_version = 1"
-    )
-    connection.commit()
-    connection.close()
-
-    def columns(store: MemoryStore) -> set[str]:
-        return {
-            row["name"]
-            for row in store.connection.execute(
-                f"PRAGMA table_info({RECALL_DELIVERY_HISTORY_TABLE})"
-            )
-        }
-
-    # Opening migrates the column and the format bump re-derives the rows.
-    for _ in range(2):
-        with MemoryStore(db) as store:
-            assert "lookup_consumed" in columns(store)
-            assert store.connection.execute(
-                f"SELECT format_version FROM {RECALL_DELIVERY_HISTORY_STATE_TABLE}"
-            ).fetchone()["format_version"] == storage_module._RECALL_DELIVERY_HISTORY_FORMAT
-            assert _lookup_column(store, "PRE-NODE") == [None]
-
-
-@pytest.mark.parametrize("version", [1, 2])
-def test_legacy_delivery_evidence_survives_open_map_changes_and_rebuild(tmp_path, monkeypatch, version):
+@pytest.mark.parametrize("outcome", ["absent_column", None, 0, 1])
+def test_legacy_delivery_evidence_survives_open_map_changes_and_lookup(tmp_path, monkeypatch, outcome):
     db = tmp_path / "history.sqlite3"
     with MemoryStore(db) as store:
         old = _record_event_at(
@@ -1130,8 +760,9 @@ def test_legacy_delivery_evidence_survives_open_map_changes_and_rebuild(tmp_path
             results=_organic_tail("A", "old"), transport="T",
         )
         conn = store.connection
+        conn.execute(_HISTORY_STATE)
         conn.executescript("""
-            DROP TABLE recall_delivery_history;
+            INSERT INTO recall_delivery_history_state VALUES (1, 2, 1, NULL, '2026-01-01');
             CREATE TABLE recall_delivery_history (
                 delivery_event_id TEXT NOT NULL REFERENCES recall_history_events(recall_event_id),
                 node_id TEXT NOT NULL, delivered_at TEXT NOT NULL, outcome_end TEXT NOT NULL,
@@ -1149,16 +780,18 @@ def test_legacy_delivery_evidence_survives_open_map_changes_and_rebuild(tmp_path
                 ON recall_delivery_history(transport_session_id, delivered_at, outcome_end);
             CREATE INDEX idx_recall_history_events_scope_task_time
                 ON recall_history_events(scope, task, occurred_at);
+            CREATE INDEX idx_recall_delivery_history_node_window ON recall_delivery_history(node_id, outcome_end);
             CREATE INDEX other_delivery_index ON recall_delivery_history(task);
             INSERT INTO recall_history_result_nodes SELECT recall_event_id, 'A' FROM recall_history_events;
             INSERT INTO recall_delivery_history
                 SELECT recall_event_id, 'A', occurred_at, '2026-01-02T00:00:00.000000Z',
                        transport_session_id, scope, task, 1, 0, 1 FROM recall_history_events;
         """)
-        if version == 2:
+        if outcome == "absent_column":
+            conn.execute("UPDATE recall_delivery_history_state SET format_version = 1")
+        else:
             conn.execute("ALTER TABLE recall_delivery_history ADD COLUMN lookup_consumed INTEGER")
-            store.record_lookup_event(["A"], occurred_at="2026-01-01T01:00:00Z")
-        conn.execute("UPDATE recall_delivery_history_state SET format_version = ?", (version,))
+            conn.execute("UPDATE recall_delivery_history SET lookup_consumed = ?", (outcome,))
         conn.commit()
 
     def outcomes():
@@ -1167,7 +800,7 @@ def test_legacy_delivery_evidence_survives_open_map_changes_and_rebuild(tmp_path
                FROM recall_delivery_history ORDER BY delivered_at, node_id"""
         )]
 
-    historical = ("A", 1, 0, 1, 1 if version == 2 else None)
+    historical = ("A", 1, 0, 1, None if outcome == "absent_column" else outcome)
     with MemoryStore(db) as store:
         conn = store.connection
         assert outcomes() == [historical]
@@ -1175,27 +808,37 @@ def test_legacy_delivery_evidence_survives_open_map_changes_and_rebuild(tmp_path
         assert "idx_recall_delivery_history_transport_time" not in indexes
         assert "idx_recall_history_events_scope_task_time" not in indexes
         assert "other_delivery_index" in indexes
+        assert "idx_recall_delivery_history_node_window" not in indexes
+        assert "idx_recall_delivery_history_outcome_end" in indexes
+        assert tuple(conn.execute(
+            "SELECT complete, unavailable_reason FROM recall_delivery_history_state"
+        ).fetchone()) == (0, "not_recorded")
+        statements = []
+        conn.set_trace_callback(statements.append)
         _record_event_at(
             store, monkeypatch, "2026-01-01T02:00:00Z",
             results=_organic_tail("A", "new"), transport="T",
         )
         store.attach_recall_map(old.id, {"clusters": [{"medoid": {"node_id": "B"}}]})
-        lookup = 0 if version == 2 else None
-        expected = [historical, ("B", None, None, None, lookup), ("A", None, None, None, lookup)]
-        assert outcomes() == expected
+        store.record_lookup_event(["A", "B"], occurred_at="2026-01-01T03:00:00Z")
+        store.attach_recall_map(old.id, None)
+        conn.set_trace_callback(None)
+        assert not any("recall_delivery_history" in sql for sql in statements)
+        assert outcomes() == [historical]
         conn.execute("DELETE FROM recall_delivery_history_state")
         conn.commit()
 
     with MemoryStore(db) as store:
         conn = store.connection
-        assert outcomes() == expected
+        assert outcomes() == [historical]
         assert [tuple(row) for row in conn.execute("SELECT * FROM recall_history_result_nodes")] == [(old.id, "A")]
         now = datetime(2026, 1, 3, 1, tzinfo=timezone.utc)
         preview = store.recall_telemetry_prune_summary(now=now, max_age_days=1)
         assert preview["counts"][RECALL_HISTORY_RESULT_TABLE] == 1
         pruned = store.prune_recall_telemetry(now=now, max_age_days=1)
         assert pruned[RECALL_HISTORY_RESULT_TABLE] == 1
-        assert outcomes() == [expected[-1]]
+        assert pruned[RECALL_DELIVERY_HISTORY_TABLE] == 1
+        assert outcomes() == []
         assert not conn.execute("PRAGMA foreign_key_check").fetchall()
 
 

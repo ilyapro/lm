@@ -59,7 +59,6 @@ async def seed(r, client, ids):
 
 def remove_event(store, event_id):
     for table, key in (
-        ("recall_delivery_history", "delivery_event_id"),
         ("recall_history_events", "recall_event_id"),
         ("recall_events", "id"),
     ):
