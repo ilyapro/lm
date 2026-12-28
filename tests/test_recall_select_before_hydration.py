@@ -331,7 +331,7 @@ def test_delivery_resolves_collisions_without_residual_and_projects_stored_valid
     seed = tmp_path / "sources.db"
     vector = LocalEmbeddingModel().embed(QUERY)
     with MemoryStore(seed) as store:
-        for i, source in enumerate(("first", "other", "first", "unique", "independent")):
+        for i, source in enumerate(("first", "other", "first", "unique", "independent", "legacy")):
             store.create_node(
                 level="trace", node_id=str(i), embedding=vector,
                 content=QUERY if i < 3 else f"{QUERY} unique {i}",
@@ -342,9 +342,14 @@ def test_delivery_resolves_collisions_without_residual_and_projects_stored_valid
                     4: {"supersedes\x00extra": "ignore"},
                 }.get(i),
             )
+        with store.transaction():
+            store.connection.execute(
+                "UPDATE nodes SET provenance = ? WHERE id = '5'",
+                ('{"supersedes":"first","supersedes":"second"}',),
+            )
 
     calls = [{
-        "query": QUERY, "depth": 0, "max_results": 5, "scope": SCOPE, "view": "knowledge",
+        "query": QUERY, "depth": 0, "max_results": 6, "scope": SCOPE, "view": "knowledge",
         "ambient_context": {"transport_session_id": "sess-sources"},
     }]
     lazy, stats = _run_mcp_recall(
@@ -358,8 +363,9 @@ def test_delivery_resolves_collisions_without_residual_and_projects_stored_valid
     entries = {entry["id"]: entry for entry in lazy[0][0]["results"]}
     assert entries["0"]["delivery"] == entries["1"]["delivery"] == "full"
     assert entries["2"]["content_ref"]["duplicate_of"] == "0"
-    assert entries["4"]["provenance"] == {"corrections": []}
     assert entries["3"]["provenance"] == {"supersedes": None, "corrections": [{"reason": "stored"}]}
+    assert entries["4"]["provenance"] == {"corrections": []}
+    assert entries["5"]["provenance"] == {"supersedes": "second", "corrections": []}
 
 
 def test_recipe_twin_expansion_and_session_repeat_and_gate_corrections_parity(

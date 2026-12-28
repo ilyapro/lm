@@ -3458,18 +3458,15 @@ class MemoryStore:
         and identity from the same snapshot. Its selected records must still
         reject malformed sources and vectors before recording consumption.
         """
-        columns = "level, content, scope, decayed,"
-        supersedes = "provenance -> '$.supersedes'"
         if for_recall:
+            # Recall uses the full reader's last value for repeated JSON keys.
             columns = (
-                "CASE WHEN NOT json_valid(source_traces) THEN source_traces END AS invalid_sources,"
-                " CASE WHEN NOT json_valid(embedding) THEN embedding END AS invalid_vector,"
+                "provenance,"
+                " CASE WHEN NOT json_valid(source_traces) THEN source_traces END AS invalid_sources,"
+                " CASE WHEN NOT json_valid(embedding) THEN embedding END AS invalid_vector"
             )
-            supersedes = (
-                "CASE WHEN json_valid(provenance) AND json_type(provenance) = 'object'"
-                rf" AND NOT instr(provenance, '\u0000') THEN {supersedes}"
-                " ELSE 'R' || provenance END"
-            )
+        else:
+            columns = "level, content, scope, decayed, provenance -> '$.supersedes' AS supersedes"
         context_column = ""
         params: tuple[str | None, ...] = ()
         if context_key is not None:
@@ -3486,30 +3483,25 @@ class MemoryStore:
         for chunk in _node_read_batches(node_ids):
             placeholders = ",".join("?" for _ in chunk)
             rows = self._conn.execute(
-                f"SELECT id, {columns} decay_reason, corrections, {supersedes} AS supersedes"
+                f"SELECT id, decay_reason, corrections, {columns}"
                 f"{context_column} FROM nodes WHERE id IN ({placeholders}) ORDER BY id",
                 (*params, *chunk),
             ).fetchall()
             for row in rows:
+                node = {"id": str(row["id"])}
                 if for_recall:
                     if row["invalid_sources"] is not None:
                         _json_loads(row["invalid_sources"], [])
                     if row["invalid_vector"] is not None:
                         _json_loads(row["invalid_vector"], None)
-                # Preserve explicit null, exact keys and the full reader's
-                # object contract even when SQLite cannot project the field.
-                value = row["supersedes"]
-                if value is not None and value.startswith("R"):
-                    provenance = _json_loads(value[1:], {})
-                    if isinstance(provenance, dict):
-                        provenance = {"supersedes": provenance["supersedes"]} if "supersedes" in provenance else {}
+                    provenance = _json_loads(row["provenance"], {})
                 else:
-                    provenance = {} if value is None else {"supersedes": _json_loads(value, None)}
-                provenance["corrections"] = _json_loads(row["corrections"], [])
-                node = {"id": str(row["id"])}
-                if not for_recall:
                     node.update(level=row["level"], content=str(row["content"]),
                                 scope=str(row["scope"]), decayed=bool(row["decayed"]))
+                    provenance = {}
+                    if row["supersedes"] is not None:
+                        provenance["supersedes"] = _json_loads(row["supersedes"], None)
+                provenance["corrections"] = _json_loads(row["corrections"], [])
                 node.update(decay_reason=row["decay_reason"], provenance=provenance)
                 if context_key is not None and row["nul_context"] is not None:
                     context = _json_loads(row["nul_context"], {})
