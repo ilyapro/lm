@@ -1228,19 +1228,16 @@ def _feedback_queries(
     """Read possible anchor inputs; never reserve events, claims or targets."""
     queries: dict[tuple[str, str], str] = {}
 
-    def add(query: str, scope: str, *, negative: bool = False) -> None:
-        query = query.strip() if negative else query
-        if query.strip():
-            queries.setdefault(_query_key(query, scope), query)
-
     if ((_lookup_credit_policy() != "off" and lookup_ids is not None)
             or (_explicit_feedback_policy() == "credit" and has_explicit_marks(used, irrelevant))):
+        # Keep the first use of each query before trimming and fingerprinting it.
+        inputs: dict[tuple[str, str], bool] = {}
         if lookup_ids is not None:
             hits = _current_deliveries(store, lookup_ids, transport_session_id, occurred_at,
                                        query_inputs_only=True, include_credit=True)
             for hit in hits.values():
                 if not hit["credited"]:
-                    add(hit["query"], hit["scope"])
+                    inputs[hit["query"], hit["scope"]] = False
         else:
             marks = _explicit_mark_requests(used, irrelevant, transport_session_id)
             hits = _mark_deliveries(store, marks, transport_session_id, occurred_at,
@@ -1248,7 +1245,11 @@ def _feedback_queries(
             for mark in marks:
                 hit = hits.get(mark.node_id)
                 if mark.reject_reason is None and hit is not None:
-                    add(hit["query"], hit["scope"], negative=mark.mark == "irrelevant")
+                    inputs.setdefault((hit["query"], hit["scope"]), mark.mark == "irrelevant")
+        for (query, scope), negative in inputs.items():
+            query = query.strip() if negative else query
+            if query.strip():
+                queries.setdefault(_query_key(query, scope), query)
 
     if trace_content is not None and _recall_credit_policy() != "all":
         context = dict(trace_context or {})

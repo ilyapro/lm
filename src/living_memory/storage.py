@@ -6021,10 +6021,11 @@ class MemoryStore:
             SELECT count(*) FROM json_each(result.value) WHERE key = 'node_id'
         ) <= 1 THEN json_object('node_id', result.value -> '$.node_id')
         ELSE result.value END""" if query_inputs_only else "result.value"
+        ranked = public or not query_inputs_only
         columns = [f"{result_projection} AS result"]
         if public:
             columns.append("json_extract(result.value, '$.node_id') AS node_id")
-        if public or not query_inputs_only:
+        if ranked:
             columns.append("result.key AS rank")
         if include_credit:
             columns.append(f"""
@@ -6068,18 +6069,19 @@ class MemoryStore:
                     for row in rows:
                         result = _json_loads(row["result"], {})
                         node_id = str(result.get("node_id") or "")
-                        if node_id in remaining:
-                            remaining.remove(node_id)
-                            hit = {}
-                            if public or not query_inputs_only:
-                                hit.update(event_id=event["id"], rank=row["rank"], result=result)
-                            if public:
-                                hit.update(created_at=event["created_at"], node_id=row["node_id"])
-                            if include_credit:
-                                hit["credited"] = row["credited"]
-                            hits[node_id] = hit
-                            if public or query_inputs_only:
-                                by_event.setdefault(event["event_rowid"], []).append(hit)
+                        if node_id not in remaining:
+                            continue
+                        remaining.remove(node_id)
+                        hit = {}
+                        if ranked:
+                            hit.update(event_id=event["id"], rank=row["rank"], result=result)
+                        if public:
+                            hit.update(created_at=event["created_at"], node_id=row["node_id"])
+                        if include_credit:
+                            hit["credited"] = row["credited"]
+                        hits[node_id] = hit
+                        if public or (query_inputs_only and not hit.get("credited")):
+                            by_event.setdefault(event["event_rowid"], []).append(hit)
                 finally:
                     rows.close()
                 if not remaining:
