@@ -586,20 +586,19 @@ def test_checkout_bootstrap_matches_src_dependency_selection_and_bare_import(
 
     expected_storage = str((ROOT / "src" / "living_memory" / "storage.py").resolve())
 
-    # 1. Bare checkout bootstrap without PYTHONPATH or install uses checkout src ahead of default cache.
-    bare = run_probe(checkout, pythonpath=None, deps_dir=None)
-    assert bare["source"] == "default"
-    assert bare["storage"] == expected_storage
-    assert bare["sys_path"].index(str(checkout / "src")) < bare["sys_path"].index(str(default))
+    for pythonpath in (None, "src"):
+        local = run_probe(checkout, pythonpath=pythonpath, deps_dir=None)
+        assert local["source"] == "default"
+        assert local["storage"] == expected_storage
+        assert local["sys_path"].index(str(checkout / "src")) < local["sys_path"].index(str(default))
 
-    # 2. Explicit PYTHONPATH=src:selected (without LIVING_MEMORY_DEPS_DIR) selects the same cache in both cwds.
     explicit_pp = os.pathsep.join([str(checkout / "src"), str(selected)])
     from_checkout = run_probe(checkout, pythonpath=explicit_pp, deps_dir=None)
     from_outside = run_probe(outside, pythonpath=explicit_pp, deps_dir=None)
     assert from_checkout["source"] == from_outside["source"] == "selected"
+    assert str(default) not in from_checkout["sys_path"]
     assert from_checkout["storage"] == from_outside["storage"] == expected_storage
 
-    # 3. Explicit LIVING_MEMORY_DEPS_DIR overrides default cache on PYTHONPATH and stays behind src.
     default_pp = os.pathsep.join([str(checkout / "src"), str(default)])
     overridden = run_probe(checkout, pythonpath=default_pp, deps_dir=str(selected))
     assert overridden["source"] == "selected"
