@@ -152,9 +152,25 @@ _RETIRED_RECALL_EVENT_INDEXES: tuple[str, ...] = (
     "idx_recall_events_session_pending_created",
     "idx_recall_events_requested_scope_pending_created",
     "idx_recall_events_scope_pending_created",
+    "idx_recall_events_scope_pattern_created",
     "idx_recall_pending_transport",
     "idx_recall_pending_session",
 )
+
+
+def _recall_label_key(label: str) -> str:
+    """Bound index space even for task descriptions spanning multiple pages.
+
+    Keep both ends (including bytes past embedded NULs). The complete label
+    predicate still decides equality when two long labels share their ends.
+    """
+    raw = f"CAST({label} AS BLOB)"
+    return f"CAST(substr({raw}, 1, 32) || substr(substr({raw}, 33), -32) AS BLOB)"
+
+
+_RECALL_LABEL = "COALESCE(NULLIF(task_pattern, ''), task, '')"
+_RECALL_LABEL_KEY = _recall_label_key(_RECALL_LABEL)
+_RECALL_TRANSPORT = f"CASE WHEN {_RECALL_LABEL} = '' THEN transport_session_id END"
 
 _RECALL_EVENT_CANONICAL_INDEXES: tuple[tuple[str, str], ...] = (
     (
@@ -164,6 +180,12 @@ _RECALL_EVENT_CANONICAL_INDEXES: tuple[tuple[str, str], ...] = (
     (
         "idx_recall_events_id_created",
         "CREATE UNIQUE INDEX idx_recall_events_id_created ON recall_events(id, created_at)",
+    ),
+    # Reverse traversal orders both created_at and the implicit rowid DESC.
+    (
+        "idx_recall_events_scope_work_created",
+        "CREATE INDEX idx_recall_events_scope_work_created "
+        f"ON recall_events(scope, {_RECALL_LABEL_KEY}, {_RECALL_TRANSPORT}, created_at)",
     ),
     (
         "idx_recall_events_transport_created",
@@ -1561,32 +1583,17 @@ class RecallWork:
     def key(self) -> str:
         return json.dumps((self.scope, self.kind, self.value), separators=(",", ":"))
 
-    def match_branches(self, alias: str = "") -> tuple[str, ...]:
-        """Disjoint predicates, each using the same (scope, value) bindings."""
-
-        prefix = f"{alias}." if alias else ""
-        pattern = f"{prefix}task_pattern"
-        task = f"{prefix}task"
-        scope = f"{prefix}scope = ?"
-        if self.kind == "work":
-            branches = (
-                f"{scope} AND {pattern} = ?",
-                f"{scope} AND {pattern} IS NULL AND {task} = ?",
-            )
-            if self.value:
-                branches += (f"{scope} AND {pattern} = '' AND {task} = ?",)
-            return branches
+    def predicate(self) -> tuple[str, tuple[str | None, ...]]:
+        """Match the resolved label, or only an anonymous transport."""
+        if self.kind == "work" and not self.value:
+            # Only directly constructed keys can request an explicit empty string.
+            return "scope = ? AND (task_pattern = '' OR (task_pattern IS NULL AND task = ''))", (self.scope,)
+        label, transport = (self.value, None) if self.kind == "work" else ("", self.value)
         return (
-            f"{scope} AND ({pattern} IS NULL OR {pattern} = '') "
-            f"AND ({task} IS NULL OR {task} = '') AND {prefix}transport_session_id = ?",
+            f"scope = ? AND {_RECALL_LABEL_KEY} = {_recall_label_key('?')} "
+            f"AND {_RECALL_TRANSPORT} IS ? AND {_RECALL_LABEL} = ?",
+            (self.scope, label, label, transport, label),
         )
-
-    def predicate(self, alias: str = "") -> tuple[str, tuple[str, ...]]:
-        """SQL over recall_events, with the same precedence as resolution."""
-
-        branches = self.match_branches(alias)
-        condition = " OR ".join(f"({sql})" for sql in branches)
-        return f"({condition})", (self.scope, self.value) * len(branches)
 
 
 @dataclass(slots=True)
@@ -6178,15 +6185,13 @@ class MemoryStore:
         self, columns: str, where: str, params: Sequence[Any],
         work: RecallWork | None, limit: int,
     ) -> list[sqlite3.Row]:
-        # Merge ordered index ranges under one bound. This lets SQLite stop
-        # reading payloads even when both explicit and legacy work labels match.
-        select = f"SELECT {columns}, rowid AS event_rowid FROM recall_events WHERE {where}"
         if work is not None:
-            branches = work.match_branches()
-            select = " UNION ALL ".join(f"{select} AND {branch}" for branch in branches)
-            params = (*params, work.scope, work.value) * len(branches)
+            predicate, values = work.predicate()
+            where += f" AND {predicate}"
+            params = (*params, *values)
         return self._conn.execute(
-            select + " ORDER BY created_at DESC, event_rowid DESC LIMIT ?", (*params, limit),
+            f"SELECT {columns}, rowid AS event_rowid FROM recall_events WHERE {where} "
+            "ORDER BY created_at DESC, event_rowid DESC LIMIT ?", (*params, limit),
         ).fetchall()
 
     def recent_recall_map_history(
@@ -6207,8 +6212,7 @@ class MemoryStore:
         readers; ``task_pattern`` there includes patternless rows matching the
         supplied task. Passing ``work`` replaces that diagnostic disjunction.
 
-        Scope matches the persisted resolved scope. Transport and pattern have
-        existing indexes; task is a residual filter. Rows carry id, timestamp,
+        Scope matches the persisted resolved scope. Rows carry id, timestamp,
         scope, task, query, transport and the decoded delivered map.
         """
 
@@ -6226,6 +6230,11 @@ class MemoryStore:
             if task_pattern is not None:
                 clauses.append("(task_pattern = ? OR (task_pattern IS NULL AND task IS ?))")
                 params.extend([task_pattern, task])
+                # An explicit empty pattern can match *any* effective label.
+                if task_pattern and scope is not None:
+                    key = _recall_label_key("?")
+                    clauses.append(f"{_RECALL_LABEL_KEY} IN ({key}, {key})")
+                    params.extend([task_pattern, task_pattern, task or "", task or ""])
             elif task is not None:
                 clauses.append("task = ?")
                 params.append(task)
@@ -11822,25 +11831,7 @@ class MemoryStore:
                     WHERE instr(context, '\\u0000') > 0 AND decayed = 0;
 
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_nodes_id_decayed
-                    ON nodes(id, decayed);
-
-                -- The curtail rule's delivery window, keyed the way the map
-                -- itself is keyed: equality on (scope, task_pattern), so
-                -- recent_recall_map_history sorts two bounded ranges of this
-                -- index instead of the scope's whole event partition. Runs
-                -- after the task_pattern column migration, so the column
-                -- exists on legacy DBs.
-                --
-                -- Deliberately NOT partial on `recall_map IS NOT NULL`, though
-                -- every consumer of this read carries that predicate: a
-                -- partial index naming a column makes `ALTER TABLE ... DROP
-                -- COLUMN` on it fail outright, and the recall_map column's own
-                -- DDL comment above is written the way it is precisely to keep
-                -- that operation available. `recall_map IS NOT NULL` stays a
-                -- residual filter over the range this index already narrowed.
-                CREATE INDEX IF NOT EXISTS idx_recall_events_scope_pattern_created
-                    ON recall_events(scope, task_pattern, created_at DESC);
-                """
+                    ON nodes(id, decayed);                """
             )
             self._ensure_index_sql("idx_nodes_active_scope_source", _ACTIVE_SCOPE_SOURCE_INDEX_SQL)
             self._conn.execute(

@@ -46,7 +46,18 @@ def full_followups(
             (action, event_id),
         ).fetchone()[0]
 
-    predicate, values = work.predicate()
+    def match(prefix=""):
+        pattern = f"{prefix}task_pattern"
+        task = f"{prefix}task"
+        if work.kind == "work":
+            return (f"{prefix}scope = ? AND ({pattern} = ? OR "
+                    f"(({pattern} IS NULL OR {pattern} = '') AND {task} = ?))",
+                    (work.scope, work.value, work.value))
+        return (f"{prefix}scope = ? AND ({pattern} IS NULL OR {pattern} = '') "
+                f"AND ({task} IS NULL OR {task} = '') AND {prefix}transport_session_id = ?",
+                (work.scope, work.value))
+
+    predicate, values = match()
     recalls = self._conn.execute(
         f"""SELECT id, created_at, query, results FROM recall_events
             WHERE {predicate} AND created_at >= ?
@@ -65,7 +76,7 @@ def full_followups(
     if not medoid_ids:
         return evidence
     marks = ",".join("?" for _ in medoid_ids)
-    consumer_predicate, consumer_values = work.predicate("consumer")
+    consumer_predicate, consumer_values = match("consumer.")
     lookups = self._conn.execute(
         f"""SELECT lookup.lookup_event_id, lookup.node_id, lookup.occurred_at
             FROM {RECALL_LOOKUP_EVENT_TABLE} AS lookup
