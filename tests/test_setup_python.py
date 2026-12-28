@@ -596,6 +596,7 @@ def test_checkout_bootstrap_matches_src_dependency_selection_and_bare_import(
     from_checkout = run_probe(checkout, pythonpath=explicit_pp, deps_dir=None)
     from_outside = run_probe(outside, pythonpath=explicit_pp, deps_dir=None)
     assert from_checkout["source"] == from_outside["source"] == "selected"
+    assert str(default) not in from_checkout["sys_path"]
     assert from_checkout["storage"] == from_outside["storage"] == expected_storage
 
     default_pp = os.pathsep.join([str(checkout / "src"), str(default)])

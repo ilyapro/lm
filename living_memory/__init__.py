@@ -17,18 +17,14 @@ def _bootstrap():
     if src not in paths:
         sys.path.insert(0, src)
         paths.insert(0, src)
-    if os.path.isdir(deps):
+    # PYTHONPATH=src:dependencies is self-contained, src alone needs the cache.
+    supplied = [os.path.abspath(p) for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+    if (override or src not in supplied[:-1]) and os.path.isdir(deps):
         position = paths.index(src) + 1
-        if override and deps in paths and paths.index(deps) > position:
-            sys.path.insert(position, sys.path.pop(paths.index(deps)))
-        elif deps not in paths:
-            if not override:
-                # A PYTHONPATH dependency takes precedence over the fallback cache.
-                supplied = os.environ.get("PYTHONPATH", "").split(os.pathsep)
-                explicit = {os.path.abspath(p) for p in supplied if p}
-                while position < len(paths) and paths[position] in explicit:
-                    position += 1
+        if deps not in paths:
             sys.path.insert(position, deps)
+        elif override and paths.index(deps) > position:
+            sys.path.insert(position, sys.path.pop(paths.index(deps)))
 
     init = package / "__init__.py"
     exec(compile(init.read_bytes(), str(init), "exec", dont_inherit=True), globals())
