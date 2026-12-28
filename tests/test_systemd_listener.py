@@ -30,6 +30,7 @@ pytestmark = pytest.mark.skipif(
 
 PROTOCOL_VERSION = "2025-06-18"
 AUTH_TOKEN = "systemd-fdstore-test-token-abc123"
+_SRC_DIR = str(Path(__file__).resolve().parent.parent / "src")
 
 
 def _free_port(host: str = "127.0.0.1") -> int:
@@ -50,6 +51,73 @@ def _bind_loopback_listener(host: str = "127.0.0.1", port: int = 0) -> socket.so
     sock.bind((host, port))
     sock.listen(64)
     return sock
+
+
+def _server_env(
+    *,
+    auth_token: str | None = None,
+    notify_socket: Path | None = None,
+    fdstore: str | None = None,
+) -> dict[str, str]:
+    """Build subprocess env preserving the runner's PYTHONPATH dependencies."""
+
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    parts = [p for p in existing_pp.split(os.pathsep) if p] if existing_pp else []
+    if not parts or parts[0] != _SRC_DIR:
+        parts = [_SRC_DIR, *(p for p in parts if p != _SRC_DIR)]
+    env["PYTHONPATH"] = os.pathsep.join(parts)
+    env["LIVING_MEMORY_EMBEDDING_BACKEND"] = "hash"
+    for key in (
+        "LISTEN_PID",
+        "LISTEN_FDS",
+        "LISTEN_FDNAMES",
+        "LM_AUTH_TOKEN",
+        "NOTIFY_SOCKET",
+        "FDSTORE",
+    ):
+        env.pop(key, None)
+    if auth_token is not None:
+        env["LM_AUTH_TOKEN"] = auth_token
+    if notify_socket is not None:
+        env["NOTIFY_SOCKET"] = str(notify_socket)
+    if fdstore is not None:
+        env["FDSTORE"] = fdstore
+    return env
+
+
+def _server_cmd(
+    db_path: Path,
+    *,
+    host: str = "127.0.0.1",
+    port: int,
+    extra: tuple[str, ...] = (),
+) -> list[str]:
+    return [
+        sys.executable,
+        "-m",
+        "living_memory.server",
+        "--db",
+        str(db_path),
+        "--transport",
+        "http",
+        "--host",
+        host,
+        "--port",
+        str(port),
+        *extra,
+    ]
+
+
+def _terminate_process(proc: subprocess.Popen[str] | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate(timeout=5)
 
 
 class _MockNotifyServer:
@@ -216,7 +284,6 @@ def test_parse_fixed_loopback_endpoint_allows_only_fixed_numeric_loopback() -> N
     assert sl.parse_fixed_loopback_endpoint("[::1]", 8765) == (socket.AF_INET6, "::1", 8765)
     assert sl.parse_fixed_loopback_endpoint("0:0:0:0:0:0:0:1", 8765) == (socket.AF_INET6, "::1", 8765)
 
-    # Non-numeric hostnames, wildcards, non-loopback IPs, scope ids, invalid ports -> None.
     assert sl.parse_fixed_loopback_endpoint("localhost", 8765) is None
     assert sl.parse_fixed_loopback_endpoint("0.0.0.0", 8765) is None
     assert sl.parse_fixed_loopback_endpoint("::", 8765) is None
@@ -249,7 +316,6 @@ def test_claim_inherited_listener_enforces_pid_ownership_and_fdname() -> None:
         port = sock.getsockname()[1]
         fd = sock.fileno()
 
-        # Wrong LISTEN_PID: leaves env and fd completely untouched.
         wrong_pid_env = {
             "LISTEN_PID": str(os.getpid() + 999999),
             "LISTEN_FDS": "1",
@@ -257,9 +323,8 @@ def test_claim_inherited_listener_enforces_pid_ownership_and_fdname() -> None:
         }
         assert sl.claim_inherited_listener("127.0.0.1", port, env=wrong_pid_env, fd_start=fd) is None
         assert "LISTEN_PID" in wrong_pid_env
-        assert sock.getsockname()[1] == port  # still open
+        assert sock.getsockname()[1] == port
 
-        # Foreign FDNAME: consumes LISTEN_* for this PID, but does not adopt or close foreign fd.
         foreign_env = {
             "LISTEN_PID": str(os.getpid()),
             "LISTEN_FDS": "1",
@@ -267,7 +332,7 @@ def test_claim_inherited_listener_enforces_pid_ownership_and_fdname() -> None:
         }
         assert sl.claim_inherited_listener("127.0.0.1", port, env=foreign_env, fd_start=fd) is None
         assert "LISTEN_PID" not in foreign_env
-        assert sock.getsockname()[1] == port  # still open
+        assert sock.getsockname()[1] == port
     finally:
         sock.close()
 
@@ -310,66 +375,48 @@ def test_claim_inherited_listener_rejects_mismatched_address_port_type_and_non_l
                 "LISTEN_FDNAMES": sl.LISTENER_FD_NAME,
                 "NOTIFY_SOCKET": str(notify.path),
             }
-            claimed = sl.claim_inherited_listener(host, port, env=env, fd_start=fd)
-            assert claimed is None
+            assert sl.claim_inherited_listener(host, port, env=env, fd_start=fd) is None
             msg, recv_fds = notify.recv(timeout=2.0)
             assert "FDSTOREREMOVE=1" in msg
             assert f"FDNAME={sl.LISTENER_FD_NAME}" in msg
             assert recv_fds == []
-            # Rejected fd must be closed in this process.
             with pytest.raises(OSError):
                 os.fstat(fd)
 
-        # 1. Wrong port.
-        s_port = _bind_loopback_listener("127.0.0.1", 0)
-        bound_port = s_port.getsockname()[1]
-        fd_port = os.dup(s_port.fileno())
-        s_port.close()
+        def _dup_and_close(sock: socket.socket) -> tuple[int, int]:
+            bound_port = sock.getsockname()[1]
+            dup_fd = os.dup(sock.fileno())
+            sock.close()
+            return dup_fd, bound_port
+
+        fd_port, bound_port = _dup_and_close(_bind_loopback_listener("127.0.0.1", 0))
         _run_reject_case(
             fd_port,
             "127.0.0.1",
             bound_port + 1 if bound_port < 65535 else bound_port - 1,
         )
 
-        # 2. Loopback boundary violation: bound to 0.0.0.0 when configured for 127.0.0.1.
-        s_wild = _bind_loopback_listener("0.0.0.0", 0)
-        wild_port = s_wild.getsockname()[1]
-        fd_wild = os.dup(s_wild.fileno())
-        s_wild.close()
+        fd_wild, wild_port = _dup_and_close(_bind_loopback_listener("0.0.0.0", 0))
         _run_reject_case(fd_wild, "127.0.0.1", wild_port)
 
-        # 3. Config changed from numeric loopback to hostname -> evict stale stored fd.
-        s_host = _bind_loopback_listener("127.0.0.1", 0)
-        host_port = s_host.getsockname()[1]
-        fd_host = os.dup(s_host.fileno())
-        s_host.close()
+        fd_host, host_port = _dup_and_close(_bind_loopback_listener("127.0.0.1", 0))
         _run_reject_case(fd_host, "localhost", host_port)
 
-        # 4. Non-listening TCP socket (bound, listen() never called).
         s_nolisten = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s_nolisten.bind(("127.0.0.1", 0))
-        nolisten_port = s_nolisten.getsockname()[1]
-        fd_nolisten = os.dup(s_nolisten.fileno())
-        s_nolisten.close()
+        fd_nolisten, nolisten_port = _dup_and_close(s_nolisten)
         _run_reject_case(fd_nolisten, "127.0.0.1", nolisten_port)
 
-        # 5. UDP socket instead of TCP stream socket.
         s_udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s_udp.bind(("127.0.0.1", 0))
-        udp_port = s_udp.getsockname()[1]
-        fd_udp = os.dup(s_udp.fileno())
-        s_udp.close()
+        fd_udp, udp_port = _dup_and_close(s_udp)
         _run_reject_case(fd_udp, "127.0.0.1", udp_port)
 
-        # 6. Non-socket file descriptor (pipe read end).
         r_fd, w_fd = os.pipe()
         os.close(w_fd)
         _run_reject_case(r_fd, "127.0.0.1", _free_port())
 
-        # 7. Ephemeral port=0 must never adopt a fixed stored listener.
-        s_zero = _bind_loopback_listener("127.0.0.1", 0)
-        fd_zero = os.dup(s_zero.fileno())
-        s_zero.close()
+        fd_zero, _ = _dup_and_close(_bind_loopback_listener("127.0.0.1", 0))
         _run_reject_case(fd_zero, "127.0.0.1", 0)
     finally:
         notify.close()
@@ -418,54 +465,22 @@ def test_http_restart_serves_connection_opened_during_downtime_window_exactly_on
     db_path = tmp_path / "fdstore_restart.sqlite3"
     notify = _MockNotifyServer(tmp_path / "notify.sock")
     base_url = f"http://127.0.0.1:{port}"
-
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "src")
-    env["LIVING_MEMORY_EMBEDDING_BACKEND"] = "hash"
-    env["LM_AUTH_TOKEN"] = AUTH_TOKEN
-    env["NOTIFY_SOCKET"] = str(notify.path)
-    env["FDSTORE"] = "1"
-    env.pop("LISTEN_PID", None)
-    env.pop("LISTEN_FDS", None)
-    env.pop("LISTEN_FDNAMES", None)
-
-    cmd = [
-        sys.executable,
-        "-m",
-        "living_memory.server",
-        "--db",
-        str(db_path),
-        "--transport",
-        "http",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(port),
-        "--default-scope",
-        "project:fdstore-e2e",
-    ]
+    env = _server_env(auth_token=AUTH_TOKEN, notify_socket=notify.path, fdstore="1")
+    cmd = _server_cmd(db_path, port=port, extra=("--default-scope", "project:fdstore-e2e"))
 
     proc1 = subprocess.Popen(
-        cmd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+        cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
     )
     proc2: subprocess.Popen[str] | None = None
-    stored_fd: int | None = None
     try:
         health1 = _wait_for_health(base_url, proc1)
         boot1 = health1["boot_id"]
 
-        # Cold start must store exactly 1 listening socket fd in systemd's fdstore.
         msg, fds = notify.recv(timeout=5.0)
-        assert "FDSTORE=1" in msg
-        assert f"FDNAME={sl.LISTENER_FD_NAME}" in msg
+        assert "FDSTORE=1" in msg and f"FDNAME={sl.LISTENER_FD_NAME}" in msg
         assert len(fds) == 1
         stored_fd = fds[0]
 
-        # Initialize a real Streamable HTTP MCP session on server #1.
         status, headers, body = _http_json(
             f"{base_url}/mcp",
             method="POST",
@@ -483,8 +498,7 @@ def test_http_restart_serves_connection_opened_during_downtime_window_exactly_on
         )
         assert status == 200
         session_id = headers.get("mcp-session-id")
-        assert session_id
-        assert "result" in _parse_rpc_body(body)
+        assert session_id and "result" in _parse_rpc_body(body)
 
         notif_status, _, _ = _http_json(
             f"{base_url}/mcp",
@@ -494,7 +508,6 @@ def test_http_restart_serves_connection_opened_during_downtime_window_exactly_on
         )
         assert notif_status in (200, 202)
 
-        # Verify bearer auth is enforced before restart.
         with pytest.raises(urllib.error.HTTPError) as auth_err:
             _http_json(
                 f"{base_url}/admin/info",
@@ -502,13 +515,11 @@ def test_http_restart_serves_connection_opened_during_downtime_window_exactly_on
             )
         assert auth_err.value.code == 401
 
-        # Stop server #1 completely while only notify (simulating systemd) holds stored_fd.
         proc1.terminate()
         out1, err1 = proc1.communicate(timeout=10)
         assert "Uvicorn running on socket ('127.0.0.1'," in (out1 + err1)
 
-        # Controlled downtime window: ZERO server process is running right now!
-        # Open ONE new HTTP MCP connection (memory_remember) during this window.
+        # Controlled downtime window: zero server process alive; open one new MCP write.
         queued_result: dict[str, Any] = {}
         queued_error: list[BaseException] = []
         unique_marker = "queued-during-restart-window-exactly-once-7391"
@@ -543,7 +554,6 @@ def test_http_restart_serves_connection_opened_during_downtime_window_exactly_on
         time.sleep(0.5)
         assert client_thread.is_alive(), f"client failed prematurely during window: {queued_error!r}"
 
-        # Spawn server #2 inheriting stored_fd at fd 3.
         proc2 = _spawn_with_listen_fd(cmd, env=env, listen_fd=stored_fd)
 
         client_thread.join(timeout=20.0)
@@ -560,15 +570,13 @@ def test_http_restart_serves_connection_opened_during_downtime_window_exactly_on
             _http_json(f"{base_url}/admin/info")
         assert auth_err2.value.code == 401
 
-        # Confirm the queued write executed EXACTLY ONCE in SQLite.
         with MemoryStore(db_path) as check_store:
             rows = check_store.connection.execute(
-                "SELECT id, content FROM nodes WHERE content = ?",
+                "SELECT id FROM nodes WHERE content = ?",
                 (unique_marker,),
             ).fetchall()
             assert len(rows) == 1
 
-        # Server #2 must NOT re-send FDSTORE=1 (systemd already holds it).
         with pytest.raises(socket.timeout):
             notify.recv(timeout=0.3)
 
@@ -577,14 +585,8 @@ def test_http_restart_serves_connection_opened_during_downtime_window_exactly_on
         assert "Uvicorn running on socket ('127.0.0.1'," in (out2 + err2)
         proc2 = None
     finally:
-        for p in (proc1, proc2):
-            if p is not None and p.poll() is None:
-                p.terminate()
-                try:
-                    p.communicate(timeout=5)
-                except subprocess.TimeoutExpired:
-                    p.kill()
-                    p.communicate(timeout=5)
+        _terminate_process(proc1)
+        _terminate_process(proc2)
         notify.close()
 
 
@@ -595,35 +597,19 @@ def test_cold_start_failures_do_not_store_fd_in_systemd(tmp_path: Path) -> None:
     pytest.importorskip("uvicorn")
 
     notify = _MockNotifyServer(tmp_path / "notify.sock")
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "src")
-    env["LIVING_MEMORY_EMBEDDING_BACKEND"] = "hash"
-    env["NOTIFY_SOCKET"] = str(notify.path)
-    env["FDSTORE"] = "1"
-    env.pop("LISTEN_PID", None)
-    env.pop("LISTEN_FDS", None)
-    env.pop("LISTEN_FDNAMES", None)
-
+    env = _server_env(notify_socket=notify.path, fdstore="1")
     try:
-        # 1. Missing TLS cert/key fails inside uvicorn.Config.load() before lifespan startup.
         proc_tls = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "living_memory.server",
-                "--db",
-                str(tmp_path / "fail_tls.sqlite3"),
-                "--transport",
-                "http",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(_free_port()),
-                "--tls-cert",
-                str(tmp_path / "missing-cert.pem"),
-                "--tls-key",
-                str(tmp_path / "missing-key.pem"),
-            ],
+            _server_cmd(
+                tmp_path / "fail_tls.sqlite3",
+                port=_free_port(),
+                extra=(
+                    "--tls-cert",
+                    str(tmp_path / "missing-cert.pem"),
+                    "--tls-key",
+                    str(tmp_path / "missing-key.pem"),
+                ),
+            ),
             env=env,
             capture_output=True,
             text=True,
@@ -634,24 +620,10 @@ def test_cold_start_failures_do_not_store_fd_in_systemd(tmp_path: Path) -> None:
         with pytest.raises(socket.timeout):
             notify.recv(timeout=0.3)
 
-        # 2. Port already in use fails cleanly on bind before mcp.run() and never stores.
         blocker = _bind_loopback_listener("127.0.0.1", 0)
-        busy_port = blocker.getsockname()[1]
         try:
             proc_busy = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "living_memory.server",
-                    "--db",
-                    str(tmp_path / "fail_busy.sqlite3"),
-                    "--transport",
-                    "http",
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    str(busy_port),
-                ],
+                _server_cmd(tmp_path / "fail_busy.sqlite3", port=blocker.getsockname()[1]),
                 env=env,
                 capture_output=True,
                 text=True,
@@ -676,31 +648,10 @@ def test_admin_restart_self_exec_evicts_fdstore_and_rebinds_cleanly(tmp_path: Pa
     port = _free_port()
     notify = _MockNotifyServer(tmp_path / "notify.sock")
     base_url = f"http://127.0.0.1:{port}"
-
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "src")
-    env["LIVING_MEMORY_EMBEDDING_BACKEND"] = "hash"
-    env["LM_AUTH_TOKEN"] = AUTH_TOKEN
-    env["NOTIFY_SOCKET"] = str(notify.path)
-    env["FDSTORE"] = "1"
-    env.pop("LISTEN_PID", None)
-    env.pop("LISTEN_FDS", None)
-    env.pop("LISTEN_FDNAMES", None)
+    env = _server_env(auth_token=AUTH_TOKEN, notify_socket=notify.path, fdstore="1")
 
     proc = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "living_memory.server",
-            "--db",
-            str(tmp_path / "exec_restart.sqlite3"),
-            "--transport",
-            "http",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-        ],
+        _server_cmd(tmp_path / "exec_restart.sqlite3", port=port),
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -713,7 +664,6 @@ def test_admin_restart_self_exec_evicts_fdstore_and_rebinds_cleanly(tmp_path: Pa
         msg1, fds1 = notify.recv(timeout=5.0)
         assert "FDSTORE=1" in msg1 and len(fds1) == 1
 
-        # Trigger POST /admin/restart; emulate systemd releasing stored fd upon FDSTOREREMOVE=1.
         st, _, _ = _http_json(
             f"{base_url}/admin/restart",
             method="POST",
@@ -725,20 +675,13 @@ def test_admin_restart_self_exec_evicts_fdstore_and_rebinds_cleanly(tmp_path: Pa
         assert "FDSTOREREMOVE=1" in msg2 and fds2 == []
         notify.close_received_fds()
 
-        # Post-exec image binds cleanly on the same port with a new boot_id and re-stores.
         health2 = _wait_for_health(base_url, proc, exclude_boot=boot1)
         assert health2["boot_id"] != boot1
 
         msg3, fds3 = notify.recv(timeout=5.0)
         assert "FDSTORE=1" in msg3 and len(fds3) == 1
     finally:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.communicate(timeout=5)
+        _terminate_process(proc)
         notify.close()
 
 
@@ -778,34 +721,18 @@ def test_tls_and_ipv6_loopback_work_with_inherited_systemd_listener(tmp_path: Pa
 
     listener = _bind_loopback_listener("127.0.0.1", 0)
     port = listener.getsockname()[1]
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "src")
-    env["LIVING_MEMORY_EMBEDDING_BACKEND"] = "hash"
-    env.pop("FDSTORE", None)
-    env.pop("NOTIFY_SOCKET", None)
+    env = _server_env()
 
     ssl_ctx = ssl.create_default_context()
     ssl_ctx.check_hostname = False
     ssl_ctx.verify_mode = ssl.CERT_NONE
 
     proc_tls = _spawn_with_listen_fd(
-        [
-            sys.executable,
-            "-m",
-            "living_memory.server",
-            "--db",
-            str(tmp_path / "tls.sqlite3"),
-            "--transport",
-            "http",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "--tls-cert",
-            str(cert_path),
-            "--tls-key",
-            str(key_path),
-        ],
+        _server_cmd(
+            tmp_path / "tls.sqlite3",
+            port=port,
+            extra=("--tls-cert", str(cert_path), "--tls-key", str(key_path)),
+        ),
         env=env,
         listen_fd=listener.fileno(),
     )
@@ -817,30 +744,15 @@ def test_tls_and_ipv6_loopback_work_with_inherited_systemd_listener(tmp_path: Pa
         assert "Uvicorn running on socket ('127.0.0.1'," in (out + err)
     finally:
         listener.close()
-        if proc_tls.poll() is None:
-            proc_tls.kill()
-            proc_tls.communicate(timeout=5)
+        _terminate_process(proc_tls)
 
-    # IPv6 loopback ::1
     try:
         listener6 = _bind_loopback_listener("::1", 0)
     except OSError:
         pytest.skip("IPv6 loopback ::1 unavailable")
     port6 = listener6.getsockname()[1]
     proc6 = _spawn_with_listen_fd(
-        [
-            sys.executable,
-            "-m",
-            "living_memory.server",
-            "--db",
-            str(tmp_path / "v6.sqlite3"),
-            "--transport",
-            "http",
-            "--host",
-            "::1",
-            "--port",
-            str(port6),
-        ],
+        _server_cmd(tmp_path / "v6.sqlite3", host="::1", port=port6),
         env=env,
         listen_fd=listener6.fileno(),
     )
@@ -849,13 +761,7 @@ def test_tls_and_ipv6_loopback_work_with_inherited_systemd_listener(tmp_path: Pa
         assert health6["ok"] is True
     finally:
         listener6.close()
-        if proc6.poll() is None:
-            proc6.terminate()
-            try:
-                proc6.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc6.kill()
-                proc6.communicate(timeout=5)
+        _terminate_process(proc6)
 
 
 def test_mismatched_inherited_fd_is_evicted_and_server_binds_configured_port(
@@ -873,26 +779,10 @@ def test_mismatched_inherited_fd_is_evicted_and_server_binds_configured_port(
         new_port = _free_port()
 
     notify = _MockNotifyServer(tmp_path / "notify.sock")
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "src")
-    env["LIVING_MEMORY_EMBEDDING_BACKEND"] = "hash"
-    env["NOTIFY_SOCKET"] = str(notify.path)
-    env["FDSTORE"] = "1"
+    env = _server_env(notify_socket=notify.path, fdstore="1")
 
     proc = _spawn_with_listen_fd(
-        [
-            sys.executable,
-            "-m",
-            "living_memory.server",
-            "--db",
-            str(tmp_path / "port_change.sqlite3"),
-            "--transport",
-            "http",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(new_port),
-        ],
+        _server_cmd(tmp_path / "port_change.sqlite3", port=new_port),
         env=env,
         listen_fd=stale_listener.fileno(),
     )
@@ -909,11 +799,5 @@ def test_mismatched_inherited_fd_is_evicted_and_server_binds_configured_port(
             assert stored_sock.getsockname() == ("127.0.0.1", new_port)
     finally:
         stale_listener.close()
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.communicate(timeout=5)
+        _terminate_process(proc)
         notify.close()
