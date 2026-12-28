@@ -5423,8 +5423,9 @@ class MemoryStore:
     ) -> None:
         """Record the map served with an already-recorded recall event.
 
-        Persist the payload and its offer position atomically. An
-        unknown ``event_id`` raises ``KeyError``.
+        Persist the payload and its offer position atomically. Unknown
+        ``event_id`` raises ``KeyError``. The optional ``selection`` keyword
+        is accepted for compatibility and has no effect on the offer.
         """
 
         encoded = _encode_recall_map(recall_map)
@@ -5793,7 +5794,6 @@ class MemoryStore:
         and storage errors propagate. Non-array bodies and non-object results
         cannot prove delivery. No unrelated bodies or ambient context are
         transferred. The first eligible occurrence of each id wins.
-        No delivery-history projection or its availability state is consulted.
         Transport always identifies its own deliveries. Explicit callers may
         also supply a durable session: reconnects require equal session, no
         both-present task/agent conflicts, and either the same recall scope
