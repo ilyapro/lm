@@ -252,9 +252,11 @@ including the end of the window. Events in the same second retain their order.
 Maps recorded before offer positions were available remain readable. The
 curtailment streak accumulates from offers with a recorded position.
 
-A lookup inherits work from the preceding identified recall on its transport.
-The writer records that attribution with the lookup. An explicit label therefore
-supports a resumed connection after that connection recalls under the label.
+Each id in a lookup inherits work from the preceding identified recall on its
+transport unless a confirmed map read selects the originating offer's work.
+The receipt binds just that lookup and returned medoid to a map shown on the
+same transport. A later change to the node does not erase the read.
+An explicit label supports a resumed connection after it recalls under the label.
 The shared corpus delivery ledger serves its own measurement consumers.
 
 Unreadable history and unknown work do not justify curtailment. The memo can

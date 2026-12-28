@@ -2497,7 +2497,7 @@ class RecallMapBuilder:
         """Walk this work's map deliveries back to the first followed offer.
 
         Own recalls, including mapless ones, can echo an ask or return a medoid.
-        Lookups are attributed by the most recent work on their transport.
+        Lookup evidence belongs to the confirmed map's work or the transport's latest work.
         Existing delivery windows bound both probes. Missing or truncated
         observation cannot establish non-use."""
 

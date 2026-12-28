@@ -5636,8 +5636,8 @@ class MemoryStore:
                 """,
                 ((event_id, node_id, instant, transport) for node_id in requested),
             )
-            # Freeze the lookup's work while holding the writer lock. A later
-            # recall on this connection cannot lend it a different identity.
+            # Freeze the default work for ids without a confirmed map read.
+            # A later recall on this connection cannot change it.
             consumer = self._conn.execute(
                 f"""SELECT e.scope, e.task, e.task_pattern
                     FROM recall_events AS e JOIN {RECALL_HISTORY_EVENT_TABLE} AS h
@@ -6478,9 +6478,9 @@ class MemoryStore:
     ) -> list[dict[str, Any]] | None:
         """Bounded recall and lookup evidence for one current-work consumer.
 
-        Recall events include mapless results. A lookup has only a transport;
-        its preceding recall at recording time identifies the work, including
-        continuation on another connection. Corpus-wide outcomes are independent.
+        Recall events include mapless results. A confirmed map read takes its
+        work from the offer. Other ids keep the lookup's preceding recall work.
+        Corpus-wide outcomes are independent.
         ``None`` means the observation exceeded its bound, not non-use.
         """
 
@@ -6518,8 +6518,13 @@ class MemoryStore:
                     FROM {RECALL_LOOKUP_EVENT_TABLE} AS lookup
                     JOIN recall_map_observations AS o
                       ON o.action = 'lookup' AND o.event_id = lookup.lookup_event_id
+                    LEFT JOIN recall_map_reads AS receipt
+                      ON receipt.lookup_id = lookup.lookup_event_id AND receipt.node_id = lookup.node_id
+                    LEFT JOIN recall_map_observations AS offer
+                      ON offer.action = 'offer' AND offer.event_id = receipt.event_id
+                     AND offer.position < o.position
                     WHERE lookup.node_id IN ({marks}) AND lookup.occurred_at >= ?
-                      AND o.work_key = ?
+                      AND CASE WHEN receipt.lookup_id IS NULL THEN o.work_key ELSE offer.work_key END = ?
                     ORDER BY lookup.occurred_at DESC LIMIT ?""",
                 (*medoid_ids, _normalize_recall_history_instant(since), work.key, limit + 1),
             ).fetchall()
