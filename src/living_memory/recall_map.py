@@ -1685,20 +1685,9 @@ class RecallMapBuilder:
         ]
         groups = [*structural, *paths, *anchors, *embeddings]
 
-        # Batch known heads and unconditional candidates before testing structural
-        # labels. A path names a directory, so it always needs its own vocabulary.
-        terms: list[str] = []
-        for group in groups:
-            if group.label:
-                terms.extend(_terms(group.label))
-            if group.stage in (STAGE_PATH, STAGE_EMBEDDING):
-                group.candidates = self._bucket_term_candidates(group.members)
-                terms.extend(group.candidates)
-        self._document_frequencies(terms)
-        del terms
-
+        self._prepare_terms(groups, initial=True)
         rescue = [group for group in structural if not self._deliverable(group.label)]
-        self._prewarm_bucket_terms(rescue)
+        self._prepare_terms(rescue)
         for group in (*rescue, *paths):
             group.label, group.ask_hint = self._enrich(group)
         for group in embeddings:
@@ -1772,7 +1761,7 @@ class RecallMapBuilder:
             if not label or label in seen:
                 colliding.append(group)
             seen.add(label)
-        self._prewarm_bucket_terms(colliding)
+        self._prepare_terms(colliding)
 
         seen.clear()
         for group, label in zip(groups, shortened, strict=True):
@@ -2045,9 +2034,19 @@ class RecallMapBuilder:
         ordered = sorted(counted, key=lambda term: (-counted[term], term))
         return {term: counted[term] for term in ordered[:CTFIDF_TERM_BUDGET]}
 
-    def _prewarm_bucket_terms(self, groups: list[_Group]) -> None:
+    def _prepare_terms(self, groups: list[_Group], *, initial: bool = False) -> None:
+        """Batch the known labels and unconditional candidates first.
+
+        Paths name directories and embeddings have no head, so both need
+        content immediately. Other groups wait for a gate refusal or collision.
+        """
         terms: list[str] = []
         for group in groups:
+            if initial:
+                if group.label:
+                    terms.extend(_terms(group.label))
+                if group.stage not in (STAGE_PATH, STAGE_EMBEDDING):
+                    continue
             if group.candidates is None:
                 group.candidates = self._bucket_term_candidates(group.members)
                 terms.extend(group.candidates)
@@ -2081,7 +2080,7 @@ class RecallMapBuilder:
 
         # A suffix can itself collide with a later, initially unique label.
         if group.candidates is None:
-            self._prewarm_bucket_terms([group])
+            self._prepare_terms([group])
         counts = group.candidates
         if not counts:
             return []
@@ -2092,6 +2091,7 @@ class RecallMapBuilder:
         if total <= 1 or not self._df_available:
             return list(counts)
         if group.ranked is None:
+
             def score(term: str) -> tuple[float, str]:
                 weight = counts[term] * log(total / (1.0 + self._term_df[term]))
                 return -weight, term
