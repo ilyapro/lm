@@ -153,6 +153,21 @@ def test_selection_stops_after_all_requested_ids_and_never_writes(store, monkeyp
         headers[-1][0].fetchone()
 
 
+def test_membership_changes_between_events_but_not_between_results(store):
+    oldest = delivery(store, ["a"])
+    middle = delivery(store, [])
+    replace_results(store, middle, '[{"node_id":"b","node_id":"a"}]')
+    newest = delivery(store, [])
+    replace_results(store, newest, '[{"node_id":"a","node_id":"b"},{"node_id":"b","node_id":"c"}]')
+
+    # Both newest results qualify by their first keys. Once b has been
+    # delivered, the middle event can no longer use it to deliver a.
+    hits = select(store, ["a", "b", "c"])
+    assert [(key, hit["event_id"], hit["node_id"], hit["rank"]) for key, hit in hits.items()] == [
+        ("b", newest, "a", 0), ("c", newest, "b", 1), ("a", oldest, "a", 0),
+    ]
+
+
 @pytest.mark.parametrize("at", ["2026-10-28T11:59:59Z", "9999-01-01", "invalid"])
 def test_time_excludes_body_reads_but_still_spends_cap(store, at):
     healthy = delivery(store, ["a"])
