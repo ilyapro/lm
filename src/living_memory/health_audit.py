@@ -9,6 +9,7 @@ from pathlib import Path
 from statistics import mean, median
 from typing import Any
 from urllib.parse import quote
+import json
 import sqlite3
 import time
 
@@ -82,29 +83,77 @@ def duplicate_density(store: MemoryStore, *, scope: str | None = None) -> dict[s
         clauses.append("scope = ?")
         params.append(scope)
 
-    total_traces = 0
-    distinct_contents: set[Any] = set()
-    with closing(store.connection.execute(
-        f"SELECT content FROM nodes WHERE {' AND '.join(clauses)}",
+    with store.read_snapshot(), closing(store.connection.execute(
+        f"SELECT rowid, content FROM nodes WHERE {' AND '.join(clauses)}",
         params,
     )) as rows:
-        for row in rows:
-            total_traces += 1
-            if row["content"] is not None:
-                distinct_contents.add(row["content"])
-    return _duplicate_density_result(total_traces, len(distinct_contents))
+        density = _TraceDensity(store)
+        for rowid, content in rows:
+            density.add(rowid, content)
+        return density.result()
 
 
-def _duplicate_density_result(total_traces: int, distinct_contents: int) -> dict[str, Any]:
-    duplicate_excess = max(0, total_traces - distinct_contents)
-    return {
-        "total_traces": total_traces,
-        "distinct_contents": distinct_contents,
-        "duplicate_excess": duplicate_excess,
-        "duplicate_density": (
-            duplicate_excess / total_traces if total_traces > 0 else 0.0
-        ),
-    }
+class _TraceDensity:
+    """Count distinct texts within one read snapshot, including deferred comparisons."""
+
+    def __init__(self, store: MemoryStore) -> None:
+        self.connection = store.connection
+        self.total = 0
+        self.first: dict[int, int | str] = {}
+        self.lookups = 0
+        self.previous: str | None = None
+        self.exact: set[str] = set()
+        self.pending: dict[str, int] = {}
+
+    def add(self, rowid: int, content: str | None) -> None:
+        self.total += 1
+        if content is None or content == self.previous:
+            return
+        self.previous = content
+        # Short strings cost about as much as a hash and rowid.
+        if len(content) <= 64:
+            self.exact.add(content)
+            return
+        first = self.first.setdefault(hash(content), rowid)
+        if first == rowid:
+            return
+        if isinstance(first, int):
+            self.pending[content] = first
+            if len(self.pending) >= 256:
+                self._compare()
+        elif first != content:
+            self.exact.add(content)
+
+    def _compare(self) -> None:
+        if not self.pending:
+            return
+        # For a cycling vocabulary, trade additional reads for direct comparison
+        # only after averaging two lookups per distinct hash.
+        keep = self.lookups >= 2 * len(self.first)
+        rowids = set(self.pending.values())
+        self.lookups += len(rowids)
+        with closing(self.connection.execute(
+            "SELECT content FROM json_each(?) AS ids JOIN nodes ON nodes.rowid = ids.value",
+            (json.dumps(sorted(rowids)),),
+        )) as rows:
+            for (content,) in rows:
+                if keep:
+                    self.first[hash(content)] = content
+                self.pending.pop(content, None)
+        # The first text per hash is already counted. Only true collisions remain.
+        self.exact.update(self.pending)
+        self.pending.clear()
+
+    def result(self) -> dict[str, Any]:
+        self._compare()
+        distinct = len(self.first) + len(self.exact)
+        excess = self.total - distinct
+        return {
+            "total_traces": self.total,
+            "distinct_contents": distinct,
+            "duplicate_excess": excess,
+            "duplicate_density": excess / self.total if self.total else 0.0,
+        }
 
 
 def feedback_metrics(store: MemoryStore, *, scope: str | None = None) -> dict[str, Any]:
