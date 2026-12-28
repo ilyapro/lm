@@ -4065,6 +4065,7 @@ class MemoryStore:
         """Apply one edge write inside the caller's transaction."""
 
         self._validate_connection_type(relation_type)
+        metadata_data = dict(metadata or {})
         existing = None
         if merge:
             existing = self._conn.execute(
@@ -4075,7 +4076,7 @@ class MemoryStore:
                 (source_id, target_id, relation_type),
             ).fetchone()
         row = self._write_connection(
-            source_id, target_id, relation_type, weight, dict(metadata or {}), existing,
+            source_id, target_id, relation_type, weight, metadata_data, existing,
             merge=merge, validate_endpoints=validate_endpoints,
         )
         return _connection_from_row(row)
@@ -4086,7 +4087,9 @@ class MemoryStore:
         """Apply ordered contributions using only the current transaction's rows."""
         if not self._conn.in_transaction:
             for source, target, weight, metadata in edges:
-                self.create_connection(source, target, "related", weight=weight, metadata=metadata, merge=True)
+                self.create_connection(
+                    source, target, "related", weight=weight, metadata=metadata, merge=True,
+                )
             return
 
         for batch in batched(edges, 450):
@@ -4095,7 +4098,7 @@ class MemoryStore:
             rows = self._conn.execute(
                 f"""
                 WITH wanted(s, t) AS (VALUES {values})
-                SELECT c.source_id, c.target_id, c.weight, c.metadata, c.id
+                SELECT s, t, c.weight, c.metadata
                 FROM wanted CROSS JOIN connections c
                 ON c.source_id = s AND c.target_id = t AND c.type = 'related'
                 """,
@@ -4128,7 +4131,9 @@ class MemoryStore:
                     previous = _json_loads(raw, {})
                     if relation_type == "related" and has_file_evidence(previous):
                         previous_weight = self._conn.execute(
-                            f"SELECT {checked_weight_sql()} FROM connections WHERE id = ?", (existing["id"],),
+                            f"SELECT {checked_weight_sql()} FROM connections"
+                            " WHERE source_id = ? AND target_id = ? AND type = 'related'",
+                            (source_id, target_id),
                         ).fetchone()[0]
                     if (is_semantic_relation(relation_type, metadata_data)
                             and (previous_weight is None or not is_semantic_relation(relation_type, previous))):
@@ -4148,12 +4153,7 @@ class MemoryStore:
 
         metadata_json = metadata_json or _json_dumps(metadata_data)
         unchanged = existing is not None and weight == existing["weight"] and metadata_json == previous_json
-        copy_marker = (
-            relation_type in ("related", "supersedes")
-            and metadata_data.get("kind") == _DUPLICATE_CONTENT_KIND
-        )
-        correction = is_correction(relation_type, metadata_data)
-        if unchanged and not (copy_marker or correction):
+        if unchanged and relation_type == "related" and metadata_data.get("kind") != _DUPLICATE_CONTENT_KIND:
             return existing
 
         # A batch keeps the same per-write savepoint as create_connection.
@@ -4185,9 +4185,12 @@ class MemoryStore:
                         now,
                     ),
                 ).fetchone()
-            if correction or (
-                copy_marker and any(node.id == source_id for node in self.list_duplicate_replacements(target_id))
-            ):
+            duplicate = (
+                relation_type in ("related", "supersedes")
+                and metadata_data.get("kind") == _DUPLICATE_CONTENT_KIND
+                and any(node.id == source_id for node in self.list_duplicate_replacements(target_id))
+            )
+            if is_correction(relation_type, metadata_data) or duplicate:
                 self._follow_replacement_with_anchor_edges(source_id, target_id, now=now)
             return row
 
@@ -13147,8 +13150,7 @@ def _is_session_instance_scope(scope: str) -> bool:
     return scope > _SESSION_SCOPE_PREFIX and scope < _SESSION_SCOPE_UPPER
 
 
-def _json_dumps(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+_json_dumps = json.JSONEncoder(ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode
 
 
 def _in_delivery_window(row: sqlite3.Row, earliest: datetime, latest: datetime) -> bool:
