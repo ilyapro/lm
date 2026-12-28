@@ -3459,13 +3459,26 @@ class MemoryStore:
 
     def get_node_knowledge(
         self, node_ids: Iterable[str], *, context_key: str | None = None,
+        for_recall: bool = False,
     ) -> dict[str, dict[str, Any]]:
         """Read exact content and stored validity without materializing Nodes.
 
         Ordinary context fields are projected in SQLite. Raw JSON preserves
         null, booleans and large integers. Relation validity and correction-text
-        shaping remain the readers' shared work.
+        shaping remain the readers' shared work. Recall already has content
+        and identity from the same snapshot. Its selected records must still
+        reject malformed sources and vectors before recording consumption.
         """
+        if for_recall:
+            vector = "embedding" if self._node_embedding_column_present() else "NULL"
+            # Recall uses the full reader's last value for repeated JSON keys.
+            columns = (
+                "provenance,"
+                " CASE WHEN NOT json_valid(source_traces) THEN source_traces END AS invalid_sources,"
+                f" CASE WHEN NOT json_valid({vector}) THEN {vector} END AS invalid_vector"
+            )
+        else:
+            columns = "level, content, scope, decayed, provenance -> '$.supersedes' AS supersedes"
         context_column = ""
         params: tuple[str | None, ...] = ()
         if context_key is not None:
@@ -3482,21 +3495,26 @@ class MemoryStore:
         for chunk in _node_read_batches(node_ids):
             placeholders = ",".join("?" for _ in chunk)
             rows = self._conn.execute(
-                "SELECT id, level, content, scope, decayed, decay_reason, corrections,"
-                " provenance -> '$.supersedes' AS supersedes"
+                f"SELECT id, decay_reason, corrections, {columns}"
                 f"{context_column} FROM nodes WHERE id IN ({placeholders}) ORDER BY id",
                 (*params, *chunk),
             ).fetchall()
             for row in rows:
-                provenance = {"corrections": _json_loads(row["corrections"], [])}
-                if row["supersedes"] is not None:
-                    provenance["supersedes"] = _json_loads(row["supersedes"], None)
-                node = {
-                    "id": str(row["id"]), "level": row["level"],
-                    "content": str(row["content"]), "scope": str(row["scope"]),
-                    "decayed": bool(row["decayed"]), "decay_reason": row["decay_reason"],
-                    "provenance": provenance,
-                }
+                node = {"id": str(row["id"])}
+                if for_recall:
+                    if row["invalid_sources"] is not None:
+                        _json_loads(row["invalid_sources"], [])
+                    if row["invalid_vector"] is not None:
+                        _json_loads(row["invalid_vector"], None)
+                    provenance = _json_loads(row["provenance"], {})
+                else:
+                    node.update(level=row["level"], content=str(row["content"]),
+                                scope=str(row["scope"]), decayed=bool(row["decayed"]))
+                    provenance = {}
+                    if row["supersedes"] is not None:
+                        provenance["supersedes"] = _json_loads(row["supersedes"], None)
+                provenance["corrections"] = _json_loads(row["corrections"], [])
+                node.update(decay_reason=row["decay_reason"], provenance=provenance)
                 if context_key is not None and row["nul_context"] is not None:
                     context = _json_loads(row["nul_context"], {})
                     node["context"] = {context_key: context[context_key]} if context_key in context else {}

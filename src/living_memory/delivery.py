@@ -354,12 +354,14 @@ def select_recall_bodies(
     results: Sequence[RecallResult], *, delivery_history: DeliveryHistory, session_dedup: bool,
     snippet_ladder: Sequence[int] | None, snippet_max_chars: int, query: str | None,
     read_passages: Callable[[Sequence[str]], Mapping[str, SourcePassage]] | None = None,
+    resolve_nodes: Callable[[Sequence[Any]], Sequence[Node]] | None = None,
 ) -> tuple[list[RecallBody], dict[str, SourcePassage]]:
     """Choose ordered bodies and retain the resolved passages for legacy maintenance."""
     eligible = [result for result in results if not result.withheld]
     twins: dict[str, str] = {}
     recipe_bearers = set()
-    for result, bearer in zip(eligible, duplicate_bearers([r.node for r in eligible]), strict=True):
+    bearers = duplicate_bearers((r.node for r in eligible), resolve=resolve_nodes)
+    for result, bearer in zip(eligible, bearers, strict=True):
         node = result.node
         if bearer is not None:
             twins[node.id] = bearer

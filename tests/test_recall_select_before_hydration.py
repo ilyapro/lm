@@ -1,4 +1,4 @@
-"""MCP recall defers residual hydration until selection actually needs full sources."""
+"""MCP knowledge recall reads full sources only for consumed identity collisions."""
 
 from __future__ import annotations
 
@@ -115,14 +115,17 @@ def _run_mcp_recall(
 
 @pytest.mark.parametrize("map_enabled", ["1", "0"])
 @pytest.mark.parametrize("view", ["knowledge", "full"])
-def test_no_repeat_recall_hydrates_only_delivered_winners(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, map_enabled: str, view: str,
+@pytest.mark.parametrize("legacy_vector", [True, False])
+def test_unique_winners_need_full_nodes_only_for_full_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, map_enabled: str, view: str, legacy_vector: bool,
 ) -> None:
     monkeypatch.setenv("LM_RECALL_MAP", map_enabled)
     seed = tmp_path / "seed.db"
     vector = LocalEmbeddingModel().embed(QUERY)
     junk = "z" * 131072
     with MemoryStore(seed) as store:
+        if not legacy_vector:
+            assert store.drop_node_embedding_column()
         with store.transaction():
             for i in range(20):
                 store.create_node(
@@ -141,6 +144,24 @@ def test_no_repeat_recall_hydrates_only_delivered_winners(
         "view": view,
         "ambient_context": {"transport_session_id": "sess-1"},
     }]
+    columns = set()
+    read = MemoryStore.get_node_knowledge
+
+    def observe(store, ids, **kwargs):
+        assert store.connection.in_transaction
+
+        def authorize(action, table, column, *_):
+            if action == sqlite3.SQLITE_READ and table == "nodes":
+                columns.add(column)
+            return sqlite3.SQLITE_OK
+
+        store.connection.set_authorizer(authorize)
+        try:
+            return read(store, ids, **kwargs)
+        finally:
+            store.connection.set_authorizer(None)
+
+    monkeypatch.setattr(MemoryStore, "get_node_knowledge", observe)
     lazy_out, lazy_stats = _run_mcp_recall(
         seed, tmp_path, monkeypatch, calls=calls, eager_prefix=False, tag=f"nr-{map_enabled}-{view}",
     )
@@ -155,10 +176,13 @@ def test_no_repeat_recall_hydrates_only_delivered_winners(
         assert payload["recall_map"]["pool"] == 15
     assert eager_stats[0]["node_calls"] == 1
     assert len(eager_stats[0]["node_ids"]) == 10
-    assert lazy_stats[0]["node_calls"] == 1
-    assert len(lazy_stats[0]["node_ids"]) == 5
+    expected = {"id", "decay_reason", "corrections", "provenance", "source_traces"}
+    if legacy_vector:
+        expected.add("embedding")
+    assert columns == (expected if view == "knowledge" else set())
+    assert lazy_stats[0]["node_calls"] == int(view == "full")
     delivered_ids = sorted(entry.get("node", entry)["id"] for entry in payload["results"])
-    assert lazy_stats[0]["node_ids"] == delivered_ids
+    assert lazy_stats[0]["node_ids"] == (delivered_ids if view == "full" else [])
     if map_enabled == "1":
         assert lazy_stats[0]["map_meta_calls"] == 1
         assert len(lazy_stats[0]["map_meta_ids"]) == 15
@@ -199,8 +223,7 @@ def test_residual_copy_of_unique_winner_never_hydrates_residual(
     )
 
     assert lazy_out == eager_out
-    assert lazy_stats[0]["node_calls"] == 1
-    assert lazy_stats[0]["node_ids"] == [f"record-{i:02d}" for i in range(5)]
+    assert lazy_stats[0]["node_ids"] == []
 
 
 @pytest.mark.parametrize("case", [
@@ -293,19 +316,61 @@ def test_replacement_and_source_identity_parity_with_minimal_hydration(
     hydrated = lazy_stats[0]["node_ids"]
     # No node is ever hydrated twice in one recall.
     assert len(hydrated) == len(set(hydrated))
-    if case == "different_source_in_limited":
-        assert set(hydrated) == {f"record-{i:02d}" for i in range(5)}
-    elif case == "exact_twin_replaced_by_distinct_residual":
-        assert set(hydrated) == {f"record-{i:02d}" for i in range(6)}
-    elif case == "colliding_residual_twin_skipped":
-        assert set(hydrated) == {f"record-{i:02d}" for i in range(7)}
-    elif case == "colliding_residual_distinct_source_promoted":
-        assert set(hydrated) == {f"record-{i:02d}" for i in range(6)}
-    elif case == "two_colliding_residuals_both_verified":
-        # record-05 and record-06 are exact twins in residual -> record-06 skipped, record-07 promoted.
-        assert set(hydrated) == {f"record-{i:02d}" for i in range(8)}
+    collisions, full_count = {
+        "different_source_in_limited": ([0, 1], 5),
+        "exact_twin_replaced_by_distinct_residual": ([0, 1], 6),
+        "colliding_residual_twin_skipped": ([0, 1, 5], 7),
+        "colliding_residual_distinct_source_promoted": ([0, 1, 5], 6),
+        "two_colliding_residuals_both_verified": ([0, 1, 2, 5, 6], 8),
+    }[case]
+    expected = collisions if view == "knowledge" else range(full_count)
+    assert set(hydrated) == {f"record-{i:02d}" for i in expected}
+    if case == "two_colliding_residuals_both_verified":
         delivered = [entry.get("node", entry)["id"] for entry in lazy_out[0][0]["results"]]
         assert "record-05" in delivered and "record-07" in delivered and "record-06" not in delivered
+
+
+def test_delivery_resolves_collisions_without_residual_and_projects_stored_validity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed = tmp_path / "sources.db"
+    vector = LocalEmbeddingModel().embed(QUERY)
+    with MemoryStore(seed) as store:
+        for i, source in enumerate(("first", "other", "first", "unique", "independent", "legacy")):
+            store.create_node(
+                level="trace", node_id=str(i), embedding=vector,
+                content=QUERY if i < 3 else f"{QUERY} unique {i}",
+                context={"scope": SCOPE, "source": source},
+                stats={"confidence": 0.95 - i * 0.1},
+                provenance={
+                    3: {"supersedes": None, "corrections": [{"reason": "stored"}]},
+                    4: {"supersedes\x00extra": "ignore"},
+                }.get(i),
+            )
+        with store.transaction():
+            store.connection.execute(
+                "UPDATE nodes SET provenance = ? WHERE id = '5'",
+                ('{"supersedes":"first","supersedes":"second"}',),
+            )
+
+    calls = [{
+        "query": QUERY, "depth": 0, "max_results": 6, "scope": SCOPE, "view": "knowledge",
+        "ambient_context": {"transport_session_id": "sess-sources"},
+    }]
+    lazy, stats = _run_mcp_recall(
+        seed, tmp_path, monkeypatch, calls=calls, eager_prefix=False, tag="sources",
+    )
+    eager, _ = _run_mcp_recall(
+        seed, tmp_path, monkeypatch, calls=calls, eager_prefix=True, tag="sources",
+    )
+    assert lazy == eager
+    assert stats[0]["node_ids"] == ["0", "1", "2"]
+    entries = {entry["id"]: entry for entry in lazy[0][0]["results"]}
+    assert entries["0"]["delivery"] == entries["1"]["delivery"] == "full"
+    assert entries["2"]["content_ref"]["duplicate_of"] == "0"
+    assert entries["3"]["provenance"] == {"supersedes": None, "corrections": [{"reason": "stored"}]}
+    assert entries["4"]["provenance"] == {"corrections": []}
+    assert entries["5"]["provenance"] == {"supersedes": "second", "corrections": []}
 
 
 def test_recipe_twin_expansion_and_session_repeat_and_gate_corrections_parity(
@@ -558,7 +623,7 @@ def test_withheld_slots_and_gate_filtering_parity_without_residual_hydration(
 
     assert lazy_out == eager_out
     assert [entry["delivery"] for entry in lazy_out[0][0]["results"]] == ["below_threshold"] * 3
-    assert len(lazy_stats[0]["node_ids"]) == 3
+    assert lazy_stats[0]["node_ids"] == []
     assert len(eager_stats[0]["node_ids"]) == 6
 
 
@@ -656,8 +721,7 @@ def test_residual_map_projection_keeps_selection_snapshot_on_ordinary_update(
     assert lazy_first["recall_map"]["pool"] == 3
     # Subsequent recall observes the landed ordinary update and filters x3 as execution_journal.
     assert lazy_second["recall_map"]["pool"] == 2
-    # Two calls x 3 delivered winners = 6 hydrated nodes (never x3..x5), vs 12 eager.
-    assert lazy_hydrated == ["x0", "x1", "x2", "x0", "x1", "x2"]
+    assert lazy_hydrated == (["x0", "x1", "x2"] * 2 if view == "full" else [])
     assert len(eager_hydrated) == 12
     assert lazy_meta_txn == [True, True]
 
