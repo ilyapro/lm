@@ -10753,14 +10753,14 @@ class MemoryStore:
         states = {}
         if not self._anchor_tables_present():
             return states
+        # The covering layout includes encoder_id. Older snapshots may lack it.
+        encoder = "encoder_id" if self.has_covering_anchor_layout_index() or self._anchor_has_encoder() else "NULL"
         for batch in _node_read_batches(anchor_ids, batch_size=self._variable_batch_size()):
             # Reuse ID bindings so even a mixed batch only reads historical text.
             params = {f"a{i}": key for i, key in enumerate(batch)}
             ids = ",".join(f":{name}" for name in params)
             historical = [f":{name}" for name, key in params.items() if key in historical_ids]
             text = f"CASE WHEN id IN ({','.join(historical)}) THEN query END" if historical else "NULL"
-            # Without encoder_id only historical nominations are possible.
-            encoder = "encoder_id" if len(historical) < len(batch) or self._anchor_has_encoder() else "NULL"
             rows = self._conn.execute(
                 f"""SELECT id, scope, decayed, {encoder}, {text}, created_at, updated_at,
                            dimensions, CASE WHEN typeof(embedding) = 'blob' THEN length(embedding) END,
@@ -11292,7 +11292,8 @@ class MemoryStore:
         row = self._conn.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_query_anchors_scope_active'"
         ).fetchone()
-        present = row is not None and "dimensions" in str(row[0] or "") and "id" in str(row[0] or "")
+        sql = str(row[0] or "") if row is not None else ""
+        present = "dimensions" in sql and "encoder_id" in sql
         self._covering_anchor_layout_index_cache = present
         return present
 
