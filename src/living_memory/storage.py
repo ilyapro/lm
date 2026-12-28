@@ -5960,8 +5960,8 @@ class MemoryStore:
         for authoritative feedback, including scores and ExplicitMark.result.
         With include_credit=False the hit omits credited and reads neither ledger.
         """
-        requested = set(node_ids)
-        if not transport_session_id or not requested or limit <= 0:
+        remaining = set(node_ids)
+        if not transport_session_id or not remaining or limit <= 0:
             return {}
         # Membership uses SQLite's first node_id key; hit insertion below uses
         # Python's last key. As in pending_recall_query_inputs, keep raw ID JSON
@@ -6009,17 +6009,18 @@ class MemoryStore:
                     ORDER BY result.key
                     """,
                     {"event_rowid": event["event_rowid"],
-                     "requested": _json_dumps(sorted(requested - hits.keys()))},
+                     "requested": _json_dumps(sorted(remaining))},
                 )
                 try:
                     for row in rows:
                         result = _json_loads(row["result"], {})
                         node_id = str(result.get("node_id") or "")
-                        if node_id in requested and node_id not in hits:
+                        if node_id in remaining:
+                            remaining.remove(node_id)
                             hits[node_id] = {**dict(row), "result": result}
                 finally:
                     rows.close()
-                if len(hits) == len(requested):
+                if not remaining:
                     break
         return hits
 
