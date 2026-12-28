@@ -13,7 +13,6 @@ import re
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
-from living_memory.delivery import DELIVERY_FULL, DELIVERY_SNIPPET
 from living_memory.embeddings import copy_vector
 from living_memory import grounding
 from living_memory.grounding import DEFAULT_MIN_CONTAINMENT
@@ -1039,10 +1038,9 @@ def apply_explicit_marks(
             delivery = mark.result.get("delivery")
             if not mark.accepted or not isinstance(delivery, Mapping):
                 continue
-            if delivery.get("kind") in (DELIVERY_FULL, DELIVERY_SNIPPET):
-                source = delivery.get("content_sha256")
-                if isinstance(source, str) and re.fullmatch(r"[0-9a-f]{64}", source):
-                    versions[mark.node_id] = source
+            source = delivery.get("content_sha256")
+            if isinstance(source, str) and re.fullmatch(r"[0-9a-fA-F]{64}", source):
+                versions[mark.node_id] = source.lower()
 
         # Recall resolved before its own event. Keep that selection, but bind
         # validation, audit and all feedback effects to one writer snapshot.
