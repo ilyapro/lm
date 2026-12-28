@@ -3,6 +3,7 @@
 from contextlib import closing
 import sqlite3
 from types import SimpleNamespace
+import weakref
 
 import pytest
 
@@ -130,6 +131,57 @@ def test_cursor_closes_on_read_error_and_cache_fails_open(monkeypatch, events, f
         assert conn.grouped.closed
         conn.failure = None
         assert hubs.hub_counts(conn)
+
+
+def test_event_values_released_before_positive_evidence(read_evidence):
+    class Query(str):
+        pass
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        seed(conn)
+        conn.execute("INSERT INTO recall_feedback_marks VALUES ('n1', 'other', 'now', 1, 'irrelevant')")
+        conn.execute("INSERT INTO recall_feedback_marks VALUES ('n1', 'e1', 'now', 1, 'used')")
+        queries = []
+        checked = []
+
+        def observe(cursor, row):
+            if len(row) == 3 and cursor.description[1][0] == "query":
+                query = Query(row[1])
+                queries.append(weakref.ref(query))
+                return row[0], query, row[2]
+            if cursor.description[0][0] == "node_id" and len(row) <= 2:
+                assert queries and all(ref() is None for ref in queries)
+                checked.append(row[0])
+            return row
+
+        conn.row_factory = observe
+        read_evidence(conn)
+        assert checked == ["n1"]
+
+
+@pytest.mark.parametrize("size", [256, 257])
+def test_batched_identities_and_legacy_node_keys(monkeypatch, size):
+    with closing(sqlite3.connect(":memory:")) as conn:
+        seed(conn, empty=True)
+        conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 16)
+        conn.executemany("INSERT INTO recall_events VALUES (?, ?, 'global', NULL)",
+                         [(i, f"question {i}") for i in range(size)])
+        conn.execute("INSERT INTO recall_events VALUES (-1, 'unused', 'invalid:scope', NULL)")
+        conn.executemany("INSERT INTO recall_feedback_marks VALUES (?, ?, ?, 1, 'irrelevant')",
+                         [(1, 0, "b"), (2, 1, "b")] + [("1", i, "a") for i in range(1, size)])
+        # Only the first two questions have the same exact scoped identity.
+        conn.execute("INSERT INTO query_anchors VALUES ('global', 'shared', 'a2')")
+        conn.execute("INSERT INTO query_anchors VALUES ('project:other', 'other', 'a3')")
+        monkeypatch.setattr(hubs, "recall_fingerprint",
+                            lambda q, scope: "shared" if q in ("question 0", "question 1") else "other")
+        statements = []
+        conn.set_trace_callback(statements.append)
+        assert hubs.hub_counts(conn, min_queries=size) == [
+            hubs.HubCount("1", size - 1, size, size, "a", 0, 0, False),
+            hubs.HubCount("2", 1, 1, 1, "b", 0, 0, False),
+        ]
+        assert sum("FROM recall_events" in sql for sql in statements) == (16 if size == 256 else 1)
+        assert list(hubs._full(conn, size - 1, hubs.store_revision(conn)).hubs.items()) == [("1", "a")]
 
 
 def test_raw_values_reach_fingerprint_after_anchors(monkeypatch):
