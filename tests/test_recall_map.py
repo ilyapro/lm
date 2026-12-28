@@ -1968,6 +1968,36 @@ def test_withheld_and_dropped_clusters_are_journaled_by_name_and_count(
     assert block["names_omitted"] > 0
 
 
+def test_filter_names_follow_the_delivery_boundary_on_repeated_builds(store, monkeypatch):
+    nodes = _rich_gist_pool(store)
+    for topic in ("journal evidence topic alpha", "journal evidence topics beta",
+                  "zebra project", "zebra project"):
+        nodes.append(make_node(store, f"note {len(nodes)}", topic=topic))
+    builder = RecallMapBuilder(store, max_clusters=2)
+    monkeypatch.setattr(builder, "_deliverable", lambda label: not label.startswith(("journal", "zebra")))
+
+    # The space at the cut disappears, reversing the raw labels' sort order.
+    withheld = [
+        ["w", "zebra project", 2],
+        ["w", "journal evidence topics…", 1],
+        ["w", "journal evidence topic…", 1],
+    ]
+    for budget, kept, first_drop in (
+        (2000, 2, "indigo attestation"),
+        (400, 0, "cobalt handoff"),
+        (2000, 2, "indigo attestation"),
+    ):
+        monkeypatch.setattr(recall_map, "MAX_RESPONSE_CHARS", budget)
+        built = builder.build(pool(nodes), scope=SCOPE, task="filter")
+        assert len(built.clusters) == kept
+        assert built.to_dict()["filtered"] == {
+            "withheld": 3,
+            "dropped": 8 - kept,
+            "names": [*withheld, ["d", first_drop, 1]],
+            "names_omitted": 7 - kept,
+        }
+
+
 def test_a_filtered_cluster_never_appears_among_the_delivered_ones(
     bare_store: MemoryStore,
 ) -> None:
