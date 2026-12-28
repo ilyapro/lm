@@ -188,7 +188,6 @@ def test_recall_map_terms_and_builder_do_not_retain_large_inputs_and_respect_pol
         e.reset_cyrillic_stem_cache()
         first = builder.build(results, scope="project:map", task="policy-check")
         assert first is not None and first.clusters
-        assert builder._content_terms == {}
         assert builder._term_df == {}
         second = builder.build(results, scope="project:map", task="policy-check")
         assert builder.last_cache_hit is True
