@@ -1652,9 +1652,14 @@ _RECALL_CANDIDATE_SELECT_SQL = (
 )
 
 
+def _json_member_path(key: str) -> str:
+    # Keep dots and brackets literal even when the name contains a quote.
+    encoded = json.dumps(key, ensure_ascii=True)[1:-1].replace(r'\"', r'\u0022')
+    return f'$."{encoded}"'
+
+
 def _json_path_sql_literal(key: str) -> str:
-    encoded = json.dumps(key, ensure_ascii=True)[1:-1].replace(r'\"', r'\u0022').replace("'", "''")
-    return f"""'$."{encoded}"'"""
+    return "'" + _json_member_path(key).replace("'", "''") + "'"
 
 
 def _json_object_projection_sql(column: str, keys: tuple[str, ...]) -> str:
@@ -3465,12 +3470,13 @@ class MemoryStore:
     ) -> dict[str, dict[str, Any]]:
         """Read exact content and stored validity without materializing Nodes.
 
-        Ordinary context fields are projected in SQLite. Raw JSON preserves
+        Ordinary object fields are projected in SQLite. Raw JSON preserves
         null, booleans and large integers. Relation validity and correction-text
         shaping remain the readers' shared work. Recall already has content
         and identity from the same snapshot. Its selected records must still
         reject malformed sources and vectors before recording consumption.
         """
+        fields = {}
         if for_recall:
             vector = "embedding" if self._node_embedding_column_present() else "NULL"
             # Recall uses the full reader's last value for repeated JSON keys.
@@ -3480,51 +3486,48 @@ class MemoryStore:
                 f" CASE WHEN NOT json_valid({vector}) THEN {vector} END AS invalid_vector"
             )
         else:
-            columns = "level, content, scope, decayed, provenance -> '$.supersedes' AS supersedes"
-        context_column = ""
-        params: tuple[str | None, ...] = ()
+            columns = "level, content, scope, decayed"
+            fields["provenance"] = "supersedes"
         if context_key is not None:
-            # JSON path quotes delimit a literal key. Encode embedded quotes as
-            # Unicode escapes so dots/brackets in the same key remain literal.
-            key = _json_dumps(context_key)[1:-1].replace(r'\"', r'\u0022')
-            # SQLite JSON paths can alias a NUL-containing name with its prefix
-            # in either stored order. Decode the object only for possible aliases.
-            # A NUL request can only match in that fallback.
-            params = (None if "\x00" in context_key else f'$."{key}"',)
-            context_column = r""", context -> ? AS context_value,
-                CASE WHEN context GLOB '*\u0000*' THEN context END AS nul_context"""
+            fields["context"] = context_key
+
+        params = []
+        for column, key in fields.items():
+            # SQLite paths can match a NUL-containing name by its prefix.
+            # Only possible aliases need full decoding, including NUL requests.
+            params.append(None if "\x00" in key else _json_member_path(key))
+            columns += (
+                f", {column} -> ? AS {column}_value"
+                rf", CASE WHEN instr({column}, '\u0000') THEN {column} END AS nul_{column}"
+            )
         nodes: dict[str, dict[str, Any]] = {}
         for chunk in _node_read_batches(node_ids):
             placeholders = ",".join("?" for _ in chunk)
             rows = self._conn.execute(
                 f"SELECT id, decay_reason, corrections, {columns}"
-                f"{context_column} FROM nodes WHERE id IN ({placeholders}) ORDER BY id",
+                f" FROM nodes WHERE id IN ({placeholders}) ORDER BY id",
                 (*params, *chunk),
             ).fetchall()
             for row in rows:
-                node = {"id": str(row["id"])}
+                node: dict[str, Any] = {"id": str(row["id"]), "decay_reason": row["decay_reason"]}
                 if for_recall:
                     if row["invalid_sources"] is not None:
                         _json_loads(row["invalid_sources"], [])
                     if row["invalid_vector"] is not None:
                         _json_loads(row["invalid_vector"], None)
-                    provenance = _json_loads(row["provenance"], {})
+                    node["provenance"] = _json_loads(row["provenance"], {})
                 else:
                     node.update(level=row["level"], content=str(row["content"]),
                                 scope=str(row["scope"]), decayed=bool(row["decayed"]))
-                    provenance = {}
-                    if row["supersedes"] is not None:
-                        provenance["supersedes"] = _json_loads(row["supersedes"], None)
-                provenance["corrections"] = _json_loads(row["corrections"], [])
-                node.update(decay_reason=row["decay_reason"], provenance=provenance)
-                if context_key is not None and row["nul_context"] is not None:
-                    context = _json_loads(row["nul_context"], {})
-                    node["context"] = {context_key: context[context_key]} if context_key in context else {}
-                elif context_key is not None:
-                    node["context"] = (
-                        {context_key: _json_loads(row["context_value"], None)}
-                        if row["context_value"] is not None else {}
-                    )
+                for column, key in fields.items():
+                    raw = row[f"nul_{column}"]
+                    if raw is not None:
+                        obj = _json_loads(raw, {})
+                        node[column] = {key: obj[key]} if key in obj else {}
+                    else:
+                        value = row[f"{column}_value"]
+                        node[column] = {key: _json_loads(value, None)} if value is not None else {}
+                node["provenance"]["corrections"] = _json_loads(row["corrections"], [])
                 nodes[node["id"]] = node
         return nodes
 
