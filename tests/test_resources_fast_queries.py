@@ -13,6 +13,7 @@ import pytest
 
 from living_memory import resources
 from living_memory.health_audit import (
+    ReadOnlyAuditStore,
     _ratio,
     access_metrics,
     duplicate_density,
@@ -429,6 +430,61 @@ def _nodes_queries(store: MemoryStore, call) -> list[str]:
         if "from nodes" in " ".join(statement.lower().split())
         or "join nodes" in " ".join(statement.lower().split())
     ]
+
+
+def test_scoped_population_across_index_upgrade(tmp_path, fixed_now):
+    path = tmp_path / "population.sqlite3"
+    scope = "project:small"
+    with MemoryStore(path) as store:
+        # Grouping the alternating levels before AVG can change the last bit.
+        for i, confidence in enumerate([2**-107, 0.5, 2**-54, 2**-107, 2**-107]):
+            _insert_node(
+                store, f"tie-{5-i}", scope=scope, level="concept" if i % 2 else "trace",
+                confidence=confidence, timestamp="2025-01-01T00:00:00Z",
+            )
+        for level in ("trace", "schema", "future"):
+            _insert_node(store, level, scope=scope, level=level, decayed=1, timestamp="")
+        for i in range(32):
+            _insert_node(store, f"other-{i}", scope=f"project:other-{i // 2}",
+                         level="trace" if i % 2 else "schema", timestamp="2025-01-01T00:00:00Z")
+        conn = store.connection
+        conn.execute("DROP INDEX idx_nodes_nontrace_scope")
+        conn.execute("CREATE INDEX idx_nodes_concepts_level_id ON nodes(level, id) "
+                     "WHERE level IN ('concept', 'schema')")
+
+    with ReadOnlyAuditStore.open_path(path) as old:
+        expected = memory_status(old, scope)
+        assert expected["counts"]["total"] == 8
+        assert expected["counts"]["by_level"]["future"]["decayed"] == 1
+        assert expected["confidence"]["average"] == old.connection.execute(
+            "SELECT AVG(confidence) FROM nodes NOT INDEXED WHERE scope = ? AND decayed = 0",
+            (scope,),
+        ).fetchone()[0]
+        health = [memory_health(old, scope=s, top_stale=2) for s in (None, scope)]
+        recent = recent_interactions(old)
+        assert old.connection.total_changes == 0
+
+    with MemoryStore(path) as store:
+        conn = store.connection
+        assert "idx_nodes_concepts_level_id" not in {
+            row["name"] for row in conn.execute("PRAGMA index_list(nodes)")
+        }
+        assert recent_interactions(store) == recent
+        for s, report in zip((None, scope), health):
+            assert memory_health(store, scope=s, top_stale=2) == dict(
+                report, storage=storage_metrics(store),
+            )
+        for analyzed in (False, True):
+            if analyzed:
+                conn.execute("ANALYZE nodes")
+            assert memory_status(store, scope) == expected
+            for call in (memory_status, memory_health):
+                queries = _nodes_queries(store, lambda: call(store, scope="project:empty"))
+                sql = next(q for q in queries if "AS trace_active" in q)
+                plan = [r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + sql)]
+                for index in ("idx_nodes_trace_scope", "idx_nodes_nontrace_scope"):
+                    assert any(f"SEARCH nodes USING COVERING INDEX {index} " in p for p in plan), plan
+                assert not any("SCAN nodes" in p for p in plan), plan
 
 
 def test_consolidated_node_query_counts(tmp_path, fixed_now):
