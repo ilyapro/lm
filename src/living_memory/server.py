@@ -114,6 +114,7 @@ from living_memory.storage import (
     DEFAULT_RECALL_TELEMETRY_PRUNE_BATCH,
     DEFAULT_SESSION_RETRIEVAL_WEIGHT_PRUNE_BATCH,
     MemoryStore,
+    RecallCandidateNode,
 )
 from living_memory.temporal import parse_timestamp
 from living_memory.validity import correction_references, read_validity
@@ -1683,9 +1684,34 @@ def _register_tools(
                             "could not read recall delivery history", exc_info=True,
                         )
                         delivery_history = DeliveryHistory()
+                hydrated_nodes: dict[str, Node] = {}
+
+                def resolve_nodes(nodes: Sequence[Any]) -> list[Node]:
+                    to_load = [
+                        node for node in nodes
+                        if isinstance(node, RecallCandidateNode) and node.id not in hydrated_nodes
+                    ]
+                    if to_load:
+                        hydrated_nodes.update(recall_service._hydrate_nodes(to_load, relevance.plan))
+                    return [hydrated_nodes.get(node.id, node) for node in nodes]
+
                 selected, residual = _select_distinct_results(
                     limited, residual, limit, delivery_history, relevance=relevance,
+                    resolve_nodes=resolve_nodes,
                 )
+                if hydrated_nodes:
+                    selected = [
+                        result._with_node(hydrated_nodes[result.node_id])
+                        if isinstance(result.node, RecallCandidateNode) and result.node_id in hydrated_nodes
+                        else result
+                        for result in selected
+                    ]
+                    residual = [
+                        result._with_node(hydrated_nodes[result.node_id])
+                        if isinstance(result.node, RecallCandidateNode) and result.node_id in hydrated_nodes
+                        else result
+                        for result in residual
+                    ]
                 correction_refs = correction_references(
                     store, {result.node_id: result.correction_ids for result in selected}, relevance.plan,
                 )
@@ -1714,6 +1740,7 @@ def _register_tools(
                 max_results=max_results,
                 repeatable_selection=True,
                 select_results=select_delivery,
+                hydrate_selector_prefix=False,
                 resolve_passages=resolve_passages,
                 event_results=event_results,
             ) as results:
@@ -2264,6 +2291,7 @@ def _select_distinct_results(
     delivery_history: DeliveryHistory,
     *,
     relevance: QueryRelevance | None = None,
+    resolve_nodes: Callable[[Sequence[Any]], Sequence[Node]] | None = None,
 ) -> tuple[list[Any], list[Any]]:
     """Spend a bounded cut on distinct knowledge when a repeat hides a fact.
 
@@ -2280,7 +2308,10 @@ def _select_distinct_results(
     if pool is limited:
         return limited, residual
     selected: list[Any] = []
-    bearers = duplicate_bearers([result.node for result in pool if not result.withheld])
+    bearers = duplicate_bearers(
+        (result.node for result in pool if not result.withheld),
+        resolve=resolve_nodes,
+    )
     selected_groups: set[str] = set()
     recipe_bearers: set[str] = set()
     for index, result in enumerate(pool):
