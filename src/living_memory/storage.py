@@ -54,9 +54,9 @@ from living_memory.relations import (
     _CONN_META_SUMMARY_CACHE,
     _EMPTY_META_SUMMARY,
     ConnectionMetaSummary,
-    checked_weight_sql, current_relation_sql, has_file_evidence, register_file_evidence,
-    correction_sql, is_correction, is_semantic_relation, semantic_relation_sql,
-    source_only_nonzero_hint_sql, summarize_connection_metadata,
+    checked_weight_sql, current_relation_sql, exact_metadata_sql, has_file_evidence,
+    register_file_evidence, correction_sql, is_correction, is_semantic_relation,
+    semantic_relation_sql, source_only_nonzero_hint_sql, summarize_connection_metadata,
 )
 from living_memory.scope import ALL_SCOPES, ScopePlan, normalize_scope, resolve_scope
 from living_memory.temporal import parse_timestamp
@@ -99,11 +99,18 @@ _READONLY_CONN_META_CACHE_MAX = 4096
 def _dead_connection_sql(alias: str = "") -> str:
     """Non-correction, non-provenance edges eligible for cleanup once decayed."""
     prefix = f"{alias}." if alias else ""
+    meta = f"{prefix}metadata"
+    non_provenance = exact_metadata_sql(
+        meta,
+        lambda m: (
+            f"COALESCE(json_extract({m}, '$.kind'), '') "
+            "NOT IN ('duplicate_content', 'derived_from')"
+        ),
+    )
     return (
         f"{prefix}type != 'supersedes' "
-        f"AND json_valid({prefix}metadata) "
-        f"AND COALESCE(json_extract({prefix}metadata, '$.kind'), '') "
-        f"NOT IN ('duplicate_content', 'derived_from')"
+        f"AND json_valid({meta}) "
+        f"AND {non_provenance}"
     )
 
 
@@ -117,14 +124,20 @@ def _nonsemantic_implicit_feedback_connection_sql(alias: str = "") -> str:
     prefix = f"{alias}." if alias else ""
     meta = f"{prefix}metadata"
     bs = "\\"
+    pure_implicit = exact_metadata_sql(
+        meta,
+        lambda m: (
+            f"json_extract({m}, '$.basis') = 'implicit_recall_feedback' "
+            f"AND COALESCE(json_extract({m}, '$.kind'), '') = '' "
+            f"AND COALESCE(json_extract({m}, '$.rule'), '') = '' "
+            f"AND json_type({m}, '$.files') IS NULL"
+        ),
+    )
     return (
         f"{prefix}type = 'related' "
         f"AND (instr({meta}, 'implicit_recall_feedback') OR instr({meta}, '{bs}')) "
         f"AND json_valid({meta}) "
-        f"AND json_extract({meta}, '$.basis') = 'implicit_recall_feedback' "
-        f"AND COALESCE(json_extract({meta}, '$.kind'), '') = '' "
-        f"AND COALESCE(json_extract({meta}, '$.rule'), '') = '' "
-        f"AND json_type({meta}, '$.files') IS NULL"
+        f"AND {pure_implicit}"
     )
 
 
@@ -2387,12 +2400,15 @@ class MemoryStore:
 
     def _nodes_referencing_source_batch(self, source_ids: list[str]) -> dict[str, list[Node]]:
         placeholders = ",".join("?" for _ in source_ids)
+        derived_from = exact_metadata_sql(
+            "metadata", lambda m: f"json_extract({m}, '$.kind') = 'derived_from'",
+        )
         rows = self._conn.execute(
             f"""
             WITH explicit AS MATERIALIZED (
                 SELECT source_id, target_id FROM connections
                 WHERE target_id IN ({placeholders}) AND type = 'related'
-                  AND json_extract(metadata, '$.kind') = 'derived_from'
+                  AND {derived_from}
             )
             SELECT n.id, n.level, n.source_traces,
                    n.provenance -> '$.strategy' AS strategy,
@@ -13341,6 +13357,9 @@ def _duplicate_nodes_batch(
     endpoint, peer = ("target_id", "source_id") if successors else ("source_id", "target_id")
     live = "AND n.decayed = 0" if successors else ""
     candidates = f"AND {_DUPLICATE_CANDIDATE_SQL}" if successors else ""
+    duplicate_kind = exact_metadata_sql(
+        "c.metadata", lambda m: f"json_extract({m}, '$.kind') = 'duplicate_content'",
+    )
     matched_rows: list[sqlite3.Row] = []
     matched_endpoints: set[str] = set()
     for batch in _node_read_batches(ids, batch_size=900):
@@ -13351,7 +13370,7 @@ def _duplicate_nodes_batch(
             FROM connections c JOIN nodes n ON n.id = c.{peer}
             WHERE c.{endpoint} IN ({placeholders}) AND c.{peer} <> c.{endpoint} {live}
               AND c.type IN ('related', 'supersedes')
-              AND json_extract(c.metadata, '$.kind') = 'duplicate_content' {candidates}
+              AND {duplicate_kind} {candidates}
             ORDER BY c.weight DESC, c.created_at DESC
             """,
             batch,
