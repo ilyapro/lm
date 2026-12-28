@@ -226,6 +226,48 @@ def test_lookup_supersedes_matches_full_provenance(runtime):
     assert len(_lookup_events(store)) == 2 * len(ids)
 
 
+def test_knowledge_projects_only_stored_validity(runtime, monkeypatch):
+    mcp, _ = runtime
+    store = mcp.memory_store
+    coverage = {f"{i:026}": "2026-01-01T00:00:00Z" for i in range(512)}
+    corrections = [{"reason": "stored"}]
+    node = store.create_node(
+        level="concept", content="Harbor observations",
+        provenance={"source_coverage": coverage, "source_traces": list(coverage),
+                    "corrections": corrections, "supersedes": [False, 10**40, None]},
+    )
+    expected = knowledge_node(store.get_node(node.id))["provenance"]
+    original = storage._json_loads
+
+    def decode(value, default):
+        assert "source_coverage" not in (value or "")
+        return original(value, default)
+
+    monkeypatch.setattr(storage, "_json_loads", decode)
+    for recall in (False, True):
+        fields = store.get_node_knowledge([node.id], for_recall=recall)[node.id]
+        assert fields["provenance"] == expected
+
+
+def test_recall_provenance_matches_full_reader(runtime):
+    mcp, _ = runtime
+    store = mcp.memory_store
+    node = store.create_node(level="trace", content="Stored validity",
+                             provenance={"corrections": [{"reason": "stored"}]})
+    for raw in [
+        "", r'{"supersedes\u0000extra":true}', r'{"super\u0073edes":null}',
+        r'{"supersedes":0,"super\u0073edes":false,"corrections":[]}',
+        r'{"supersedes\u0000extra":"alias","supersedes":"a\u0000b"}',
+        '{"unused":NaN,"supersedes":true}', b'{"supersedes":[true, null]}',
+    ]:
+        with store.transaction():
+            store.connection.execute("UPDATE nodes SET provenance = ? WHERE id = ?", (raw, node.id))
+        expected = knowledge_node(store.get_node(node.id))["provenance"]
+        actual = store.get_node_knowledge([node.id], for_recall=True)[node.id]["provenance"]
+        assert actual == expected
+        assert type(actual.get("supersedes")) is type(expected.get("supersedes"))
+
+
 def test_projection_uses_stored_corrections_and_shared_shaping(runtime):
     mcp, _ = runtime
     store = mcp.memory_store
