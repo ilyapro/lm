@@ -1618,6 +1618,16 @@ def _sql_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _json_each_after_parse_sql(column: str, *, text_only: bool) -> str:
+    """Reuse SQLite's parse of TEXT without copying legacy BLOBs through jsonb."""
+    source = column
+    if sqlite3.sqlite_version_info >= (3, 45):
+        source = f"jsonb({column})"
+        if not text_only:
+            source = f"CASE WHEN typeof({column}) = 'text' THEN {source} ELSE {column} END"
+    return f"json_each({source})"
+
+
 def _json_object_projection_sql(
     column: str, keys: tuple[str, ...], *, has_nul: bool | None = None,
 ) -> str:
@@ -1635,15 +1645,14 @@ def _json_object_projection_sql(
     # SQLite paths take the first match and can alias a key at NUL. Count
     # only requested decoded names and let json.loads resolve ambiguous rows.
     nul = rf"instr({column}, '\u0000')" if has_nul is None else int(has_nul)
-    # Where available, reuse the parse from json_valid for json_each.
-    source = f"jsonb({column})" if sqlite3.sqlite_version_info >= (3, 45) else column
+    members = _json_each_after_parse_sql(column, text_only=True)
     return (
         f"CASE WHEN {column} IS NULL OR {column} = '' OR {column} = '{{}}' THEN NULL"
         f" WHEN typeof({column}) = 'text' THEN CASE"
         f" WHEN {nul} OR NOT json_valid({column}) THEN 'R' || {column}"
         " ELSE (SELECT CASE WHEN count(*) = 0 THEN NULL"
         f" WHEN count(*) > count(DISTINCT key) THEN 'R' || {column}"
-        f" ELSE {projected} END FROM json_each({source}) WHERE key IN ({names})) END"
+        f" ELSE {projected} END FROM {members} WHERE key IN ({names})) END"
         f" WHEN typeof({column}) = 'blob' THEN {column}"
         " ELSE NULL END"
     )
@@ -3383,7 +3392,8 @@ class MemoryStore:
         for column, key in fields.items():
             source = column
             fallback = ""
-            if for_recall and column == "provenance":
+            recall_provenance = for_recall and column == "provenance"
+            if recall_provenance:
                 # Recall requires a Python-readable object before recording access.
                 # Keep JSON5, malformed text and legacy bytes out of SQLite paths.
                 valid = "typeof(provenance) = 'text' AND json_valid(provenance)"
@@ -3394,12 +3404,13 @@ class MemoryStore:
                 )
             # SQLite paths take the first match and can alias a key at NUL.
             # Check decoded names together and let json.loads resolve ambiguity.
+            members = _json_each_after_parse_sql(column, text_only=recall_provenance)
             params.extend((None if "\x00" in key else _json_member_path(key), key))
             columns += (
                 f", ({source}) -> ? AS {column}_value"
                 f", CASE WHEN {column} = '{{}}' THEN NULL{fallback}"
                 " WHEN (SELECT count(*) FILTER (WHERE key = ?) > 1"
-                f" OR max(instr(key, char(0))) FROM json_each({column}))"
+                f" OR max(instr(key, char(0))) FROM {members})"
                 f" THEN {column} END AS raw_{column}"
             )
         nodes: dict[str, dict[str, Any]] = {}
