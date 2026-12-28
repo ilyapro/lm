@@ -29,6 +29,7 @@ from living_memory.storage import (
     MemoryStore,
     QueryAnchor,
     QueryAnchorEdge,
+    QueryAnchorState,
     recall_fingerprint,
     unpack_chunk_embedding,
 )
@@ -59,7 +60,7 @@ ANCHOR_EDGE_WEIGHT = 0.25
 MAX_SUPERSEDES_CHAIN_DEPTH = 32
 
 
-class AnchorMatch(NamedTuple):
+class AnchorMatch[T: QueryAnchor | QueryAnchorState](NamedTuple):
     """One matched anchor: ``(anchor, similarity, [(target_id, weight), ...])``.
 
     A tuple rather than a dataclass because the retrieval caller destructures
@@ -67,7 +68,7 @@ class AnchorMatch(NamedTuple):
     ``targets`` is ordered heaviest-first and holds live targets only.
     """
 
-    anchor: QueryAnchor
+    anchor: T
     similarity: float
     targets: tuple[tuple[str, float], ...]
 
@@ -306,7 +307,7 @@ def match_anchors(
     include_targets: bool = True,
     encoder_id: str | None = None,
     historical_scores: Mapping[str, tuple[str, float]] | None = None,
-) -> list[AnchorMatch]:
+) -> list[AnchorMatch[QueryAnchor]]:
     """Match a query vector against the live anchors of the planned scopes.
 
     Stored cosines use the prepared query's encoder and width. Historical
@@ -327,6 +328,26 @@ def match_anchors(
     when no anchor clears ``min_similarity``.
     """
 
+    return _match_anchors(
+        store, query_embedding, scope_plan, limit=limit, min_similarity=min_similarity,
+        include_targets=include_targets, encoder_id=encoder_id, historical_scores=historical_scores,
+        full=True,
+    )
+
+
+def _match_anchors(
+    store: MemoryStore,
+    query_embedding: Sequence[float],
+    scope_plan: ScopePlan | Sequence[str] | str | None,
+    *,
+    limit: int,
+    min_similarity: float,
+    include_targets: bool,
+    encoder_id: str | None,
+    historical_scores: Mapping[str, tuple[str, float]] | None,
+    full: bool = False,
+) -> list[AnchorMatch]:
+    """Rank once and revalidate in rank order, projecting the rows for recall."""
     vector = [float(value) for value in query_embedding]
     if not vector or limit <= 0:
         return []
@@ -350,30 +371,46 @@ def match_anchors(
         )
         candidates.sort(key=lambda item: (-item[1], item[0]))
 
-    matches: list[AnchorMatch] = []
-    for anchor_id, similarity, historical_text in candidates:
-        anchor = store.get_query_anchor(anchor_id)
-        if anchor is None or anchor.decayed:
-            continue
-        if scopes is not None and anchor.scope not in scopes:
-            continue
-        if historical_text is None:
-            if anchor.encoder_id != encoder_id:
+    read_states = None if full else getattr(store, "get_query_anchor_states", None)
+    selected = []
+    offset = 0
+    while offset < len(candidates) and len(selected) < limit:
+        # Never validate rows beyond a filled limit. Stale nominations may
+        # leave room for a later candidate from the merged ranking.
+        batch = candidates[offset:offset + limit - len(selected)]
+        offset += len(batch)
+        if read_states is None:
+            get_anchor = store.get_query_anchor
+        else:
+            get_anchor = read_states(
+                (key for key, _, _ in batch),
+                historical_ids={key for key, _, text in batch if text is not None},
+            ).get
+        for anchor_id, similarity, historical_text in batch:
+            anchor = get_anchor(anchor_id)
+            if anchor is None or anchor.decayed:
                 continue
-        elif anchor.query != historical_text or anchor.encoder_id == encoder_id:
-            continue
-        targets: tuple[tuple[str, float], ...] = ()
-        if include_targets:
-            targets = tuple(
-                (edge.target_id, edge.weight)
-                for edge in store.list_query_anchor_edges(
-                    anchor_id=anchor_id, active_targets_only=True
-                )
-            )
-        matches.append(AnchorMatch(anchor=anchor, similarity=similarity, targets=targets))
-        if len(matches) >= limit:
-            break
-    return matches
+            if scopes is not None and anchor.scope not in scopes:
+                continue
+            if historical_text is None:
+                if anchor.encoder_id != encoder_id:
+                    continue
+            elif anchor.query != historical_text or anchor.encoder_id == encoder_id:
+                continue
+            selected.append((anchor, similarity))
+
+    targets = {}
+    if selected and include_targets:
+        read_targets = getattr(store, "get_query_anchor_targets", None)
+        if read_targets is not None:
+            targets = read_targets(anchor.id for anchor, _ in selected)
+        else:
+            for anchor, _ in selected:
+                targets[anchor.id] = [
+                    (edge.target_id, edge.weight)
+                    for edge in store.list_query_anchor_edges(anchor_id=anchor.id, active_targets_only=True)
+                ]
+    return [AnchorMatch(anchor, score, tuple(targets.get(anchor.id, ()))) for anchor, score in selected]
 
 
 def _rank_anchors(

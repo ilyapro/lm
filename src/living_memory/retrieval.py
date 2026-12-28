@@ -72,7 +72,7 @@ from living_memory.query_anchors import (
     _PreparedAnchorVectors,
     _prepare_anchor_vectors,
     _rank_anchors,
-    match_anchors,
+    _match_anchors,
 )
 from living_memory.schema_dedup import collapse_schema_duplicates, schema_dedup_enabled
 from living_memory.relations import (
@@ -2888,7 +2888,7 @@ class MemoryRecallService:
         source = self._anchor_vector_source(encoder_id)
         if source is None:
             return []
-        return match_anchors(
+        return _match_anchors(
             source, vector, plan, limit=ANCHOR_MATCH_LIMIT if limit is None else limit,
             min_similarity=min_similarity, include_targets=include_targets,
             encoder_id=encoder_id, historical_scores=scores,
@@ -2909,7 +2909,7 @@ class MemoryRecallService:
         claim rather than accumulating, so a query that happens to sit near
         several anchors cannot manufacture activation the edges do not carry.
 
-        Scope is the ``ScopePlan``'s, handed to ``match_anchors`` so the SQL
+        Scope is the ``ScopePlan``'s, handed to the matcher so the SQL
         never returns an anchor from outside it: an anchor seeds only where its
         own scope is admitted. Target scopes are checked before the seed cap,
         so only targets admitted by the plan compete for its slots. Downstream
@@ -2956,7 +2956,7 @@ class MemoryRecallService:
         that writes the rows also gates reading them, so switching it back to
         ``audit`` or ``off`` restores the undemoted ranking without touching
         the store -- and only when ``LM_QUERY_IRRELEVANCE_FACTOR`` < 1. Anchor
-        matching is ``match_anchors`` with the anchor channel's floor and
+        matching uses the anchor channel's floor and
         limit. Matches already observed by graph seeding are reused within
         this recall, including an empty result. Otherwise matching is independent
         of graph depth and ``anchor_seeding``. The probe for any live row runs

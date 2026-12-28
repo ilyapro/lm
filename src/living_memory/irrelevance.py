@@ -14,7 +14,7 @@ The query side is the anchor machinery (``living_memory.query_anchors``): the
 event's query resolves to its anchor through the same identity a grounded
 consumption uses (fingerprint over the whitespace-normalized query and scope),
 without reinforcing it. At retrieval time the incoming query is matched to
-anchors by ``match_anchors`` with the anchor channel's own floor and limit.
+anchors with the anchor channel's own floor and limit.
 Similarity transfers ranking evidence between independent question identities.
 
 The (anchor, node) row cannot go into an existing table. ``query_anchor_edges``
@@ -80,7 +80,7 @@ from living_memory.query_anchors import (
     ANCHOR_MATCH_COSINE_THRESHOLD,
     ANCHOR_MATCH_LIMIT,
     AnchorMatch,
-    match_anchors,
+    _match_anchors,
 )
 from living_memory.storage import QUERY_IRRELEVANCE_TABLE, MemoryStore
 
@@ -328,7 +328,7 @@ def query_demotions(
     """``{node_id: multiplier}`` for the incoming query; ``{}`` when none apply.
 
     ``store`` may be the retrieval layer's cached-vector face; only
-    ``match_anchors`` and ``connection`` are used. Each multiplier is in
+    anchor matching and ``connection`` are used. Each multiplier is in
     ``[factor, 1)``. ``matches`` may supply this recall's observation for the
     same query, scope, floor and limit; an empty sequence means no matches.
     Omission performs an independent match without loading graph targets.
@@ -340,7 +340,7 @@ def query_demotions(
     if strength_cap <= 0.0 or not query_embedding or not has_active_irrelevance(store):
         return {}
     if matches is None:
-        matches = match_anchors(
+        matches = _match_anchors(
             store,
             query_embedding,
             scope_plan,

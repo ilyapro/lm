@@ -239,7 +239,7 @@ anchors-on/anchors-off comparison annotate identically:
 
 1. The query is embedded with the run's own encoder and matched against the
    live anchor vectors of the item's resolved `ScopePlan` through
-   `query_anchors.match_anchors`, at the shipped floor
+   `MemoryRecallService._match_query_anchors`, at the shipped floor
    (ANCHOR_MATCH_COSINE_THRESHOLD, limit ANCHOR_MATCH_LIMIT) -- the same call,
    scope gate and floor `retrieval._collect_anchor_seeds` uses. The annotation
    therefore states what retrieval could see, not what a laxer probe finds.
@@ -961,7 +961,7 @@ def annotate_anchors(
     """Annotate every item against the snapshot's anchor corpus.
 
     Uses the service's own encoder and scope resolver, and
-    ``query_anchors.match_anchors`` at the shipped floor, so the annotation is
+    ``MemoryRecallService._match_query_anchors`` at the shipped floor, so the annotation is
     the retrieval path's own view of the corpus. Deliberately independent of
     ``service.anchor_seeding``: the anchors-off arm must be annotated with the
     same anchors the anchors-on arm was offered, or the two arms would not be

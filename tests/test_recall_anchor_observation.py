@@ -1,12 +1,14 @@
 """One query-anchor observation serves graph seeds and relative demotions."""
 
 from collections import Counter
+from dataclasses import replace
+import sqlite3
 
 import pytest
 
 from fixture_vectors import fixture_vector
 from living_memory import query_anchors as qa
-from living_memory import irrelevance
+from living_memory import irrelevance, retrieval, storage
 from living_memory.irrelevance import QUERY_IRRELEVANCE_SCHEMA_SQL
 from living_memory.retrieval import MemoryRecallService
 from living_memory.storage import MemoryStore
@@ -80,9 +82,9 @@ def recall(service, *, query="situation", depth=1, scope="project:demo"):
 
 def count_work(monkeypatch, store):
     counts = Counter()
-    for obj, name in ((qa, "_rank_anchors"), (store, "get_query_anchor"),
+    for obj, name in ((qa, "_rank_anchors"), (store, "get_query_anchor_states"),
                       (irrelevance, "has_active_irrelevance"),
-                      (store, "list_query_anchor_edges"), (store, "query_anchor_revision")):
+                      (store, "get_query_anchor_targets"), (store, "query_anchor_revision")):
         original = getattr(obj, name)
 
         def counted(*args, _original=original, _name=name, **kwargs):
@@ -112,12 +114,12 @@ def test_shared_and_independent_observations_agree(tmp_path, monkeypatch, numpy,
         graph = depth != 0 and seeding
         assert counts["_rank_anchors"] == 1
         assert independent["_rank_anchors"] == (2 if graph else 1)
-        assert counts["get_query_anchor"] * (2 if graph else 1) == independent["get_query_anchor"]
+        assert counts["get_query_anchor_states"] == 1
+        assert independent["get_query_anchor_states"] == (2 if graph else 1)
         # Cold preparation rechecks the revision inside its vector-read snapshot.
         assert counts["query_anchor_revision"] == 3
         assert independent["query_anchor_revision"] == (4 if graph else 3)
-        assert counts["list_query_anchor_edges"] == independent["list_query_anchor_edges"]
-        assert bool(counts["list_query_anchor_edges"]) == graph
+        assert counts["get_query_anchor_targets"] == independent["get_query_anchor_targets"] == int(graph)
         ids = [row["node"]["id"] for rows in expected for row in rows]
         assert "decayed" not in ids
         if scope:
@@ -158,7 +160,7 @@ def test_disabled_and_empty_paths_do_not_gain_work(tmp_path, monkeypatch, case, 
         assert counts["_rank_anchors"] == int(case not in ("no-anchors", "empty-vector")
                                               and (graph or case == "no-match"))
         if not graph:
-            assert counts["list_query_anchor_edges"] == 0
+            assert counts["get_query_anchor_targets"] == 0
 
 
 @pytest.mark.parametrize("second_connection", [False, True])
@@ -188,3 +190,70 @@ def test_next_recall_observes_membership_edges_and_feedback(tmp_path, second_con
         restored = recall(shared)
         assert restored != empty
         assert restored == recall(IndependentMatches(reader, embedder=Encoder()))
+
+
+@pytest.mark.parametrize("depth", [0, 1])
+def test_recall_matches_full_rows_without_materializing_them(tmp_path, monkeypatch, depth):
+    with MemoryStore(tmp_path / "memory.db") as store:
+        populate(store)
+        with monkeypatch.context() as control:
+            control.setattr(retrieval, "_match_anchors", qa.match_anchors)
+            control.setattr(irrelevance, "_match_anchors", qa.match_anchors)
+            control.setattr(store, "get_query_anchor_targets", None)
+            expected = recall(MemoryRecallService(store, embedder=Encoder()), depth=depth)
+
+        def unexpected(row):
+            pytest.fail("recall decoded a full anchor or edge")
+
+        monkeypatch.setattr(storage, "_query_anchor_from_row", unexpected)
+        monkeypatch.setattr(storage, "_query_anchor_edge_from_row", unexpected)
+        service = MemoryRecallService(store, embedder=Encoder())
+        for _ in range(2):
+            assert recall(service, depth=depth) == expected
+
+
+def test_revalidate_mixed_candidates_in_rank_order_before_target_reads():
+    with MemoryStore(":memory:") as store:
+        populate(store)
+        with store.transaction():
+            store.connection.execute(
+                "UPDATE query_anchors SET encoder_id = NULL WHERE id LIKE 'anchor-%' AND id != 'anchor-0'"
+            )
+            store.connection.execute("UPDATE query_anchors SET embedding = x'00' WHERE id = 'anchor-4'")
+            store.connection.execute("UPDATE query_anchor_edges SET hits = 'bad' WHERE anchor_id = 'anchor-1'")
+        service = MemoryRecallService(store, embedder=Encoder())
+        plan = service.scope_resolver.resolve(scope="project:demo", store=store)
+        scores = {"anchor-1": ("old text", 1.0), "anchor-2": ("anchor-2", 0.9),
+                  "anchor-3": ("anchor-3", 0.8), "anchor-4": ("anchor-4", 0.7)}
+        query = replace(service.prepare_query("situation"), historical_scores=scores)
+        expected = qa.match_anchors(store, fixture_vector(query.embedding), plan, limit=3, historical_scores=scores)
+        assert [m.anchor.id for m in expected] == ["anchor-0", "anchor-2", "anchor-3"]
+        assert all(m.anchor.embedding for m in expected)
+        # Prepare the vector scan before limiting the match and target batches.
+        service._match_query_anchors(plan, query, limit=1, include_targets=False)
+        store.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 2)
+        actual = service._match_query_anchors(plan, query, limit=3)
+        assert [m.anchor.query for m in actual] == [None, "anchor-2", "anchor-3"]
+        for projected, full in zip(actual, expected, strict=True):
+            assert projected.anchor.id == full.anchor.id
+            assert projected.anchor.created_at == full.anchor.created_at
+            assert projected.anchor.updated_at == full.anchor.updated_at
+            assert projected.similarity == full.similarity
+            assert projected.targets == full.targets
+        with pytest.raises(ValueError, match="1 bytes, expected 8"):
+            service._match_query_anchors(plan, query, limit=4)
+
+
+@pytest.mark.parametrize("update", [
+    "UPDATE query_anchors SET reinforcement_count = 'bad'",
+    "UPDATE query_anchors SET usefulness_score = 'bad'",
+    "UPDATE query_anchor_edges SET hits = 'bad'",
+    "UPDATE query_anchor_edges SET weight = 'bad'",
+])
+def test_selected_numeric_corruption_still_fails_recall(update):
+    with MemoryStore(":memory:") as store:
+        populate(store)
+        with store.transaction():
+            store.connection.execute(update)
+        with pytest.raises(ValueError, match="bad"):
+            recall(MemoryRecallService(store, embedder=Encoder()))
