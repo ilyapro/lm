@@ -115,11 +115,20 @@ def select(store, ids, **kwargs):
     return store.recall_deliveries("transport", ids, earliest=EARLIEST, latest=LATEST, **kwargs)
 
 
-def test_selection_stops_after_all_requested_ids_and_never_writes(store):
+def test_selection_stops_after_all_requested_ids_and_never_writes(store, monkeypatch):
     older = delivery(store, ["a", "b"])
     replace_results(store, older, "{")
     middle = delivery(store, ["b"])
     newest = delivery(store, ["other", "a", "a"])
+    headers = []
+
+    def observe(cursor, values):
+        row = sqlite3.Row(cursor, values)
+        if "event_rowid" in row.keys():
+            headers.append((cursor, row["id"]))
+        return row
+
+    monkeypatch.setattr(store.connection, "row_factory", observe)
     before = snapshot(store)
     changes = store.connection.total_changes
     store.connection.execute("PRAGMA query_only = ON")
@@ -130,12 +139,18 @@ def test_selection_stops_after_all_requested_ids_and_never_writes(store):
     assert {key: (hit["event_id"], hit["rank"]) for key, hit in hits.items()} == {
         "a": (newest, 1), "b": (middle, 0),
     }
+    assert [event for _, event in headers] == [newest, middle]
+    with pytest.raises(sqlite3.ProgrammingError, match="closed cursor"):
+        headers[0][0].fetchone()
     assert snapshot(store) == before
     assert store.connection.total_changes == changes
     # A still-unresolved id makes the old body necessary. Do not return
     # partial evidence as a successful resolution of the whole request.
     with pytest.raises(sqlite3.OperationalError, match="malformed JSON"):
         select(store, ["a", "missing"])
+    assert headers[-1][1] == older
+    with pytest.raises(sqlite3.ProgrammingError, match="closed cursor"):
+        headers[-1][0].fetchone()
 
 
 @pytest.mark.parametrize("at", ["2026-10-28T11:59:59Z", "9999-01-01", "invalid"])
