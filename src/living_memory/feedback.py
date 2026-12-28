@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 import logging
@@ -22,7 +22,7 @@ from living_memory import storage as storage_module
 from living_memory.query_anchors import resolve_query_anchor, upsert_anchor
 from living_memory.scope import normalize_scope
 from living_memory.storage import (
-    ChunkEmbedder, MemoryStore, NodeContent, NodeFeedbackStats, NodeProvenance, recall_fingerprint,
+    ChunkEmbedder, MemoryStore, NodeContent, NodeFeedbackStats, recall_fingerprint,
 )
 from living_memory.temporal import parse_timestamp
 
@@ -441,6 +441,20 @@ def apply_retrieval_feedback(
     return FeedbackUpdate(node=updated_node, weights=weights)
 
 
+def _source_version(result: Mapping[str, Any]) -> str | None:
+    """Only a complete source digest proves a version, even for excerpts."""
+    delivery = result.get("delivery")
+    source = delivery.get("content_sha256") if isinstance(delivery, Mapping) else None
+    if isinstance(source, str) and re.fullmatch(r"[0-9a-fA-F]{64}", source):
+        return source.lower()
+    return None
+
+
+def matches_source(result: Mapping[str, Any], content: str) -> bool:
+    version = _source_version(result)
+    return version is None or version == storage_module._content_fingerprint(content)
+
+
 class _ObservedGrounding:
     """Lazy tokens for one observation; IDF and verdicts remain per event.
 
@@ -564,7 +578,7 @@ def apply_pending_recall_feedback(
             else set()
         )
         # Preserve delivered order and rank, including repeated identities.
-        resolved: list[tuple[int, dict[str, Any], NodeContent | NodeProvenance]] = []
+        resolved: list[tuple[int, dict[str, Any], NodeContent]] = []
         for rank, result in enumerate(event.results):
             node_id = str(result.get("node_id") or "")
             if not node_id or node_id == trace.id:
@@ -572,31 +586,28 @@ def apply_pending_recall_feedback(
             node = sources.get(node_id)
             if node is None:
                 continue
-            resolved.append((rank, result, node))
-
-        # Grade the whole event at once: the IDF index is shared by its
-        # results, and an ungraded event costs no tokenization at all.
-        verdicts = {}
-        if observed_grounding is not None and resolved:
-            verdicts = observed_grounding.ground(
-                event_index,
-                {
-                    node.id: node.content for _rank, result, node in resolved
-                    if not result.get("withheld")
-                },
-            )
-
-        for rank, result, node in resolved:
-            node_id = node.id
             event_node_ids.append(node_id)
             if node_id not in recalled_nodes:
                 recalled_nodes.append(node_id)
             if node.level == "trace" and node_id not in source_traces:
                 source_traces.append(node_id)
 
-            if result.get("withheld") and policy != "all":
-                continue
-            if reinforce_results and node_id not in irrelevant:
+            if reinforce_results and (policy == "all" or not result.get("withheld")):
+                if matches_source(result, node.content):
+                    resolved.append((rank, result, node))
+
+        # Grade matching sources together: the IDF index is shared by the
+        # results, and an ungraded event costs no tokenization at all.
+        verdicts = {}
+        if observed_grounding is not None and resolved:
+            verdicts = observed_grounding.ground(
+                event_index,
+                {node.id: node.content for _rank, _result, node in resolved},
+            )
+
+        for rank, result, node in resolved:
+            node_id = node.id
+            if node_id not in irrelevant:
                 verdict = verdicts.get(node_id)
                 content_grounded = verdict is not None and verdict.grounded
                 if content_grounded:
@@ -691,6 +702,7 @@ def apply_lookup_credit(
     transport_session_id: str | None,
     occurred_at: str | datetime,
     *,
+    returned_content: Mapping[str, str] | None = None,
     preparation: Mapping[tuple[str, str], Sequence[float]] | None = None,
 ) -> LookupCredit:
     """Credit a same-session id-fetch of delivered nodes as usage. Never raises.
@@ -702,6 +714,9 @@ def apply_lookup_credit(
     Instants are compared as parsed datetimes at second precision — recall
     events are stamped to the second, lookups carry microseconds, and a
     lookup in the same second as the delivery is after it, not before.
+
+    The response body must agree with the delivery and with each writer's
+    current source. Older id-only callers can check only the delivery.
 
     A hit claims the ledger row (``basis='lookup'``); a pair already credited
     by an earlier grounding or lookup is skipped. A new claim is credited
@@ -740,10 +755,19 @@ def apply_lookup_credit(
         hits = _current_deliveries(store, returned_ids, transport_session_id, lookup_at)
         events: dict[str, RecallEventHeader] = {}
         anchor_work: dict[str, tuple[RecallEventHeader, list[str]]] = {}
+        versions: dict[str, str] = {}
         for node_id, hit in hits.items():
             event_id, rank, result = hit["event_id"], hit["rank"], hit["result"]
             try:
-                with store.transaction():
+                version = _source_version(result)
+                if returned_content is not None:
+                    read = storage_module._content_fingerprint(returned_content[node_id])
+                    if version is not None and version != read:
+                        continue
+                    version = read
+                with store.transaction(immediate=True):
+                    if version is not None and store.changed_node_contents({node_id: version}):
+                        continue
                     if not store.claim_recall_credit(
                         event_id, node_id, basis="lookup", source_id=str(lookup_event_id)
                     ):
@@ -771,6 +795,8 @@ def apply_lookup_credit(
                     lookup_event_id, event_id, node_id, exc_info=True,
                 )
                 continue
+            if version is not None:
+                versions[node_id] = version
             outcome.credited.append((event.id, node_id))
             anchor_work.setdefault(event.id, (event, []))[1].append(node_id)
 
@@ -779,7 +805,7 @@ def apply_lookup_credit(
                 _apply_query_feedback(
                     store,
                     [(event, tuple(targets), ()) for event, targets in anchor_work.values()],
-                    preparation=preparation,
+                    lookup_versions=versions, preparation=preparation,
                 )
             )
     except Exception:
@@ -1035,14 +1061,10 @@ def apply_explicit_marks(
         if not marks:
             return outcome
         reads = {m.node_id: m.map_lookup_id for m in marks if m.accepted and m.map_lookup_id}
-        versions = {}
-        for mark in marks:
-            delivery = mark.result.get("delivery")
-            if not mark.accepted or not isinstance(delivery, Mapping):
-                continue
-            source = delivery.get("content_sha256")
-            if isinstance(source, str) and re.fullmatch(r"[0-9a-fA-F]{64}", source):
-                versions[mark.node_id] = source.lower()
+        versions = {
+            mark.node_id: version for mark in marks
+            if mark.accepted and (version := _source_version(mark.result)) is not None
+        }
 
         # Recall resolved before its own event. Keep that selection, but bind
         # validation, audit and all feedback effects to one writer snapshot.
@@ -1246,8 +1268,11 @@ def _feedback_queries(
         observed_grounding = _ObservedGrounding(trace_content, (event.result_ids for _, event in events))
         for event_index, (key, event) in enumerate(events):
             verdicts = observed_grounding.ground(
-                event_index, {node_id: sources[node_id].content for node_id in event.result_ids
-                              if node_id in sources},
+                event_index, {
+                    node.id: node.content for result in event.results
+                    if (node := sources.get(str(result.get("node_id") or ""))) is not None
+                    and matches_source(result, node.content)
+                },
             )
             if any(verdict.grounded for verdict in verdicts.values()):
                 queries.setdefault(key, event.query)
@@ -1341,6 +1366,7 @@ def _apply_query_feedback(
     work: Sequence[tuple[RecallEventHeader, tuple[str, ...], tuple[str, ...]]],
     *,
     irrelevant_work: Sequence[tuple[RecallEventHeader, Sequence[str]]] = (),
+    lookup_versions: Mapping[str, str] | None = None,
     preparation: Mapping[tuple[str, str], Sequence[float]] | None = None,
 ) -> list[str]:
     """Share query preparation across independent feedback effects. Never raises.
@@ -1410,10 +1436,20 @@ def _apply_query_feedback(
             anchor = None
             if targets:
                 try:
-                    anchor = upsert_anchor(
-                        store, query, event.scope, vector, targets,
-                        resolved=existing, absent=absent,
-                    ).anchor
+                    # Lookup commits each numeric pair independently. Check the
+                    # read again under the writer that owns the optional edges.
+                    with store.transaction(immediate=True) if lookup_versions else nullcontext():
+                        if lookup_versions:
+                            changed = store.changed_node_contents({
+                                key: lookup_versions[key] for key in targets if key in lookup_versions
+                            })
+                            targets = tuple(target for target in targets if target not in changed)
+                            if not targets:
+                                continue
+                        anchor = upsert_anchor(
+                            store, query, event.scope, vector, targets,
+                            resolved=existing, absent=absent,
+                        ).anchor
                     if anchor.id not in anchor_ids:
                         anchor_ids.append(anchor.id)
                 except Exception:

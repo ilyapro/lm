@@ -291,9 +291,13 @@ class RecallEventHeader:
 
 @dataclass(slots=True)
 class RecallQueryInputs(RecallEventHeader):
-    """Current pending query and ordered qualified result identities for preparation."""
+    """Current pending query and qualified result identities and versions."""
 
-    result_ids: list[str] = field(default_factory=list)
+    results: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def result_ids(self) -> list[str]:
+        return [str(item["node_id"]) for item in self.results if item.get("node_id")]
 
 
 @dataclass(slots=True)
