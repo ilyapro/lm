@@ -1291,11 +1291,12 @@ def _recall_node_predicate(plan: ScopePlan) -> tuple[str, tuple[str, ...]]:
     return f"decayed = 0 AND scope IN ({placeholders})", scopes
 
 
-_NODE_READ_BATCH_SIZE = 999
+# One validity batch binds each id twice for incident edges and once for scopes.
+_VALIDITY_BATCH_SIZE = 400
 
 
 def _node_read_batches(
-    node_ids: Iterable[str], *, batch_size: int = _NODE_READ_BATCH_SIZE,
+    node_ids: Iterable[str], *, batch_size: int = 999,
 ) -> Iterator[list[str]]:
     """Keep each caller's bounded ID batches in deterministic SQLite primary-key order."""
     ids = sorted(set(node_ids))
@@ -3390,13 +3391,13 @@ class MemoryStore:
         if not ids:
             return {}
         # A single indexed batch can use a current cache without rebuilding it.
-        meta = self._get_active_node_meta(build=len(ids) > _NODE_READ_BATCH_SIZE)
+        meta = self._get_active_node_meta(build=len(ids) > _VALIDITY_BATCH_SIZE)
         scopes: dict[str, str] = {}
         if meta is not None:
             active = meta.scope_by_id
             scopes = {nid: active[nid] for nid in ids if nid in active}
             ids.difference_update(scopes)
-        for chunk in _node_read_batches(ids):
+        for chunk in _node_read_batches(ids, batch_size=_VALIDITY_BATCH_SIZE):
             placeholders = ",".join("?" for _ in chunk)
             rows = self._conn.execute(
                 f"SELECT id, scope FROM nodes WHERE id IN ({placeholders}) ORDER BY id", chunk
@@ -4250,14 +4251,14 @@ class MemoryStore:
         Both directions matter even when the counterpart is decayed or outside
         the caller's scope. Endpoint indexes keep a small selection from walking
         the type-wide covering index. Known duplicate bookkeeping is excluded.
+        Return pairs in source, target order.
         """
 
         id_set = set(node_ids)
         if not id_set:
             return []
-        batch_size = 400  # Each id binds once per endpoint.
         # Ranking amortizes the index across recalls even for a single batch.
-        build = len(id_set) > batch_size or (
+        build = len(id_set) > _VALIDITY_BATCH_SIZE or (
             for_recall and (len(id_set) >= 16 or self._active_node_meta is not None)
         )
         idx = self._get_supersedes_index(build=build)
@@ -4278,7 +4279,7 @@ class MemoryStore:
 
         pairs = set()
         predicate = correction_sql()
-        for batch in _node_read_batches(id_set, batch_size=batch_size):
+        for batch in _node_read_batches(id_set, batch_size=_VALIDITY_BATCH_SIZE):
             placeholders = ",".join("?" for _ in batch)
             rows = self._conn.execute(
                 f"""

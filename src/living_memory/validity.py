@@ -11,8 +11,8 @@ def supersedes_sets(
 ) -> tuple[dict[str, tuple[str, ...]], set[str]]:
     """Incident edges as (superseded -> corrections, superseding ids).
 
-    For ranking and selection. Do not follow absent
-    intermediates or discard edges whose correction cannot be delivered.
+    Ranking and selection must not follow absent intermediates or discard
+    edges whose correction cannot be delivered.
     Runtime storage and replay expose the same incident-pair reader.
     """
     corrections: dict[str, set[str]] = {}

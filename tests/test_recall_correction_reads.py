@@ -26,7 +26,8 @@ def node(store, name, scope="project:focus"):
     )
 
 
-def test_incident_pairs_keep_both_directions_across_batches_and_node_states(tmp_path):
+def test_incident_pairs_keep_both_directions_across_batches_and_node_states(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "_ACTIVE_NODE_META_MIN_NODES", 0)
     with MemoryStore(tmp_path / "pairs.sqlite3") as store:
         ids = [f"n{i:03}" for i in range(405)]
         for name in ids + ["outside", "unrelated-a", "unrelated-b"]:
@@ -39,7 +40,11 @@ def test_incident_pairs_keep_both_directions_across_batches_and_node_states(tmp_
         store.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
         with store.transaction():
             assert store.list_supersedes_pairs(iter(ids + ["n000", "missing"])) == expected
+            scopes = store.get_node_scopes(reversed(ids))
         assert store.list_supersedes_pairs(reversed(ids)) == expected
+        assert list(store.get_node_scopes(ids).items()) == list(scopes.items())
+        assert store._active_node_meta is not None
+        assert store._supersedes_index is not None
         statements = []
         store.connection.set_trace_callback(statements.append)
         assert store.list_supersedes_pairs([]) == []
