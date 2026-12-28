@@ -56,13 +56,14 @@ def read_validity(
     The caller supplies the surface's existing scope admission. Recall uses
     validity_fields with its ranking observation instead of reading edges again.
     """
-    corrections: dict[str, list[str]] = {node_id: [] for node_id in node_ids}
+    ids = dict.fromkeys(node_ids)
+    corrections: dict[str, list[str]] = {}
     # Incident pairs are unique and ordered by source, then target.
-    for source, target in store.list_supersedes_pairs(corrections):
-        if target in corrections:
-            corrections[target].append(source)
+    for source, target in store.list_supersedes_pairs(ids):
+        if target in ids:
+            corrections.setdefault(target, []).append(source)
     references = correction_references(store, corrections, plan)
     return {
-        node_id: validity_fields(bool(sources), references[node_id])
-        for node_id, sources in corrections.items()
+        node_id: validity_fields(node_id in corrections, references.get(node_id, ()))
+        for node_id in ids
     }
