@@ -14,7 +14,7 @@ from fastmcp import Client
 from living_memory import server
 from living_memory.delivery import DeliveryHistory
 from living_memory.models import Node
-from living_memory.retrieval import RecallResult, _recall_result_summary
+from living_memory.retrieval import MemoryRecallService, RecallResult, _recall_result_summary
 from living_memory.storage import MemoryStore
 from test_delivery_shaping import digest, evidence
 
@@ -179,8 +179,9 @@ def test_candidate_proofs_keep_current_versions_and_complete_body_dominates(even
                  evidence(a, excerpt="First"), evidence(a), evidence(a, excerpt="Later"),
                  evidence(b, excerpt="Later")])
     insert(event_store, json.dumps(rows))
+    pool = [RecallResult(node, 1) for node in (a, b)]
     with event_store.stream_recall_delivery_history("reader") as results:
-        history = DeliveryHistory(results, candidates={a.id: a, b.id: b})
+        history = DeliveryHistory(results, pool=pool)
     source = digest(a.content)
     assert history._versions == {(a.id, source): {source}, (b.id, source): {digest("First"), digest("Later")}}
     assert event_store.recall_delivery_history("reader") == rows
@@ -191,13 +192,21 @@ def test_stop_at_last_current_full_body_even_within_one_event():
     b = replace(a, id="b")
     stub = evidence(b)
     stub["delivery"]["kind"] = "session_duplicate"
+    withheld = RecallResult(replace(a, id="hidden"), 1, withheld="below_threshold")
+    reserve = replace(a, id="reserve")
+    other = replace(a, id="other")
+    pool = [RecallResult(a, 1), withheld, RecallResult(b, 1), RecallResult(reserve, 1), RecallResult(other, 1)]
     rows = iter([evidence(a), evidence(a), evidence(replace(b, content="Old")), stub,
-                 evidence(b, "Current"), evidence(b, "fact."), evidence(b), evidence(a)])
-    assert not DeliveryHistory(rows, candidates={})._versions
-    history = DeliveryHistory(rows, candidates={a.id: a, b.id: b})
+                 evidence(other), evidence(reserve, "Earlier"), evidence(b, "Current"), evidence(b, "fact."),
+                 evidence(b), evidence(reserve)])
+    assert not DeliveryHistory(rows, pool=[])._versions
+    history = DeliveryHistory(rows, pool=pool, cut_size=3)
     source = digest(a.content)
-    assert history._versions == {(a.id, source): {source}, (b.id, source): {source}}
-    assert list(rows) == [evidence(a)]
+    assert history._versions == {
+        (a.id, source): {source}, (b.id, source): {source},
+        (other.id, source): {source}, (reserve.id, source): {digest("Earlier")},
+    }
+    assert list(rows) == [evidence(reserve)]
 
 
 def test_repeated_evidence_retention_is_per_event(event_store):
@@ -241,22 +250,97 @@ def test_repeated_evidence_retention_is_per_event(event_store):
     print(f"delivery history Python peak: stream={stream_peak}, list={list_peak}")
 
 
+@pytest.fixture
+def native_server(tmp_path, monkeypatch):
+    for key, value in {
+        "LIVING_MEMORY_EMBEDDING_BACKEND": "hash",
+        "LIVING_MEMORY_CHUNK_TOKENIZER": "heuristic",
+        "LM_AUTO_CONSOLIDATE_POLICY": "off", "LM_DECAY_SWEEP_INTERVAL_SEC": "0",
+        "LM_DELIVERY_SESSION_DEDUP": "1", "LM_RECALL_MIN_SCORE": "off",
+    }.items():
+        monkeypatch.setenv(key, value)
+    mcp = server.create_mcp_server(tmp_path / "memory.sqlite3")
+    store = mcp.memory_store
+    try:
+        yield mcp
+    finally:
+        mcp.auto_consolidation.close()
+        store.close()
+
+
+@pytest.mark.parametrize("view", ["knowledge", "full"])
+def test_native_history_stops_for_the_cut_but_keeps_replacement_proofs(
+    native_server, monkeypatch, recall_selections, view,
+):
+    monkeypatch.setenv("LM_RECALL_MAP", "1")
+    store = native_server.memory_store
+    a = store.create_node(node_id="a", level="trace", content="Cobalt release requires approval.")
+    twin = store.create_node(node_id="b", level="concept", content=a.content)
+    reserve = store.create_node(node_id="c", level="trace", content="Cobalt release requires inspection.")
+    rank = MemoryRecallService.rank_candidates
+
+    def ranked(*args, **kwargs):
+        return sorted(rank(*args, **kwargs), key=lambda r: r.node_id)
+
+    monkeypatch.setattr(MemoryRecallService, "rank_candidates", ranked)
+    watch = HistoryConnection(store.connection)
+    monkeypatch.setattr(store, "_conn", watch)
+
+    async def scenario():
+        async with Client(native_server) as client:
+            async def recall(limit, **kwargs):
+                response = (await client.call_tool("memory_recall", {
+                    "query": "cobalt release", "depth": 0, "max_results": limit, "view": view, **kwargs,
+                })).data
+                event = store.get_recall_event(response["recall_event_id"])
+                assert event.result_ids == [r.get("node", r)["id"] for r in response["results"]]
+                assert [r["delivery"]["kind"] for r in event.results] == [
+                    r["delivery"] for r in response["results"]
+                ]
+                assert response["recall_map"]["pool"] == len(recall_selections[-1][1])
+                assert ("sel" in response["recall_map"]) == (view == "full")
+                return response, event
+
+            _, first = await recall(1)
+            assert first.result_ids == [a.id]
+
+            def record(results):
+                store.record_recall_event(query=first.query, scope=first.scope,
+                                          ambient_context=first.ambient_context, results=results)
+
+            with store.transaction():
+                for i in range(198):
+                    record([evidence(replace(a, id=f"other-{i}"))])
+                record([evidence(reserve)])
+
+            # The replacement is proved first, the original bearer last.
+            answer, event = await recall(2)
+            assert event.result_ids == [a.id, reserve.id]
+            assert recall_selections[-1][1] == [twin.id]
+            assert [r["delivery"] for r in answer["results"]] == ["session_duplicate"] * 2
+
+            record(first.results)
+            answer, event = await recall(1, used=[a.id])
+            assert event.result_ids == [a.id]
+            assert recall_selections[-1][1] == [twin.id, reserve.id]
+            assert answer["results"][0]["delivery"] == "session_duplicate"
+            assert answer["feedback_marks"]["accepted"] == 1
+            assert [c.reads for c in watch.cursors] == [0, 200, 1]
+            assert all(c.closed for c in watch.cursors)
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("covered,failure", [
     (False, None), (False, "read"), (False, "parse"), (False, "reduce"), (False, "close"),
     (True, None), (True, "parse"), (True, "close"),
 ])
 @pytest.mark.parametrize("view", ["knowledge", "full"])
 def test_native_recall_finishes_history_before_response_and_discards_partial_proof(
-    tmp_path, monkeypatch, caplog, covered, failure, view,
+    native_server, monkeypatch, caplog, covered, failure, view,
 ):
-    for key, value in {
-        "LIVING_MEMORY_EMBEDDING_BACKEND": "hash",
-        "LIVING_MEMORY_CHUNK_TOKENIZER": "heuristic",
-        "LM_AUTO_CONSOLIDATE_POLICY": "off", "LM_DECAY_SWEEP_INTERVAL_SEC": "0",
-        "LM_RECALL_MAP": "0", "LM_RECALL_MIN_SCORE": "off",
-    }.items():
-        monkeypatch.setenv(key, value)
-    mcp = server.create_mcp_server(tmp_path / "memory.sqlite3")
+    monkeypatch.setenv("LM_RECALL_MAP", "0")
+    mcp = native_server
     store = mcp.memory_store
     node = store.create_node(level="concept", content="Cobalt release requires the verified signature.",
                              context={"scope": "project:synthetic"})
@@ -280,9 +364,9 @@ def test_native_recall_finishes_history_before_response_and_discards_partial_pro
             store.record_recall_event(
                 query=event.query, scope=event.scope,
                 ambient_context={"transport_session_id": event.transport_session_id},
-                results=[*event.results, evidence(replace(node, id="unrelated")),
-                         evidence(replace(node, content="Old version.")),
-                         *([evidence(replacement)] if covered else [])],
+                results=[evidence(node) if covered else evidence(node, "Cobalt release"),
+                         evidence(replace(node, id="unrelated")),
+                         evidence(replace(node, content="Old version."))],
             )
             if failure == "parse":
                 with store.transaction():
@@ -298,8 +382,6 @@ def test_native_recall_finishes_history_before_response_and_discards_partial_pro
                 assert residual[0].node_id == replacement.id
                 if len(watch.cursors) == 1:
                     expected = {(node.id, digest(limited[0].node.content))}
-                    if covered:
-                        expected.add((replacement.id, digest(replacement.content)))
                     assert history._versions.keys() == (set() if failed else expected)
                 return select(*args, **kwargs)
 
@@ -346,8 +428,4 @@ def test_native_recall_finishes_history_before_response_and_discards_partial_pro
             assert entry["delivery"] == "session_duplicate"
             assert len(watch.cursors) == 3 and all(cursor.closed for cursor in watch.cursors)
 
-    try:
-        asyncio.run(scenario())
-    finally:
-        mcp.auto_consolidation.close()
-        store.close()
+    asyncio.run(scenario())

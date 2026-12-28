@@ -1709,8 +1709,7 @@ def _register_tools(
                     try:
                         with store.stream_recall_delivery_history(transport_session_id) as history_results:
                             delivery_history = DeliveryHistory(
-                                history_results,
-                                candidates={r.node_id: r.node for r in pool if not r.withheld},
+                                history_results, pool=pool, cut_size=len(limited),
                             )
                     except Exception:
                         logging.getLogger(__name__).warning(

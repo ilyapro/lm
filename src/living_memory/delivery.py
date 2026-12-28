@@ -260,14 +260,26 @@ class DeliveryHistory:
     """
 
     def __init__(
-        self, results: Iterable[Mapping[str, Any]] = (), *, candidates: Mapping[str, Node] | None = None,
+        self, results: Iterable[Mapping[str, Any]] = (), *,
+        pool: Sequence[RecallResult] | None = None, cut_size: int | None = None,
     ) -> None:
         self._versions: dict[tuple[str, str], set[str]] = {}
         # Only strings actually hashed in this request enter the cache.
         self.digest = cache(_content_digest)
-        remaining = len(candidates) if candidates is not None else None
-        if remaining == 0:
-            return
+        if pool is not None:
+            # Keep evidence for replacements, but only the initial cut needs
+            # full proof. A covered twin cannot release its slot.
+            if cut_size is None:
+                cut_size = len(pool)
+            positions = {}
+            remaining = 0
+            for index, candidate in enumerate(pool):
+                if not candidate.withheld:
+                    positions[candidate.node_id] = index
+                    if index < cut_size:
+                        remaining += 1
+            if not remaining:
+                return
         for result in results:
             delivery = result.get("delivery")
             if not isinstance(delivery, Mapping) or delivery.get("kind") not in (
@@ -280,10 +292,9 @@ class DeliveryHistory:
             if not node_id or not isinstance(source, str) or not isinstance(body, str):
                 continue
             node_id = str(node_id)
-            if candidates is not None:
-                if node_id not in candidates:
-                    continue
-                if source != self.digest(candidates[node_id].content):
+            if pool is not None:
+                position = positions.get(node_id)
+                if position is None or source != self.digest(pool[position].node.content):
                     continue
             bodies = self._versions.setdefault((node_id, source), set())
             if source in bodies:
@@ -294,7 +305,7 @@ class DeliveryHistory:
             # A full body absorbs every other receipt for this candidate version.
             bodies.clear()
             bodies.add(source)
-            if remaining is not None:
+            if pool is not None and position < cut_size:
                 remaining -= 1
                 if remaining == 0:
                     break
