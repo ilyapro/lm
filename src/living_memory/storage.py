@@ -1586,16 +1586,19 @@ class RecallWork:
     def key(self) -> str:
         return json.dumps((self.scope, self.kind, self.value), separators=(",", ":"))
 
-    def predicate(self) -> tuple[str, tuple[str | None, ...]]:
+    def predicate(self) -> tuple[str, dict[str, str | None]]:
         """Match the resolved label, or only an anonymous transport."""
         if self.kind == "work" and not self.value:
             # Only directly constructed keys can request an explicit empty string.
-            return "scope = ? AND (task_pattern = '' OR (task_pattern IS NULL AND task = ''))", (self.scope,)
+            return (
+                "scope = :work_scope AND (task_pattern = '' OR (task_pattern IS NULL AND task = ''))",
+                {"work_scope": self.scope},
+            )
         label, transport = (self.value, None) if self.kind == "work" else ("", self.value)
         return (
-            f"scope = ? AND {_RECALL_LABEL_KEY} = {_recall_label_key('?')} "
-            f"AND {_RECALL_TRANSPORT} IS ? AND {_RECALL_LABEL} = ?",
-            (self.scope, label, label, label, label, transport, label),
+            f"scope = :work_scope AND {_RECALL_LABEL_KEY} = {_recall_label_key(':label')} "
+            f"AND {_RECALL_TRANSPORT} IS :work_transport AND {_RECALL_LABEL} = :label",
+            {"work_scope": self.scope, "label": label, "work_transport": transport},
         )
 
 
@@ -6185,16 +6188,17 @@ class MemoryStore:
         )
 
     def _recent_recall_rows(
-        self, columns: str, where: str, params: Sequence[Any],
+        self, columns: str, where: str, params: dict[str, Any],
         work: RecallWork | None, limit: int,
     ) -> list[sqlite3.Row]:
         if work is not None:
             predicate, values = work.predicate()
             where += f" AND {predicate}"
-            params = (*params, *values)
+            params.update(values)
+        params["limit"] = limit
         return self._conn.execute(
             f"SELECT {columns}, rowid AS event_rowid FROM recall_events WHERE {where} "
-            "ORDER BY created_at DESC, event_rowid DESC LIMIT ?", (*params, limit),
+            "ORDER BY created_at DESC, event_rowid DESC LIMIT :limit", params,
         ).fetchall()
 
     def recent_recall_map_history(
@@ -6222,25 +6226,25 @@ class MemoryStore:
         if limit <= 0:
             return []
         clauses = ["recall_map IS NOT NULL"]
-        params: list[Any] = []
+        params = {}
         if transport_session_id is not None:
-            clauses.append("transport_session_id = ?")
-            params.append(transport_session_id)
+            clauses.append("transport_session_id = :transport")
+            params["transport"] = transport_session_id
         if scope is not None:
-            clauses.append("scope = ?")
-            params.append(scope)
+            clauses.append("scope = :scope")
+            params["scope"] = scope
         if work is None:
             if task_pattern is not None:
-                clauses.append("(task_pattern = ? OR (task_pattern IS NULL AND task IS ?))")
-                params.extend([task_pattern, task])
-                # An explicit empty pattern can match *any* effective label.
+                clauses.append("(task_pattern = :pattern OR (task_pattern IS NULL AND task IS :task))")
+                params.update(pattern=task_pattern, task=task)
+                # Only a nonempty pattern limits this diagnostic to two label ranges.
                 if task_pattern and scope is not None:
-                    key = _recall_label_key("?")
-                    clauses.append(f"{_RECALL_LABEL_KEY} IN ({key}, {key})")
-                    params.extend([task_pattern] * 4 + [task or ""] * 4)
+                    pattern_key = _recall_label_key(":pattern")
+                    task_key = _recall_label_key("COALESCE(:task, '')")
+                    clauses.append(f"{_RECALL_LABEL_KEY} IN ({pattern_key}, {task_key})")
             elif task is not None:
-                clauses.append("task = ?")
-                params.append(task)
+                clauses.append("task = :task")
+                params["task"] = task
         rows = self._recent_recall_rows(
             "id, created_at, scope, task, query, transport_session_id, recall_map",
             " AND ".join(clauses), params, work, int(limit),
@@ -6297,7 +6301,7 @@ class MemoryStore:
             recalls = self._recent_recall_rows(
                 """id, created_at, query, (SELECT position FROM recall_map_observations
                    WHERE action = 'recall' AND event_id = recall_events.id) AS position""",
-                "created_at >= ?", (since,), work, limit + 1,
+                "created_at >= :since", {"since": since}, work, limit + 1,
             )
             if len(recalls) > limit:
                 return None
