@@ -456,6 +456,7 @@ def test_scoped_population_across_index_upgrade(tmp_path, fixed_now):
         expected = memory_status(old, scope)
         assert expected["counts"]["total"] == 8
         assert expected["counts"]["by_level"]["future"]["decayed"] == 1
+        assert expected["coverage"] == coverage_summary(old, scope)
         assert expected["confidence"]["average"] == old.connection.execute(
             "SELECT AVG(confidence) FROM nodes NOT INDEXED WHERE scope = ? AND decayed = 0",
             (scope,),
@@ -514,7 +515,7 @@ def test_consolidated_node_query_counts(tmp_path, fixed_now):
                 ) == int(top_stale > 0)
         assert len(_nodes_queries(
             store, lambda: memory_status(store, "project:alpha")
-        )) == 3
+        )) == 2
         assert len(_nodes_queries(store, lambda: memory_stats(store))) == 2
         assert len(_nodes_queries(
             store, lambda: duplicate_density(store, scope="project:alpha")
