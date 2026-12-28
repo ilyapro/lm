@@ -262,3 +262,63 @@ def test_anchor_read_errors_propagate(store, monkeypatch, table):
     with observed(builder) as reads:
         assert len(build(builder, results).clusters) == 2
     assert_reads(reads, [r.node.id for r in results], ["anchor-a", "anchor-b"])
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_anchor_winners_share_one_unsorted_read_per_batch(store, reverse):
+    results = seed_pool(store)
+    store.insert_query_anchor(anchor_id="loser", scope=SCOPE, query="prune orchard branches",
+                              fingerprint="loser", embedding=[1.0, 0.0])
+    for result in results:
+        store.upsert_query_anchor_edge("loser", result.node.id, weight=0.25)
+    store.upsert_query_anchor_edge("anchor-b", "member-0", weight=0.5)
+    store.upsert_query_anchor_edge("anchor-b", "member-1", weight=0.75)
+    builder = RecallMapBuilder(store)
+    members, _ = builder._pool([results[i] for i in (2, 1, 0, 1)], relevance=None)
+    ids = [member.node.id for member in members]
+    links = store.get_query_anchor_links(ids)
+    assert len(links) == 8
+    assert links == sorted(links, key=lambda link: (-link.weight, link.target_id))
+
+    conn = store.connection
+    conn.execute(f"PRAGMA reverse_unordered_selects = {int(reverse)}")
+    conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 2)
+    statements = []
+    conn.set_trace_callback(statements.append)
+    try:
+        assignment = builder._anchor_assignment(members)
+        groups, rest = builder._stage_anchor(members, assignment)
+    finally:
+        conn.set_trace_callback(None)
+    assert len(statements) == 2
+    assert all("query_anchor_edges" in sql and "ORDER BY" not in sql.upper() for sql in statements)
+    assert assignment.queries == {
+        "anchor-a": "inspect orchard branches",
+        "anchor-b": "schedule harvest rotation",
+    }
+    assert not rest
+    assert [[m.rank for m in g.members] for g in groups] == [[2], [0, 1, 3]]
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_anchor_stream_releases_cursor_on_early_exit_and_late_error(store, failure):
+    ids = [result.node.id for result in seed_pool(store)]
+    store.get_query_anchor_links(ids)
+    cursors = []
+
+    def read(cursor, row):
+        cursors.append(cursor)
+        if failure and len(cursors) == 2:
+            raise sqlite3.OperationalError("late anchor read")
+        return sqlite3.Row(cursor, row)
+
+    store.connection.row_factory = read
+    if failure:
+        with pytest.raises(sqlite3.OperationalError, match="late anchor read"):
+            with store.iter_query_anchor_links(ids) as links:
+                list(links)
+    else:
+        with store.iter_query_anchor_links(ids) as links:
+            next(links)
+    with pytest.raises(sqlite3.ProgrammingError, match="closed cursor"):
+        cursors[0].fetchone()
