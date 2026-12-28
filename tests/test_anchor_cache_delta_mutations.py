@@ -377,9 +377,10 @@ def test_failed_open_preserves_committed_cache_updates(tmp_path, monkeypatch, fa
         with ExitStack() as stack:
             if nested:
                 stack.enter_context(store.transaction(immediate=failure == "deep"))
+                first = write("first pending anchor")
                 if failure == "deep":
                     stack.enter_context(store.transaction())
-                first = write("first pending anchor")
+            parent = store._pending_deltas
             if failure == "busy":
                 store.connection.execute("PRAGMA busy_timeout=0")
                 with peer.transaction(immediate=True), pytest.raises(sqlite3.OperationalError) as error:
@@ -391,6 +392,7 @@ def test_failed_open_preserves_committed_cache_updates(tmp_path, monkeypatch, fa
                     with store.transaction(immediate=nested):
                         pytest.fail("denied savepoint entered")
             assert store.connection.in_transaction == nested
+            assert store._pending_deltas is parent
             last = write("last accepted anchor")
             if nested:
                 assert peer.query_anchor_revision() == before
@@ -398,7 +400,8 @@ def test_failed_open_preserves_committed_cache_updates(tmp_path, monkeypatch, fa
                 assert first not in meta.rowid_by_id and last not in meta.rowid_by_id
 
         assert not store.connection.in_transaction
-        queries = ["first pending anchor", "last accepted anchor"] if nested else ["last accepted anchor"]
+        assert store._pending_deltas is None
+        queries = (["first pending anchor"] if nested else []) + ["last accepted anchor"]
         assert peer.query_anchor_revision() == before + len(queries)
         deltas = store.anchor_deltas_since(before, peer.query_anchor_revision())
         assert deltas and [row.query for d in deltas for row in d.rows] == queries
@@ -406,6 +409,11 @@ def test_failed_open_preserves_committed_cache_updates(tmp_path, monkeypatch, fa
         assert last in meta.rowid_by_id and meta.by_rowid == peer._get_active_node_meta().by_rowid
         _assert_full_parity(store, warm, model, [(q, None) for q in queries], cold_store=peer)
         assert not any(counts.values())
+
+        peer.append_trace("external change")
+        store.append_trace("local change after revision gap")
+        assert store._get_active_node_meta() is not meta
+        assert store._get_active_node_meta().by_rowid == peer._get_active_node_meta().by_rowid
 
 
 @pytest.mark.parametrize("end", ["commit", "release", "external_commit", "external_rollback"])
@@ -435,6 +443,7 @@ def test_only_confirmed_store_commit_publishes_deltas(tmp_path, monkeypatch, end
                     write()
                     deny()
         assert store.connection.in_transaction == external
+        assert store._pending_deltas is None
         if external:
             assert peer.query_anchor_revision() == before
             if end == "external_commit":
