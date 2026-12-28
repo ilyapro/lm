@@ -28,7 +28,8 @@ def _trace_history_sql(store: MemoryStore) -> Counter[str]:
         upper = norm.upper()
         if (
             upper.startswith("SELECT ")
-            and f"FROM {RECALL_HISTORY_EVENT_TABLE} h " in norm and "WHERE h.recall_event_id =" in norm
+            and norm.partition(" FROM ")[2].startswith(f"{RECALL_HISTORY_EVENT_TABLE} ")
+            and "recall_event_id = '" in norm
         ):
             counts["select_history_event_by_id"] += 1
         elif (
@@ -301,7 +302,7 @@ def test_on_conflict_out_of_order_backfill_and_rebuild(
                 transport_session_id="T1",
                 scope="project:inline",
                 task="task-1",
-                results=_organic_tail("N-CONSUMED", "N-NEW"),
+                result_ids=["HEAD-0", "HEAD-1", "HEAD-2", "N-CONSUMED", "N-NEW"],
                 recall_map={"clusters": [{"medoid": {"node_id": "N-LOOKED"}}]},
             )
         store.connection.set_trace_callback(None)
@@ -357,9 +358,27 @@ def test_on_conflict_out_of_order_backfill_and_rebuild(
         ]
 
 
+def test_map_attachment_uses_current_results_when_selection_changed(tmp_path: Path) -> None:
+    with MemoryStore(tmp_path / "changed.sqlite3") as store:
+        selection = storage_mod.RecallSelection()
+        _, event_id = store.record_recall(
+            query="tail", scope="project:inline", results=_organic_tail("A"),
+            selection=selection, event_id_only=True,
+        )
+        store.connection.execute("UPDATE recall_events SET results = replace(results, 'A', 'B')")
+        store.attach_recall_map(event_id, {"clusters": []}, selection=selection)
+        assert [row[0] for row in _delivery_rows(store)] == ["B"]
+        store.connection.execute("UPDATE recall_events SET results = '{}'")
+        store.attach_recall_map(event_id, None, selection=selection)
+        assert store.connection.execute(
+            f"SELECT unavailable_reason FROM {RECALL_DELIVERY_HISTORY_STATE_TABLE}"
+        ).fetchone()[0] == "malformed_legacy_results"
+
+
 @pytest.mark.parametrize("with_lookup", [False, True])
+@pytest.mark.parametrize("limit", [2, 6])
 def test_fastmcp_memory_recall_eliminates_rereads_and_outcome_updates(
-    tmp_path: Path, with_lookup: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_lookup: bool, limit: int,
 ) -> None:
     server = create_mcp_server(tmp_path / f"mcp_{with_lookup}.sqlite3")
     store = server.memory_store
@@ -383,6 +402,9 @@ def test_fastmcp_memory_recall_eliminates_rereads_and_outcome_updates(
             store.record_lookup_event(["NODE-04"], transport_session_id="ext")
 
         counts = _trace_history_sql(store)
+        monkeypatch.setattr(storage_mod, "_decode_recall_results", lambda value: pytest.fail(
+            "map attachment decoded the selection just written"
+        ))
 
         async def _call() -> list[dict]:
             out = []
@@ -393,7 +415,7 @@ def test_fastmcp_memory_recall_eliminates_rereads_and_outcome_updates(
                         {
                             "query": q,
                             "scope": "project:mcp-inline",
-                            "max_results": 6,
+                            "max_results": limit,
                             "view": "knowledge",
                             "ambient_context": {"session_id": "mcp-s", "task": "mcp-task"},
                         },
@@ -404,14 +426,15 @@ def test_fastmcp_memory_recall_eliminates_rereads_and_outcome_updates(
         responses = asyncio.run(_call())
         store.connection.set_trace_callback(None)
 
-        assert all(r["count"] >= 4 for r in responses)
+        assert all(r["count"] == limit for r in responses)
         attach_calls = sum(1 for r in responses if "recall_map" in r)
         assert attach_calls > 0
         # 0 rereads during record_recall; exactly 1 read per attach_recall_map.
         assert counts["select_history_event_by_id"] == attach_calls
         assert counts["update_delivery_outcomes"] == 0
         assert counts["delete_history_results"] == 0
-        assert counts["insert_delivery_history"] > 0
+        if limit > 3:
+            assert counts["insert_delivery_history"] > 0
 
         lookups = {
             row[0]
@@ -422,7 +445,7 @@ def test_fastmcp_memory_recall_eliminates_rereads_and_outcome_updates(
         if with_lookup:
             assert None not in lookups
         else:
-            assert lookups == {None}
+            assert lookups <= {None}
     finally:
         server.auto_consolidation.close()
         store.close()

@@ -5612,7 +5612,7 @@ class MemoryStore:
                 result_ids = _recall_result_node_ids(parsed)
             self._replace_recall_history_deliveries(
                 event_id, recall_map, result_ids=result_ids, event=history[0][:4],
-                existing=history if history[0]["node_id"] is not None else [],
+                existing={r["node_id"]: r["lookup_consumed"] for r in history if r["node_id"] is not None},
             )
 
     def record_lookup_event(
@@ -6128,7 +6128,7 @@ class MemoryStore:
             recall_map,
             result_ids=result_ids,
             event=(normalized_at, transport_session_id, scope, task),
-            delete_existing=not inserted,
+            existing={} if inserted else None,
         )
         self._apply_recall_history_consumer(
             occurred_at=normalized_at,
@@ -6145,10 +6145,9 @@ class MemoryStore:
         *,
         result_ids: Sequence[str],
         event: tuple[str, str | None, str, str | None],
-        existing: list[sqlite3.Row] | None = None,
-        delete_existing: bool = True,
+        existing: dict[str, int | None] | None,
     ) -> None:
-        """Replace one event's organic/map union and resolve later outcomes."""
+        """Reconcile the organic/map union. An overwritten event requires a full rebuild."""
 
         delivered_at, transport_session_id, scope, task = event
         delivered_ids = _organic_tail_node_ids(result_ids)
@@ -6160,22 +6159,20 @@ class MemoryStore:
         if outcome_end is None:  # pragma: no cover - normalized table invariant
             self._mark_recall_history_unavailable("malformed_event_timestamp")
             return
-        if existing is not None:
-            if {row["node_id"] for row in existing} == set(delivered_ids):
-                # Lookups eagerly mark hits. An unrelated first lookup can also
-                # make a previously unknown absence observable at late attach.
-                if any(row["lookup_consumed"] is None for row in existing):
-                    first_lookup = self._first_recorded_lookup_at()
-                    if first_lookup is not None and first_lookup <= outcome_end:
-                        self._conn.execute(
-                            f"""UPDATE {RECALL_DELIVERY_HISTORY_TABLE}
-                                SET lookup_consumed = 0
-                                WHERE delivery_event_id = ? AND lookup_consumed IS NULL""",
-                            (event_id,),
-                        )
-                return
-            delete_existing = bool(existing)
-        if delete_existing:
+        if existing is not None and existing.keys() == set(delivered_ids):
+            # Lookups eagerly mark hits. An unrelated first lookup can also
+            # make a previously unknown absence observable at late attach.
+            if None in existing.values():
+                first_lookup = self._first_recorded_lookup_at()
+                if first_lookup is not None and first_lookup <= outcome_end:
+                    self._conn.execute(
+                        f"""UPDATE {RECALL_DELIVERY_HISTORY_TABLE}
+                            SET lookup_consumed = 0
+                            WHERE delivery_event_id = ? AND lookup_consumed IS NULL""",
+                        (event_id,),
+                    )
+            return
+        if existing is None or existing:
             self._conn.execute(
                 f"DELETE FROM {RECALL_DELIVERY_HISTORY_TABLE} WHERE delivery_event_id = ?",
                 (event_id,),
