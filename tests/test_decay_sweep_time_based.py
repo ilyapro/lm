@@ -324,10 +324,6 @@ def test_tool_hook_skips_after_first_sweep_within_interval(
 # ---------- P6: POST /admin/decay-sweep ----------
 
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-SRC_DIR = ROOT_DIR / "src"
-DEPS_DIR = ROOT_DIR / ".cache" / "python-deps"
-
 ADMIN_TOKEN = "test-decay-sweep-token-abc"
 READY_TIMEOUT_SECONDS = 20.0
 
@@ -341,13 +337,6 @@ def _free_port() -> int:
 def _server_env() -> dict[str, str]:
     env = os.environ.copy()
     env["LM_AUTH_TOKEN"] = ADMIN_TOKEN
-    parts = [str(SRC_DIR)]
-    if DEPS_DIR.exists():
-        parts.append(str(DEPS_DIR))
-    existing = env.get("PYTHONPATH", "")
-    if existing:
-        parts.append(existing)
-    env["PYTHONPATH"] = os.pathsep.join(parts)
     return env
 
 

@@ -20,7 +20,6 @@ import pytest
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SRC_DIR = ROOT_DIR / "src"
-DEPS_DIR = ROOT_DIR / ".cache" / "python-deps"
 
 TOKEN = "test-restart-token-xyz"
 DEFAULT_SCOPE = "project:restart-suite"
@@ -38,12 +37,15 @@ def _server_env(src_dir: Path = SRC_DIR) -> dict[str, str]:
     env = os.environ.copy()
     env["LM_AUTH_TOKEN"] = TOKEN
     env["LIVING_MEMORY_EMBEDDING_BACKEND"] = "hash"
+    deps_dir = Path(env.get("LIVING_MEMORY_DEPS_DIR") or ROOT_DIR / ".cache" / "python-deps")
     parts = [str(src_dir)]
-    if DEPS_DIR.exists():
-        parts.append(str(DEPS_DIR))
+    if env.get("LIVING_MEMORY_DEPS_DIR") and deps_dir.exists():
+        parts.append(str(deps_dir))
     existing = env.get("PYTHONPATH", "")
     if existing:
         parts.append(existing)
+    elif deps_dir.exists():
+        parts.append(str(deps_dir))
     env["PYTHONPATH"] = os.pathsep.join(parts)
     return env
 

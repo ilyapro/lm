@@ -6,7 +6,6 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import json
-import os
 import sqlite3
 import subprocess
 import sys
@@ -323,8 +322,6 @@ def test_maintenance_cli_dry_run_and_apply(tmp_path: Path) -> None:
         with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as conn:
             return tuple(conn.iterdump())
 
-    env = {**os.environ, "PYTHONPATH": str(Path.cwd() / "src")}
-
     def _run(*extra: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [
@@ -336,8 +333,6 @@ def test_maintenance_cli_dry_run_and_apply(tmp_path: Path) -> None:
                 str(db_path),
                 *extra,
             ],
-            cwd=Path.cwd(),
-            env=env,
             text=True,
             capture_output=True,
             timeout=30,
@@ -384,8 +379,6 @@ def test_maintenance_cli_dry_run_and_apply(tmp_path: Path) -> None:
     bad_before = bad_db.read_bytes()
     bad_res = subprocess.run(
         [sys.executable, "-m", "living_memory.maintenance", "prune-session-weights", "--db", str(bad_db)],
-        cwd=Path.cwd(),
-        env=env,
         text=True,
         capture_output=True,
         timeout=30,

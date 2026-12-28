@@ -37,7 +37,6 @@ from living_memory.storage import MemoryStore
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SRC_DIR = ROOT_DIR / "src"
-DEPS_DIR = ROOT_DIR / ".cache" / "python-deps"
 SCRIPT = ROOT_DIR / "scripts" / "check_deployed_protocol.py"
 
 TOKEN = "test-deployed-protocol-token"
@@ -614,13 +613,6 @@ def _server_env() -> dict[str, str]:
     # Keep the live server off the real embedding model: the check under test
     # never touches embeddings, and loading torch would dominate the runtime.
     env.setdefault("LIVING_MEMORY_EMBEDDING_BACKEND", "hash")
-    parts = [str(SRC_DIR)]
-    if DEPS_DIR.exists():
-        parts.append(str(DEPS_DIR))
-    existing = env.get("PYTHONPATH", "")
-    if existing:
-        parts.append(existing)
-    env["PYTHONPATH"] = os.pathsep.join(parts)
     return env
 
 

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 from contextlib import closing
 import json
-import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -316,11 +315,10 @@ def _snapshot(path):
 
 
 def _cli(path, *flags):
-    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
     return subprocess.run(
         [sys.executable, "-m", "living_memory.edge_backfill", "derive-edges",
          "--db", str(path), *flags],
-        env=env, capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, timeout=30,
     )
 
 

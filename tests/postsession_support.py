@@ -20,8 +20,6 @@ from living_memory.postsession.session import (
 )
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-SRC_DIR = ROOT_DIR / "src"
-DEPS_DIR = ROOT_DIR / ".cache" / "python-deps"
 SCRIPT = ROOT_DIR / "scripts" / "post_session_extract.py"
 TOKEN = "runner-live-test-token"
 READY_TIMEOUT_SECONDS = 60.0
@@ -91,12 +89,6 @@ def _server_env() -> dict[str, str]:
     # extraction-enabled deployment (server.py _register_tools).
     env["LM_EXPOSE_ATTEST"] = "1"
     env.setdefault("LIVING_MEMORY_EMBEDDING_BACKEND", "hash")
-    parts = [str(SRC_DIR)]
-    if DEPS_DIR.exists():
-        parts.append(str(DEPS_DIR))
-    if env.get("PYTHONPATH"):
-        parts.append(env["PYTHONPATH"])
-    env["PYTHONPATH"] = os.pathsep.join(parts)
     return env
 
 

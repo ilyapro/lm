@@ -237,7 +237,6 @@ def test_early_import_bounds_openblas_threads_before_numpy() -> None:
     env = dict(os.environ)
     for name in _THREAD_ENV_VARS:
         env.pop(name, None)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "src")
 
     code = (
         "import os, sys\n"

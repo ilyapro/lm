@@ -1,83 +1,77 @@
-"""Checkout-local imports for the src-layout package."""
-
-from __future__ import annotations
+"""Checkout-local bootstrap for the src-layout living_memory package."""
 
 import os
-import sys
 from pathlib import Path
+import sys
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-_SRC_PACKAGE = _REPO_ROOT / "src" / "living_memory"
-if _SRC_PACKAGE.exists():
-    __path__.append(str(_SRC_PACKAGE))
+_repo_root = Path(__file__).resolve().parent.parent
+_src_dir = _repo_root / "src"
+_src_package = _src_dir / "living_memory"
+_src_init = _src_package / "__init__.py"
 
-_DEPS_DIR = Path(
-    os.environ.get("LIVING_MEMORY_DEPS_DIR") or _REPO_ROOT / ".cache" / "python-deps"
+if _src_package.exists():
+    __path__[:] = [str(_src_package)]
+
+_src_str = str(_src_dir)
+_src_abs = os.path.abspath(_src_str)
+_src_in_path = any(
+    entry and os.path.abspath(entry) == _src_abs for entry in sys.path
 )
-if _DEPS_DIR.exists():
-    _deps = str(_DEPS_DIR)
-    if _deps not in sys.path:
-        sys.path.insert(0, _deps)
+if _src_dir.exists() and not _src_in_path:
+    sys.path.insert(0, _src_str)
 
-from living_memory.embeddings import (
-    LocalEmbeddingModel,
-    configure_default_cpu_thread_env,
-    cosine_similarity,
-)
+_deps_env = os.environ.get("LIVING_MEMORY_DEPS_DIR")
+if _deps_env:
+    _deps_dir = Path(_deps_env)
+elif not _src_in_path:
+    _deps_dir = _repo_root / ".cache" / "python-deps"
+else:
+    _deps_dir = None
 
-# Seed BLAS/OpenMP thread defaults strictly before importing retrieval/numpy so
-# OpenBLAS never spawns nproc worker pthreads at shared-library load time.
-configure_default_cpu_thread_env()
+if _deps_dir is not None and _deps_dir.exists():
+    _deps_str = str(_deps_dir)
+    _deps_abs = os.path.abspath(_deps_str)
+    _insert_at = next(
+        (
+            i + 1
+            for i, entry in enumerate(sys.path)
+            if entry and os.path.abspath(entry) == _src_abs
+        ),
+        0,
+    )
+    _deps_idx = next(
+        (
+            i
+            for i, entry in enumerate(sys.path)
+            if entry and os.path.abspath(entry) == _deps_abs
+        ),
+        None,
+    )
+    if _deps_idx is None:
+        sys.path.insert(_insert_at, _deps_str)
+    elif _deps_env and _deps_idx > _insert_at:
+        sys.path.insert(_insert_at, sys.path.pop(_deps_idx))
 
-from living_memory.config import MemoryConfig, RetrievalWeightConfig, load_config
-from living_memory.feedback import (
-    FeedbackService,
-    ImplicitRecallFeedback,
-    apply_pending_recall_feedback,
-    apply_retrieval_feedback,
-)
-from living_memory.models import Connection, Node, RecallEvent, RetrievalWeights
-from living_memory.retrieval import (
-    MemoryRecallService,
-    MemoryRetrievalService,
-    RecallResult,
-    memory_connect,
-    memory_recall,
-)
-from living_memory.scope import ScopePlan, ScopeResolver, resolve_scope
-from living_memory.storage import MemoryStore
-
-__all__ = [
-    "Connection",
-    "FeedbackService",
-    "ImplicitRecallFeedback",
-    "LocalEmbeddingModel",
-    "MemoryConfig",
-    "MemoryRecallService",
-    "MemoryRetrievalService",
-    "MemoryStore",
-    "Node",
-    "RecallEvent",
-    "RecallResult",
-    "RetrievalWeightConfig",
-    "RetrievalWeights",
-    "ScopePlan",
-    "ScopeResolver",
-    "apply_pending_recall_feedback",
-    "apply_retrieval_feedback",
-    "create_mcp_server",
-    "cosine_similarity",
-    "load_config",
-    "memory_connect",
-    "memory_recall",
-    "resolve_scope",
-    "run_server",
-]
-
-
-def __getattr__(name: str) -> object:
-    if name in {"create_mcp_server", "run_server"}:
-        from living_memory import server
-
-        return getattr(server, name)
-    raise AttributeError(name)
+_code = compile(_src_init.read_bytes(), str(_src_init), "exec", dont_inherit=True)
+for _name in (
+    "os",
+    "Path",
+    "sys",
+    "_repo_root",
+    "_src_dir",
+    "_src_package",
+    "_src_init",
+    "_src_str",
+    "_src_abs",
+    "_src_in_path",
+    "_deps_env",
+    "_deps_dir",
+    "_deps_str",
+    "_deps_abs",
+    "_insert_at",
+    "_deps_idx",
+):
+    globals().pop(_name, None)
+del _name
+exec(_code, globals())
+del _code

@@ -3,7 +3,6 @@ from __future__ import annotations
 from contextlib import closing
 from pathlib import Path
 import json
-import os
 import sqlite3
 import subprocess
 import sys
@@ -369,8 +368,6 @@ def _run_maintenance(db_path: Path | None, *args: str) -> dict[str, object]:
 
 
 def _invoke_maintenance(db_path: Path | None, *args: str) -> subprocess.CompletedProcess[str]:
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(Path.cwd() / "src")
     return subprocess.run(
         [
             sys.executable,
@@ -380,8 +377,6 @@ def _invoke_maintenance(db_path: Path | None, *args: str) -> subprocess.Complete
             *(["--db", str(db_path)] if db_path is not None else []),
             *args,
         ],
-        cwd=Path.cwd(),
-        env=env,
         text=True,
         capture_output=True,
         timeout=30,

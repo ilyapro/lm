@@ -613,7 +613,6 @@ def test_live_http_access_log_modes_preserve_startup_and_control_2xx_noise(
     port = _free_port()
     db_path = tmp_path / f"access-{mode}.sqlite3"
     env = os.environ.copy()
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "src")
     env["LIVING_MEMORY_EMBEDDING_BACKEND"] = "hash"
     env["LM_AUTH_TOKEN"] = "access-log-test-token"
     env.pop("LM_ACCESS_LOG", None)
@@ -786,7 +785,6 @@ def test_non_tty_warmup_emits_no_tqdm_progress_bar_to_stderr() -> None:
     """Subprocess warmup with non-TTY stderr emits no 'Loading weights:' or CR progress bar bytes."""
 
     env = os.environ.copy()
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "src")
     env.pop("LIVING_MEMORY_EMBEDDING_BACKEND", None)
     env.pop("TQDM_DISABLE", None)
     env.pop("HF_HUB_DISABLE_PROGRESS_BARS", None)

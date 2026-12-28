@@ -39,10 +39,6 @@ from typing import Any, Iterator
 import httpx
 import pytest
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-SRC_DIR = ROOT_DIR / "src"
-DEPS_DIR = ROOT_DIR / ".cache" / "python-deps"
-
 TOKEN = "test-tls-token-abc123"
 DEFAULT_SCOPE = "project:tls-suite"
 LOOPBACK = "127.0.0.1"
@@ -80,13 +76,6 @@ def _server_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     # Keep startup off the multi-GB sentence-transformers path (mirrors
     # scripts/test.sh) so the subprocess binds quickly under the ready timeout.
     env.setdefault("LIVING_MEMORY_EMBEDDING_BACKEND", "hash")
-    parts = [str(SRC_DIR)]
-    if DEPS_DIR.exists():
-        parts.append(str(DEPS_DIR))
-    existing = env.get("PYTHONPATH", "")
-    if existing:
-        parts.append(existing)
-    env["PYTHONPATH"] = os.pathsep.join(parts)
     if extra:
         env.update(extra)
     return env

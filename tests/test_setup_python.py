@@ -421,3 +421,234 @@ def test_checkout_imports_use_selected_directory(tmp_path: Path, consumer: str, 
     assert result.returncode == 0, result.stdout + result.stderr
     expected = selected if override == "selected" else default
     assert result.stdout.strip() == str(expected / "setup_dependency_probe.py")
+
+
+def test_checkout_and_src_expose_identical_api_thread_defaults_and_live_code_identity(
+    tmp_path: Path,
+) -> None:
+    bootstrap = ROOT / "living_memory" / "__init__.py"
+    if not bootstrap.is_file():
+        pytest.skip("This src-layout checkout has no import bootstrap")
+
+    probe = """
+import json
+import os
+from pathlib import Path
+import sys
+
+import living_memory
+
+lazy_server = "living_memory.server" not in sys.modules
+thread_env = {
+    name: os.environ.get(name)
+    for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")
+}
+from living_memory import Grounding, containment, ground_results
+import living_memory.storage as storage_mod
+import living_memory.grounding as grounding_mod
+
+public_names = sorted(name for name in dir(living_memory) if not name.startswith("_"))
+create_mcp_server = living_memory.create_mcp_server
+import living_memory.server as server_mod
+
+db_path = Path(sys.argv[1])
+instance = create_mcp_server(db_path)
+try:
+    identity = server_mod._loaded_code_identity()
+finally:
+    instance.memory_store.close()
+
+print(json.dumps({
+    "file": str(Path(living_memory.__file__).resolve()),
+    "path": [str(Path(p).resolve()) for p in living_memory.__path__],
+    "doc": living_memory.__doc__,
+    "all": list(living_memory.__all__),
+    "public_names": public_names,
+    "grounding_symbols": [Grounding.__name__, containment.__name__, ground_results.__name__],
+    "lazy_server": lazy_server,
+    "thread_env": thread_env,
+    "origins": {
+        "storage": str(Path(storage_mod.__file__).resolve()),
+        "grounding": str(Path(grounding_mod.__file__).resolve()),
+        "server": str(Path(server_mod.__file__).resolve()),
+    },
+    "code_identity": identity,
+}))
+"""
+    env = dict(os.environ)
+    for name in (
+        "OPENBLAS_NUM_THREADS",
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "TORCH_NUM_THREADS",
+        "LIVING_MEMORY_EMBEDDING_THREADS",
+    ):
+        env.pop(name, None)
+    env["PYTHONNOUSERSITE"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["LIVING_MEMORY_EMBEDDING_BACKEND"] = "hash"
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(ROOT / "src"), *(str(Path(p).resolve()) for p in sys.path if p)]
+    )
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    results = {}
+    for label, cwd in (("checkout", ROOT), ("src", outside)):
+        proc = subprocess.run(
+            [sys.executable, "-c", probe, str(tmp_path / f"{label}.sqlite3")],
+            cwd=cwd,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        assert proc.returncode == 0, f"{label}: {proc.stdout}\n{proc.stderr}"
+        results[label] = json.loads(proc.stdout)
+
+    checkout, src_only = results["checkout"], results["src"]
+    assert checkout["file"] == str(bootstrap.resolve())
+    assert src_only["file"] == str((ROOT / "src" / "living_memory" / "__init__.py").resolve())
+    assert checkout["path"] == src_only["path"] == [str((ROOT / "src" / "living_memory").resolve())]
+    assert checkout["doc"] == src_only["doc"]
+    assert checkout["all"] == src_only["all"]
+    assert checkout["public_names"] == src_only["public_names"]
+    assert checkout["grounding_symbols"] == ["Grounding", "containment", "ground_results"]
+    assert checkout["lazy_server"] is True
+    assert src_only["lazy_server"] is True
+    assert checkout["thread_env"] == src_only["thread_env"] == {
+        "OPENBLAS_NUM_THREADS": "2",
+        "OMP_NUM_THREADS": "2",
+        "MKL_NUM_THREADS": "2",
+    }
+    assert checkout["origins"] == src_only["origins"]
+    assert checkout["code_identity"]["status"] == "known"
+    assert checkout["code_identity"] == src_only["code_identity"]
+
+
+def test_checkout_bootstrap_matches_src_dependency_selection_and_bare_import(
+    tmp_path: Path,
+) -> None:
+    bootstrap = ROOT / "living_memory" / "__init__.py"
+    if not bootstrap.is_file():
+        pytest.skip("This src-layout checkout has no import bootstrap")
+
+    checkout = tmp_path / "checkout"
+    outside = tmp_path / "outside"
+    (checkout / "living_memory").mkdir(parents=True)
+    outside.mkdir()
+    shutil.copy2(bootstrap, checkout / "living_memory" / "__init__.py")
+    (checkout / "src").symlink_to(ROOT / "src", target_is_directory=True)
+
+    default = checkout / ".cache" / "python-deps"
+    selected = tmp_path / "selected"
+    for directory, label in ((default, "default"), (selected, "selected")):
+        stale_pkg = directory / "living_memory"
+        stale_pkg.mkdir(parents=True)
+        (stale_pkg / "__init__.py").write_text(f"raise AssertionError('stale {label}')\n")
+        (directory / "dep_probe.py").write_text(f"SOURCE = {label!r}\n")
+
+    def run_probe(cwd: Path, pythonpath: str | None, deps_dir: str | None) -> dict[str, object]:
+        env = dict(os.environ)
+        env["PYTHONNOUSERSITE"] = "1"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["LIVING_MEMORY_EMBEDDING_BACKEND"] = "hash"
+        if pythonpath is None:
+            env.pop("PYTHONPATH", None)
+        else:
+            env["PYTHONPATH"] = pythonpath
+        if deps_dir is None:
+            env.pop("LIVING_MEMORY_DEPS_DIR", None)
+        else:
+            env["LIVING_MEMORY_DEPS_DIR"] = deps_dir
+        code = (
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "import living_memory\n"
+            "import living_memory.storage as storage_mod\n"
+            "import dep_probe\n"
+            "print(json.dumps({\n"
+            "    'source': dep_probe.SOURCE,\n"
+            "    'storage': str(Path(storage_mod.__file__).resolve()),\n"
+            "    'sys_path': sys.path[:5],\n"
+            "}))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=cwd,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        return json.loads(proc.stdout)
+
+    expected_storage = str((ROOT / "src" / "living_memory" / "storage.py").resolve())
+
+    # 1. Bare checkout bootstrap without PYTHONPATH or install uses checkout src ahead of default cache.
+    bare = run_probe(checkout, pythonpath=None, deps_dir=None)
+    assert bare["source"] == "default"
+    assert bare["storage"] == expected_storage
+    assert bare["sys_path"].index(str(checkout / "src")) < bare["sys_path"].index(str(default))
+
+    # 2. Explicit PYTHONPATH=src:selected (without LIVING_MEMORY_DEPS_DIR) selects the same cache in both cwds.
+    explicit_pp = os.pathsep.join([str(checkout / "src"), str(selected)])
+    from_checkout = run_probe(checkout, pythonpath=explicit_pp, deps_dir=None)
+    from_outside = run_probe(outside, pythonpath=explicit_pp, deps_dir=None)
+    assert from_checkout["source"] == from_outside["source"] == "selected"
+    assert from_checkout["storage"] == from_outside["storage"] == expected_storage
+
+    # 3. Explicit LIVING_MEMORY_DEPS_DIR overrides default cache on PYTHONPATH and stays behind src.
+    default_pp = os.pathsep.join([str(checkout / "src"), str(default)])
+    overridden = run_probe(checkout, pythonpath=default_pp, deps_dir=str(selected))
+    assert overridden["source"] == "selected"
+    assert overridden["storage"] == expected_storage
+    assert overridden["sys_path"].index(str(checkout / "src")) < overridden["sys_path"].index(
+        str(selected)
+    )
+
+
+def test_conftest_places_deps_after_src_when_src_from_pythonpath(tmp_path: Path) -> None:
+    shutil.copy2(ROOT / "conftest.py", tmp_path / "conftest.py")
+    (tmp_path / "src").symlink_to(ROOT / "src", target_is_directory=True)
+    selected = tmp_path / "selected"
+    stale_pkg = selected / "living_memory"
+    stale_pkg.mkdir(parents=True)
+    (stale_pkg / "__init__.py").write_text("raise AssertionError('stale cache shadowed src')\n")
+    (selected / "dep_probe.py").write_text("SOURCE = 'selected'\n")
+
+    env = dict(os.environ)
+    env["PYTHONNOUSERSITE"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["LIVING_MEMORY_EMBEDDING_BACKEND"] = "hash"
+    env["LIVING_MEMORY_DEPS_DIR"] = str(selected)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(tmp_path / "src"), *(str(Path(p).resolve()) for p in sys.path if p)]
+    )
+    code = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "import conftest\n"
+        "import living_memory.storage as storage_mod\n"
+        "import dep_probe\n"
+        "print(json.dumps({\n"
+        "    'source': dep_probe.SOURCE,\n"
+        "    'storage': str(Path(storage_mod.__file__).resolve()),\n"
+        "    'src_idx': sys.path.index(str(conftest.SRC_DIR)),\n"
+        "    'deps_idx': sys.path.index(str(conftest.DEPS_DIR)),\n"
+        "}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    observed = json.loads(proc.stdout)
+    assert observed["source"] == "selected"
+    assert observed["storage"] == str((ROOT / "src" / "living_memory" / "storage.py").resolve())
+    assert observed["src_idx"] < observed["deps_idx"]

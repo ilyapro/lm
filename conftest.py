@@ -23,7 +23,7 @@ if SRC_DIR.exists():
 if DEPS_DIR.exists():
     deps = str(DEPS_DIR)
     if deps not in sys.path:
-        insert_at = 1 if str(SRC_DIR) in sys.path else 0
+        insert_at = sys.path.index(str(SRC_DIR)) + 1 if str(SRC_DIR) in sys.path else 0
         sys.path.insert(insert_at, deps)
 
 
