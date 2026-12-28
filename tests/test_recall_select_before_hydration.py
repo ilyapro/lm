@@ -311,17 +311,22 @@ def test_delivery_resolves_collisions_without_residual_and_projects_stored_valid
     seed = tmp_path / "sources.db"
     vector = LocalEmbeddingModel().embed(QUERY)
     with MemoryStore(seed) as store:
-        for i, source in enumerate(("first", "other", "first", "unique")):
+        for i, source in enumerate(("first", "other", "first", "unique", "independent")):
             store.create_node(
                 level="trace", node_id=str(i), embedding=vector,
-                content=QUERY if i < 3 else f"{QUERY} unique",
+                content=QUERY if i < 3 else f"{QUERY} unique {i}",
                 context={"scope": SCOPE, "source": source},
                 stats={"confidence": 0.95 - i * 0.1},
-                provenance={"supersedes\x00extra": "ignore", "supersedes": None,
-                            "corrections": [{"reason": "stored"}]} if i == 3 else {},
+                provenance={
+                    3: {"supersedes": None, "corrections": [{"reason": "stored"}]},
+                    4: {"supersedes\x00extra": "ignore"},
+                }.get(i),
             )
 
-    calls = [{"query": QUERY, "depth": 0, "max_results": 5, "scope": SCOPE, "view": "knowledge"}]
+    calls = [{
+        "query": QUERY, "depth": 0, "max_results": 5, "scope": SCOPE, "view": "knowledge",
+        "ambient_context": {"transport_session_id": "sess-sources"},
+    }]
     lazy, stats = _run_mcp_recall(
         seed, tmp_path, monkeypatch, calls=calls, eager_prefix=False, tag="sources",
     )
@@ -333,6 +338,7 @@ def test_delivery_resolves_collisions_without_residual_and_projects_stored_valid
     entries = {entry["id"]: entry for entry in lazy[0][0]["results"]}
     assert entries["0"]["delivery"] == entries["1"]["delivery"] == "full"
     assert entries["2"]["content_ref"]["duplicate_of"] == "0"
+    assert entries["4"]["provenance"] == {"corrections": []}
     assert entries["3"]["provenance"] == {"supersedes": None, "corrections": [{"reason": "stored"}]}
 
 
