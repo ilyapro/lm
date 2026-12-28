@@ -728,6 +728,59 @@ def test_recall_history_records_delivery_windows_and_transport_first_consumption
         ]
 
 
+@pytest.mark.parametrize(
+    ("delivery", "consumer", "hit"),
+    [
+        ("2026-03-01T01:00:00+01:00", "2026-03-01T00:00:00Z", 0),
+        ("2026-03-01T00:00:00.123456Z", "2026-03-02T00:00:00.123456Z", 1),
+        ("2026-03-01T00:00:00.123456Z", "2026-03-02T00:00:00.123457Z", 0),
+        ("1000-01-01T00:00:00Z", "1000-01-01T00:00:00.000001Z", 1),
+        ("9999-12-29T23:59:59Z", "9999-12-30T23:59:59Z", 1),
+    ],
+)
+def test_recall_history_consumer_window(monkeypatch, delivery, consumer, hit):
+    with MemoryStore(":memory:") as store:
+        _record_event_at(
+            store, monkeypatch, delivery, results=_organic_tail("A", "D"), transport="T"
+        )
+        _record_event_at(
+            store, monkeypatch, consumer, results=[{"node_id": "A"}], transport="T"
+        )
+        row = store.connection.execute(
+            """SELECT transport_matched, transport_consumed, fallback_consumed,
+                      lookup_consumed FROM recall_delivery_history"""
+        ).fetchone()
+        assert tuple(row) == (hit, hit, hit, None)
+
+
+def test_late_recall_changes_only_new_outcomes(monkeypatch):
+    with MemoryStore(":memory:") as store:
+        _record_event_at(
+            store, monkeypatch, "2026-03-01T00:00:00Z",
+            results=_organic_tail("A", "D"), transport="T",
+        )
+        store.connection.execute("""
+            CREATE TEMP TRIGGER reject_unchanged BEFORE UPDATE ON recall_delivery_history
+            WHEN OLD.transport_matched = NEW.transport_matched
+             AND OLD.transport_consumed = NEW.transport_consumed
+             AND OLD.fallback_consumed = NEW.fallback_consumed
+            BEGIN SELECT RAISE(ABORT, 'unchanged outcome'); END
+        """)
+        _record_event_at(
+            store, monkeypatch, "2026-03-01T12:00:00Z", results=[], transport="T"
+        )
+        for _ in range(2):
+            _record_event_at(
+                store, monkeypatch, "2026-03-01T01:00:00Z",
+                results=[{"node_id": "A"}] * 2, transport="T",
+            )
+        row = store.connection.execute(
+            """SELECT transport_matched, transport_consumed, fallback_consumed,
+                      lookup_consumed FROM recall_delivery_history"""
+        ).fetchone()
+        assert tuple(row) == (1, 1, 1, None)
+
+
 def test_attach_recall_map_adds_medoid_and_resolves_existing_later_consumer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
