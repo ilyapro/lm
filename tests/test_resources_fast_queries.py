@@ -14,6 +14,7 @@ import pytest
 
 from living_memory import health_audit, resources
 from living_memory.health_audit import (
+    ReadOnlyAuditStore,
     _ratio,
     access_metrics,
     duplicate_density,
@@ -432,6 +433,70 @@ def _nodes_queries(store: MemoryStore, call) -> list[str]:
     ]
 
 
+def test_scoped_population_across_index_upgrade(tmp_path, fixed_now):
+    path = tmp_path / "population.sqlite3"
+    scope = "project:small"
+    with MemoryStore(path) as store:
+        # Grouping the alternating levels before AVG can change the last bit.
+        for i, confidence in enumerate([2**-107, 0.5, 2**-54, 2**-107, 2**-107]):
+            _insert_node(
+                store, f"tie-{5-i}", scope=scope, level="concept" if i % 2 else "trace",
+                confidence=confidence, timestamp="2025-01-01T00:00:00Z",
+            )
+        for level in ("trace", "schema", "future"):
+            _insert_node(store, level, scope=scope, level=level, decayed=1, timestamp="")
+        _insert_node(store, "foreign", scope="global", timestamp="2025-01-01T00:00:00Z")
+        conn = store.connection
+        conn.execute("DROP INDEX idx_nodes_nontrace_scope")
+        conn.execute("CREATE INDEX idx_nodes_concepts_level_id ON nodes(level, id) "
+                     "WHERE level IN ('concept', 'schema')")
+
+    with ReadOnlyAuditStore.open_path(path) as old:
+        expected = memory_status(old, scope)
+        assert expected["counts"]["total"] == 8
+        assert expected["counts"]["by_level"]["future"]["decayed"] == 1
+        assert expected["coverage"] == coverage_summary(old, scope)
+        assert expected["confidence"]["average"] == old.connection.execute(
+            "SELECT AVG(confidence) FROM nodes NOT INDEXED WHERE scope = ? AND decayed = 0",
+            (scope,),
+        ).fetchone()[0]
+        health = [memory_health(old, scope=s, top_stale=2) for s in (None, scope)]
+        recent = recent_interactions(old)
+        assert old.connection.total_changes == 0
+
+    with MemoryStore(path) as store:
+        conn = store.connection
+        assert "idx_nodes_concepts_level_id" not in {
+            row["name"] for row in conn.execute("PRAGMA index_list(nodes)")
+        }
+        assert recent_interactions(store) == recent
+        for s, report in zip((None, scope), health):
+            assert memory_health(store, scope=s, top_stale=2) == dict(
+                report, storage=storage_metrics(store),
+            )
+        assert memory_status(store, scope) == expected
+        conn.execute("ANALYZE nodes")
+        assert memory_status(store, scope) == expected
+
+
+def test_population_seeks_even_if_statistics_only_know_one_scope(tmp_path):
+    with MemoryStore(tmp_path / "seeks.sqlite3") as store:
+        conn = store.connection
+        with store.transaction():
+            for i in range(128):
+                store.create_node(level="trace" if i % 2 else "concept", content=f"item {i}")
+        for analyzed in (False, True):
+            if analyzed:
+                conn.execute("ANALYZE nodes")
+            for call in (memory_status, memory_health):
+                queries = _nodes_queries(store, lambda: call(store, scope="project:empty"))
+                sql = next(q for q in queries if "AS trace_active" in q)
+                plan = [r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + sql)]
+                for index in ("idx_nodes_trace_scope", "idx_nodes_nontrace_scope"):
+                    assert any(f"SEARCH nodes USING COVERING INDEX {index} " in p for p in plan), plan
+                assert not any("SCAN nodes" in p for p in plan), plan
+
+
 def test_consolidated_node_query_counts(tmp_path, fixed_now):
     with _mixed_store(tmp_path / "counts.sqlite3") as store:
         with store.connection:
@@ -459,7 +524,7 @@ def test_consolidated_node_query_counts(tmp_path, fixed_now):
                 ) == int(top_stale > 0)
         assert len(_nodes_queries(
             store, lambda: memory_status(store, "project:alpha")
-        )) == 3
+        )) == 2
         assert len(_nodes_queries(store, lambda: memory_stats(store))) == 2
         assert len(_nodes_queries(
             store, lambda: duplicate_density(store, scope="project:alpha")

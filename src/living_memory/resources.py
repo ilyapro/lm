@@ -19,6 +19,7 @@ from living_memory.health_audit import (
     storage_metrics,
 )
 from living_memory.models import (
+    NODE_LEVELS,
     Connection,
     Node,
     RetrievalPolicyFloors,
@@ -127,7 +128,15 @@ def memory_status(store: MemoryStore, scope: str | None = None) -> dict[str, Any
         population = _population_summary(store, scope=normalized_scope)
         counts = population["counts"]
         confidence = population["confidence"]
-        coverage = coverage_summary(store, scope=normalized_scope)
+        if normalized_scope is None:
+            coverage = coverage_summary(store)
+        else:
+            active = {
+                level: values["active"] for level, values in counts["by_level"].items()
+                if values["active"] or level in NODE_LEVELS
+            }
+            scopes = {normalized_scope: active} if counts["active"] else {}
+            coverage = {"scopes": scopes, "scope_count": len(scopes)}
         promotions = promotion_summary(store, scope=normalized_scope)
     return {
         "scope": normalized_scope or "all",
@@ -183,13 +192,23 @@ def connection_to_dict(connection: Connection) -> dict[str, Any]:
     }
 
 
+def _population_filter(scope: str | None) -> tuple[str, dict[str, Any]]:
+    if scope is None:
+        return "", {}
+    # Both partial indexes include decayed rows. Probe the table by rowid
+    # so AVG sees the same input order as a table scan across levels.
+    # An exact range keeps the seeks even when ANALYZE saw just one scope.
+    return """
+        WHERE rowid IN (
+            SELECT rowid FROM nodes WHERE level = 'trace' AND scope BETWEEN :scope AND :scope
+            UNION ALL
+            SELECT rowid FROM nodes WHERE level != 'trace' AND scope BETWEEN :scope AND :scope
+        )
+    """, {"scope": scope}
+
+
 def count_nodes(store: MemoryStore, scope: str | None = None) -> dict[str, Any]:
-    clauses: list[str] = []
-    params: list[Any] = []
-    if scope is not None:
-        clauses.append("scope = ?")
-        params.append(scope)
-    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    where, params = _population_filter(scope)
     rows = store.connection.execute(
         f"""
         SELECT level, decayed, COUNT(*) AS count
@@ -201,9 +220,7 @@ def count_nodes(store: MemoryStore, scope: str | None = None) -> dict[str, Any]:
     ).fetchall()
 
     by_level = {
-        "trace": {"active": 0, "decayed": 0, "total": 0},
-        "concept": {"active": 0, "decayed": 0, "total": 0},
-        "schema": {"active": 0, "decayed": 0, "total": 0},
+        level: {"active": 0, "decayed": 0, "total": 0} for level in NODE_LEVELS
     }
     for row in rows:
         level = str(row["level"])
@@ -269,8 +286,7 @@ def coverage_summary(store: MemoryStore, scope: str | None = None) -> dict[str, 
     for row in rows:
         item_scope = str(row["scope"])
         level = str(row["level"])
-        scopes.setdefault(item_scope, {"trace": 0, "concept": 0, "schema": 0})
-        scopes[item_scope][level] = int(row["count"])
+        scopes.setdefault(item_scope, dict.fromkeys(NODE_LEVELS, 0))[level] = int(row["count"])
     return {"scopes": scopes, "scope_count": len(scopes)}
 
 
@@ -329,17 +345,16 @@ def _population_summary(
 ) -> dict[str, Any]:
     """Read the requested population dimensions in one nodes pass."""
 
-    scope_clause = "WHERE scope = ?" if scope is not None else ""
-    scope_params = [scope] if scope is not None else []
-    params = ([window_cutoff] if include_health else []) + scope_params
+    scope_clause, params = _population_filter(scope)
     health_select = ""
     if include_health:
+        params["cutoff"] = window_cutoff
         health_select = """
             , SUM(CASE WHEN decayed = 0 AND access_count = 0 THEN 1 ELSE 0 END)
                 AS never_accessed_nodes
             , SUM(CASE WHEN level = 'trace' AND decayed = 0 AND access_count = 0
                      THEN 1 ELSE 0 END) AS never_accessed_traces
-            , SUM(CASE WHEN level = 'trace' AND decayed = 0 AND timestamp >= ?
+            , SUM(CASE WHEN level = 'trace' AND decayed = 0 AND timestamp >= :cutoff
                      THEN 1 ELSE 0 END) AS remember_window
         """
     scopes_select = ""
@@ -382,7 +397,7 @@ def _population_summary(
     active = int(row["active"] or 0)
     trace_active = int(row["trace_active"] or 0)
     by_level = {}
-    for level in ("trace", "concept", "schema"):
+    for level in NODE_LEVELS:
         level_active = int(row[f"{level}_active"] or 0)
         level_decayed = int(row[f"{level}_decayed"] or 0)
         by_level[level] = {
