@@ -394,10 +394,16 @@ def test_exact_schema_trigger_handles_non_strict_blob_scope_decay_and_preserves_
             )
 
         insert_raw("normal", '{"scope":"project:test","trigger":"normal key"}')
+        insert_raw("trigger-first", '{"trigger":"first key","scope":"project:test","procedure":"' + "x" * 512 + '"}')
         insert_raw("escaped-real", r'{"scope":"project:test","\u0074rigger":"escaped key"}')
         insert_raw("escaped-nul", r'{"scope":"project:test","\u0074rigger\u0000x":"bad"}')
         insert_raw("json5-x00", r'{"scope":"project:test","trigger\x00x":"bad"}')
         insert_raw("json5-oct0", r'{"scope":"project:test","trigger\0x":"bad"}')
+        insert_raw("dup-null-first", '{"scope":"project:test","trigger":null,"trigger":"later"}')
+        insert_raw("dup-empty-first", '{"scope":"project:test","trigger":"","trigger":"later"}')
+        insert_raw("non-object-array", '[1, 2, "trigger"]')
+        insert_raw("sql-int", 123)
+        insert_raw("missing-trigger", '{"scope":"project:test","procedure":"' + "y" * 512 + '"}')
         insert_raw("blob-spurious", b'{"scope":"project:test","trigger\\u0000x":"bad"}')
         insert_raw("blob-real", b'{"scope":"project:test","trigger\\u0000x":"bad","trigger":"blob key"}')
         jsonb_spurious = store.connection.execute(
@@ -415,6 +421,7 @@ def test_exact_schema_trigger_handles_non_strict_blob_scope_decay_and_preserves_
 
         expected_test = sorted([
             ("normal", "normal key"),
+            ("trigger-first", "first key"),
             ("escaped-real", "escaped key"),
             ("blob-real", "blob key"),
             ("jsonb-real", "jsonb key"),
@@ -427,16 +434,54 @@ def test_exact_schema_trigger_handles_non_strict_blob_scope_decay_and_preserves_
             assert sorted(store.schema_triggers("project:test")) == expected_test
             assert sorted(store.schema_triggers(None)) == expected_all
 
-        # Verify query plans across every unified query shape keep index access without full scans or temp B-trees.
-        for label, kwargs, expected_index in [
-            ("cache", {"include_scope": True}, "idx_nodes_active_level_source"),
-            ("direct_all", {}, "idx_nodes_active_level_source"),
-            ("direct_scope", {"scope": "project:test"}, "idx_nodes_active_level_source"),
-            ("ranked_unscoped", {"node_ids": ["normal", "blob-real"]}, "idx_nodes_id_decayed"),
-            ("ranked_scoped", {"scope": "project:test", "node_ids": ["normal", "blob-real"]}, "idx_nodes_active_level_source"),
+            # SQL filters missing/null/NUL-aliased/non-object triggers before yielding rows to Python.
+            # Only the 5 triggered rows plus dup-empty-first ("" is non-NULL in SQL, falsy in Python) reach Python.
+            rows_seen = []
+
+            def observe_rows(cursor, values):
+                rows_seen.append(values)
+                return sqlite3.Row(cursor, values)
+
+            store.connection.row_factory = observe_rows
+            try:
+                assert sorted(store.schema_triggers("project:test")) == expected_test
+                assert len(rows_seen) == len(expected_test) + 1
+                rows_seen.clear()
+                assert store.schema_triggers("project:test", strategy="procedural") == []
+                assert len(rows_seen) == len(expected_test) + 1
+            finally:
+                store.connection.row_factory = sqlite3.Row
+
+        # Verify query plans across every unified query shape keep index access,
+        # single-pass json_each evaluation via co-routine, and no full scans or temp B-trees.
+        for label, kwargs, expected_index, expected_json_each_scans in [
+            ("cache", {"include_scope": True}, "idx_nodes_active_level_source", 1),
+            ("direct_all", {}, "idx_nodes_active_level_source", 1),
+            ("direct_scope", {"scope": "project:test"}, "idx_nodes_active_level_source", 1),
+            ("ranked_unscoped", {"node_ids": ["normal", "blob-real"]}, "idx_nodes_id_decayed", 1),
+            ("ranked_scoped", {"scope": "project:test", "node_ids": ["normal", "blob-real"]}, "idx_nodes_active_level_source", 2),
+            ("strategy_all", {"include_provenance": True}, "idx_nodes_active_level_source", 1),
+            ("strategy_scope", {"scope": "project:test", "include_provenance": True}, "idx_nodes_active_level_source", 1),
+            ("strategy_ranked_unscoped", {"node_ids": ["normal", "blob-real"], "include_provenance": True}, "idx_nodes_id_decayed", 1),
+            ("strategy_ranked_scoped", {"scope": "project:test", "node_ids": ["normal", "blob-real"], "include_provenance": True}, "idx_nodes_active_level_source", 2),
         ]:
             sql, params = storage._schema_triggers_query(**kwargs)
             steps = [str(row[3]) for row in store.connection.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()]
             assert any(expected_index in s for s in steps), (label, steps)
+            assert any("CO-ROUTINE" in s for s in steps), (label, steps)
+            assert sum(1 for s in steps if "SCAN json_each" in s) == expected_json_each_scans, (label, steps)
             assert not any(s.startswith("SCAN nodes") for s in steps), (label, steps)
             assert not any("TEMP B-TREE" in s for s in steps), (label, steps)
+
+        # Truncated JSON after a valid trigger key and malformed BLOB still fail strictly.
+        store.connection.execute("CREATE TEMP TABLE nodes AS SELECT * FROM main.nodes WHERE id = 'normal'")
+        for bad_context in ('{"trigger":"ok", bad', b"{bad"):
+            store.connection.execute("UPDATE temp.nodes SET context = ?", (bad_context,))
+            with pytest.raises(sqlite3.OperationalError):
+                store.schema_triggers("project:test")
+            with monkeypatch.context() as patch:
+                patch.setattr(store, "_get_schema_triggers_cache", lambda: None)
+                with pytest.raises(sqlite3.OperationalError):
+                    store.schema_triggers("project:test")
+                with pytest.raises(sqlite3.OperationalError):
+                    store.schema_triggers("project:test", strategy="procedural")
