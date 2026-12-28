@@ -1601,6 +1601,7 @@ class MemoryRecallService:
         resolve_passages: Callable[[list[RecallResult]], Mapping[str, SourcePassage]] | None = None,
         select_results: _ResultSelector | None = None,
         hydrate_selector_prefix: bool = True,
+        project_results: Callable[[list[RecallResult]], list[RecallResult]] | None = None,
         event_results: list[dict[str, Any]] | None = None,
     ) -> Iterator[list[RecallResult]]:
         """Form a response within the short consumption rollback boundary.
@@ -1611,7 +1612,9 @@ class MemoryRecallService:
         Optional work and transport belong after it. A repeatable read-only
         selector observes one snapshot through passage and validity reads.
         A passage consumer can resolve just the scored rows needed for its
-        response in that snapshot. Direct retrieval resolves every scored row.
+        response in that snapshot. A final projector takes responsibility for
+        materializing lightweight results after selection and passage resolution.
+        Direct retrieval resolves every scored row and returns full nodes.
         Logging flags independently control the consumption transaction. An
         optional caller-owned list retains this event's selection for its receipt.
         """
@@ -1642,7 +1645,7 @@ class MemoryRecallService:
             plan, limited = self._select_recall(
                 prepared, scope=scope, ambient_context=ambient_context, depth=depth,
                 max_results=max_results, select_results=select_results,
-                hydrate_selector_prefix=hydrate_selector_prefix,
+                hydrate_selector_prefix=hydrate_selector_prefix, defer_hydration=project_results is not None,
                 repeatable_selection=repeatable_selection, include_passages=include_passages,
             )
             if include_passages:
@@ -1655,6 +1658,8 @@ class MemoryRecallService:
                     replace(result, semantic_passage=passages[result.scored_chunk_id])
                     if result.scored_chunk_id in passages else result for result in limited
                 ]
+            if project_results is not None:
+                limited = project_results(limited)
 
         if log_event is None:
             log_event = log_access
@@ -1731,7 +1736,7 @@ class MemoryRecallService:
         self, prepared: _PreparedQuery, *, scope: str | None,
         ambient_context: dict[str, Any] | None, depth: int | str | None, max_results: int,
         select_results: _ResultSelector | None, repeatable_selection: bool, include_passages: bool,
-        hydrate_selector_prefix: bool = True,
+        hydrate_selector_prefix: bool = True, defer_hydration: bool = False,
     ) -> tuple[ScopePlan, list[RecallResult]]:
         query, query_embedding = prepared.text, prepared.embedding
         plan = self.scope_resolver.resolve(
@@ -1844,13 +1849,12 @@ class MemoryRecallService:
                     hydrated = self._hydrate_results([*limited, *residual[:prefix_len]], plan)
                     limited = hydrated[:len(limited)]
                     residual = hydrated[len(limited):] + residual[prefix_len:]
-                else:
+                elif not defer_hydration:
                     limited = self._hydrate_results(limited, plan)
                 limited, residual = select_results(
                     limited, residual, max_results, self.last_query_relevance
                 )
-                limited = self._hydrate_results(limited, plan)
-            else:
+            if not defer_hydration:
                 limited = self._hydrate_results(limited, plan)
             if residual and any(isinstance(result.node, RecallCandidateNode) for result in residual):
                 self.last_residual = _ResidualList(residual, self, plan)

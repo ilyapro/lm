@@ -3448,13 +3448,16 @@ class MemoryStore:
 
     def get_node_knowledge(
         self, node_ids: Iterable[str], *, context_key: str | None = None,
+        candidates: Mapping[str, RecallCandidateNode] | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Read exact content and stored validity without materializing Nodes.
 
         Ordinary context fields are projected in SQLite. Raw JSON preserves
         null, booleans and large integers. Relation validity and correction-text
-        shaping remain the readers' shared work.
+        shaping remain the readers' shared work. Recall already has content
+        and identity from the same snapshot.
         """
+        identity = "level, content, scope, decayed," if candidates is None else ""
         context_column = ""
         params: tuple[str | None, ...] = ()
         if context_key is not None:
@@ -3471,19 +3474,29 @@ class MemoryStore:
         for chunk in _node_read_batches(node_ids):
             placeholders = ",".join("?" for _ in chunk)
             rows = self._conn.execute(
-                "SELECT id, level, content, scope, decayed, decay_reason, corrections,"
-                " provenance -> '$.supersedes' AS supersedes"
+                f"SELECT id, {identity} decay_reason, corrections,"
+                r" CASE WHEN instr(provenance, '\u0000') OR NOT json_valid(provenance)"
+                " THEN provenance END AS raw_provenance,"
+                " CASE WHEN json_valid(provenance) THEN provenance -> '$.supersedes' END AS supersedes"
                 f"{context_column} FROM nodes WHERE id IN ({placeholders}) ORDER BY id",
                 (*params, *chunk),
             ).fetchall()
             for row in rows:
                 provenance = {"corrections": _json_loads(row["corrections"], [])}
-                if row["supersedes"] is not None:
+                if row["raw_provenance"] is not None:
+                    raw = _json_loads(row["raw_provenance"], {})
+                    if "supersedes" in raw:
+                        provenance["supersedes"] = raw["supersedes"]
+                elif row["supersedes"] is not None:
                     provenance["supersedes"] = _json_loads(row["supersedes"], None)
+                node_id = str(row["id"])
+                candidate = candidates[node_id] if candidates is not None else None
                 node = {
-                    "id": str(row["id"]), "level": row["level"],
-                    "content": str(row["content"]), "scope": str(row["scope"]),
-                    "decayed": bool(row["decayed"]), "decay_reason": row["decay_reason"],
+                    "id": node_id, "level": candidate.level if candidate else row["level"],
+                    "content": candidate.content if candidate else str(row["content"]),
+                    "scope": candidate.scope if candidate else str(row["scope"]),
+                    "decayed": candidate.decayed if candidate else bool(row["decayed"]),
+                    "decay_reason": row["decay_reason"],
                     "provenance": provenance,
                 }
                 if context_key is not None and row["nul_context"] is not None:

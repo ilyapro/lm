@@ -1665,6 +1665,30 @@ def _register_tools(
             delivery_history = DeliveryHistory()
             correction_refs: dict[str, list[str]] = {}
 
+            hydrated_nodes: dict[str, Node] = {}
+
+            def resolve_nodes(nodes: Sequence[Any]) -> list[Node]:
+                # Selection and body delivery can each encounter the first collision.
+                to_load = [
+                    node for node in nodes
+                    if isinstance(node, RecallCandidateNode) and node.id not in hydrated_nodes
+                ]
+                if to_load:
+                    relevance = recall_service.last_query_relevance
+                    assert relevance is not None
+                    hydrated_nodes.update(recall_service._hydrate_nodes(to_load, relevance.plan))
+                return [hydrated_nodes.get(node.id, node) for node in nodes]
+
+            def project_knowledge(selected: list[RecallResult]) -> list[RecallResult]:
+                candidates = {
+                    r.node_id: r.node for r in selected
+                    if isinstance(r.node, RecallCandidateNode) and r.node_id not in hydrated_nodes
+                }
+                for key, fields in store.get_node_knowledge(candidates, candidates=candidates).items():
+                    hydrated_nodes[key] = Node(**fields, corrections=fields["provenance"]["corrections"])
+                return [r._with_node(hydrated_nodes[r.node_id]) if isinstance(r.node, RecallCandidateNode)
+                        else r for r in selected]
+
             def select_delivery(
                 limited: list[RecallResult], residual: list[RecallResult], limit: int, relevance: QueryRelevance,
             ) -> tuple[list[RecallResult], list[RecallResult]]:
@@ -1684,17 +1708,6 @@ def _register_tools(
                             "could not read recall delivery history", exc_info=True,
                         )
                         delivery_history = DeliveryHistory()
-                hydrated_nodes: dict[str, Node] = {}
-
-                def resolve_nodes(nodes: Sequence[Any]) -> list[Node]:
-                    to_load = [
-                        node for node in nodes
-                        if isinstance(node, RecallCandidateNode) and node.id not in hydrated_nodes
-                    ]
-                    if to_load:
-                        hydrated_nodes.update(recall_service._hydrate_nodes(to_load, relevance.plan))
-                    return [hydrated_nodes.get(node.id, node) for node in nodes]
-
                 selected, residual = _select_distinct_results(
                     limited, residual, limit, delivery_history, relevance=relevance,
                     resolve_nodes=resolve_nodes,
@@ -1728,7 +1741,7 @@ def _register_tools(
                 bodies, passages = select_recall_bodies(
                     selected, query=query, delivery_history=delivery_history, session_dedup=session_dedup,
                     snippet_ladder=snippet_ladder, snippet_max_chars=snippet_max_chars,
-                    read_passages=store.get_chunk_passages,
+                    read_passages=store.get_chunk_passages, resolve_nodes=resolve_nodes,
                 )
                 if recall_map_enabled:
                     # Capture projected map metadata in the same read_snapshot as
@@ -1752,6 +1765,7 @@ def _register_tools(
                 repeatable_selection=True,
                 select_results=select_delivery,
                 hydrate_selector_prefix=False,
+                project_results=project_knowledge if view == "knowledge" else None,
                 resolve_passages=resolve_passages,
                 event_results=event_results,
             ) as results:
