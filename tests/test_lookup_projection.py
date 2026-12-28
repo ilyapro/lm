@@ -185,6 +185,22 @@ def test_lookup_uses_last_value_for_matching_decoded_names(runtime):
     assert len(_lookup_events(store)) == 4
 
 
+@pytest.mark.skipif(storage.sqlite3.sqlite_version_info < (3, 45), reason="SQLite JSONB")
+def test_lookup_reads_jsonb_members_without_reencoding(runtime):
+    mcp, _ = runtime
+    store = mcp.memory_store
+    node = store.create_node(level="trace", content="Binary fields")
+    with store.transaction():
+        store.connection.execute(
+            "UPDATE nodes SET context = jsonb(?), provenance = jsonb(?) WHERE id = ?",
+            ("{task: false}", '{"supersedes":[true, null]}', node.id),
+        )
+    store.connection.create_function("jsonb", 1, None)
+    fields = store.get_node_knowledge([node.id], context_key="task")[node.id]
+    assert fields["context"]["task"] is False
+    assert fields["provenance"] == {"supersedes": [True, None], "corrections": []}
+
+
 def test_lookup_supersedes_matches_full_provenance(runtime):
     mcp, _ = runtime
     store = mcp.memory_store
