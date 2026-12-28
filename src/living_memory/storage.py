@@ -8366,14 +8366,16 @@ class MemoryStore:
         try:
             with guard(), self.read_snapshot():
                 current = self.get_node(node_id)
-                if current is None or current.decayed or (plan and not plan.allows(current.scope)):
+                if current is None or current.decayed or (plan is not None and not plan.allows(current.scope)):
                     return False
                 source = identity(current)
                 if isinstance(selected, Node) and identity(selected) != source:
                     return False
                 before = chunk_state()
                 space_change = bool(before) and all(row["fresh"] for row in before)
-                if space_change and (encoder_id is None or all(row["encoder_id"] == encoder_id for row in before)):
+                if space_change and (
+                    encoder_id is None or all(row["encoder_id"] == encoder_id for row in before)
+                ):
                     return False
                 content = current.content
                 representative = bool(

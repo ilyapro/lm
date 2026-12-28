@@ -86,7 +86,7 @@ def test_semantic_position_budget_and_qualifiers(tmp_path, monkeypatch, numpy, p
         assert result.semantic_passage is not None
         # Warm recall and delivery reuse the prepared corpus and query evidence.
         monkeypatch.setattr(store, "iter_chunk_embedding_rows", lambda **kw: pytest.fail("corpus reread"))
-        monkeypatch.setattr(service, "_rechunk_node", lambda node: pytest.fail("re-embedding"))
+        monkeypatch.setattr(store, "refresh_pending_chunks", lambda *a, **kw: pytest.fail("re-embedding"))
         warm = recall(service)
         assert warm == results
         before = list(embedder.calls)

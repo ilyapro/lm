@@ -400,7 +400,7 @@ def _seed_corpus(store: MemoryStore) -> None:
     # Gate comparisons require the same indexed corpus on every read.
     service = MemoryRecallService(store)
     for node in store.list_unchunked_nodes(scope=SCOPE):
-        service._rechunk_node(node)
+        assert store.refresh_pending_chunks(node, service.embedder.embed)
 
 
 # --- trigger-found schemas ------------------------------------------------
