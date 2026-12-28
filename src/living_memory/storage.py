@@ -28,6 +28,7 @@ from living_memory.embeddings import (
     EncodedVector,
     LocalEmbeddingModel,
     copy_vector,
+    distinct_evidence_tokens,
     fts_prefix_term_allowed,
 )
 from living_memory.models import (
@@ -1954,7 +1955,7 @@ class _RecallGraphEdgeCache:
 class _SchemaTriggersCache:
     """Compact revision-keyed cache of live ``(node_id, trigger)`` pairs."""
 
-    __slots__ = ("all_triggers", "by_scope")
+    __slots__ = ("all_triggers", "by_scope", "_tokens_policy", "_tokens_by_scope")
 
     def __init__(
         self,
@@ -1963,6 +1964,36 @@ class _SchemaTriggersCache:
     ) -> None:
         self.all_triggers = all_triggers
         self.by_scope = by_scope
+        self._tokens_policy: bool | None = None
+        self._tokens_by_scope: dict[str | None, tuple[tuple[str, frozenset[str]], ...]] = {}
+
+    def tokenized(
+        self,
+        scope: str | None,
+        *,
+        cyrillic: bool,
+    ) -> tuple[tuple[str, frozenset[str]], ...]:
+        if self._tokens_policy != cyrillic:
+            self._tokens_by_scope.clear()
+            self._tokens_policy = cyrillic
+        cached = self._tokens_by_scope.get(scope)
+        if cached is not None:
+            return cached
+        pairs = self.all_triggers if scope is None else self.by_scope.get(scope, ())
+        if not pairs:
+            return ()
+        seen: dict[str, frozenset[str]] = {}
+        entries: list[tuple[str, frozenset[str]]] = []
+        for node_id, trigger in pairs:
+            tokens = seen.get(trigger)
+            if tokens is None:
+                tokens = frozenset(distinct_evidence_tokens(trigger, cyrillic=cyrillic))
+                seen[trigger] = tokens
+            if tokens:
+                entries.append((node_id, tokens))
+        result = tuple(entries)
+        self._tokens_by_scope[scope] = result
+        return result
 
 
 class _ActiveNodeMeta:
@@ -2154,6 +2185,7 @@ class MemoryStore:
         self._seed_retrieval_weights()
 
     def close(self) -> None:
+        self._clear_read_caches()
         self._conn.close()
 
     def __enter__(self) -> "MemoryStore":

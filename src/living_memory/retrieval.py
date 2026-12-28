@@ -2999,32 +2999,34 @@ class MemoryRecallService:
         plan: ScopePlan,
         candidates: dict[str, _Candidate],
     ) -> None:
-        query_tokens = set(tokenize(query, evidence=True))
+        tokenize_fn = tokenize if tokenize is not _DEFAULT_TOKENIZE else _embeddings.tokenize
+        query_tokens = set(tokenize_fn(query, evidence=True))
         if not query_tokens:
             return
-        use_cache = (
+        use_cached_triggers = (
             tokenize is _DEFAULT_TOKENIZE
+            and _embeddings.tokenize is _DEFAULT_TOKENIZE
             and _embeddings._canonical_token is _embeddings._DEFAULT_CANONICAL_TOKEN
+            and getattr(self.store.schema_triggers, "__func__", None)
+            is MemoryStore.schema_triggers
         )
-        cyrillic = _embeddings.cyrillic_stem_enabled() if use_cache else False
+        cached_triggers = (
+            self.store._get_schema_triggers_cache() if use_cached_triggers else None
+        )
+        cyrillic = _embeddings.cyrillic_stem_enabled() if cached_triggers is not None else False
         scores: dict[str, float] = {}
         coverages: dict[str, float] = {}
         query_len = len(query_tokens)
         for scope in plan.search_scopes:
-            for schema_id, trigger in self.store.schema_triggers(scope):
-                if use_cache:
-                    cache_key = (trigger, cyrillic)
-                    trigger_tokens = _TRIGGER_TOKENS_CACHE.get(cache_key)
-                    if trigger_tokens is None:
-                        trigger_tokens = frozenset(tokenize(trigger, evidence=True))
-                        if len(_TRIGGER_TOKENS_CACHE) >= _TRIGGER_TOKENS_CACHE_MAX:
-                            _TRIGGER_TOKENS_CACHE.clear()
-                        _TRIGGER_TOKENS_CACHE[cache_key] = trigger_tokens
-                else:
-                    trigger_tokens = frozenset(tokenize(trigger, evidence=True))
-                if not trigger_tokens:
-                    continue
-                if trigger_tokens.isdisjoint(query_tokens):
+            if cached_triggers is not None:
+                trigger_entries = cached_triggers.tokenized(scope, cyrillic=cyrillic)
+            else:
+                trigger_entries = [
+                    (schema_id, frozenset(tokenize_fn(trigger, evidence=True)))
+                    for schema_id, trigger in self.store.schema_triggers(scope)
+                ]
+            for schema_id, trigger_tokens in trigger_entries:
+                if not trigger_tokens or trigger_tokens.isdisjoint(query_tokens):
                     continue
                 matching = query_tokens & trigger_tokens
                 overlap = len(matching) / len(trigger_tokens)
@@ -4309,8 +4311,6 @@ def _traversal(
 _DEFAULT_TRAVERSAL = _traversal
 _DEFAULT_IS_SEMANTIC_RELATION = is_semantic_relation
 _DEFAULT_TOKENIZE = tokenize
-_TRIGGER_TOKENS_CACHE: dict[tuple[str, bool], frozenset[str]] = {}
-_TRIGGER_TOKENS_CACHE_MAX = 1024
 
 
 def _traversal_from_graph_edge(

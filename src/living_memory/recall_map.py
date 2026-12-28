@@ -29,7 +29,6 @@ from array import array
 from collections import Counter, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from functools import lru_cache
 from math import isnan, log, sqrt
 from typing import TYPE_CHECKING, Any
 import hashlib
@@ -38,6 +37,7 @@ import os
 import re
 import sqlite3
 
+from living_memory import embeddings as _embeddings
 from living_memory.embeddings import EncodedVector, cosine_similarity, tokenize
 from living_memory.grounding import token_set
 from living_memory.models import Node
@@ -759,9 +759,10 @@ class _ClusterTemplate:
 
 @dataclass(frozen=True, slots=True)
 class _CachedStructure:
-    """One cache entry: templates plus the corpus revision that validates them."""
+    """One cache entry: templates plus the corpus revision and policy that validate them."""
 
     revision: int
+    cyrillic: bool
     templates: tuple[_ClusterTemplate, ...]
 
 
@@ -1103,9 +1104,7 @@ def _selection_gist(node: Any, limit: int) -> str:
     return _shorten(content, limit)
 
 
-@lru_cache(maxsize=8192)
-def _is_content_term(raw: str) -> bool:
-    return bool(tokenize(raw))
+_DEFAULT_TOKENIZE = tokenize
 
 
 def _terms(text: str) -> list[str]:
@@ -1119,11 +1118,28 @@ def _terms(text: str) -> list[str]:
     second stop list.
     """
 
-    return [
-        raw
-        for raw in _TERM_RE.findall(str(text).lower())
-        if len(raw) >= 3 and _is_content_term(raw)
-    ]
+    raw_terms = _TERM_RE.findall(str(text).lower())
+    if not raw_terms:
+        return []
+    if (
+        tokenize is _DEFAULT_TOKENIZE
+        and _embeddings.tokenize is _DEFAULT_TOKENIZE
+        and _embeddings._canonical_token is _embeddings._DEFAULT_CANONICAL_TOKEN
+    ):
+        return _embeddings._filter_content_terms(raw_terms, min_length=3)
+    tokenize_fn = tokenize if tokenize is not _DEFAULT_TOKENIZE else _embeddings.tokenize
+    kept: list[str] = []
+    decided: dict[str, bool] = {}
+    for raw in raw_terms:
+        if len(raw) < 3:
+            continue
+        verdict = decided.get(raw)
+        if verdict is None:
+            verdict = bool(tokenize_fn(raw))
+            decided[raw] = verdict
+        if verdict:
+            kept.append(raw)
+    return kept
 
 
 def _phrase_from_content(content: str, *, words: int = 3) -> str:
@@ -1417,6 +1433,28 @@ class RecallMapBuilder:
 
         self.last_cache_hit = False
         self._reset_corpus_memo()
+        try:
+            return self._build(
+                results,
+                scope=scope,
+                task=task,
+                task_pattern=task_pattern,
+                transport_session_id=transport_session_id,
+                relevance=relevance,
+            )
+        finally:
+            self._reset_corpus_memo()
+
+    def _build(
+        self,
+        results: Sequence["RecallResult"],
+        *,
+        scope: str | None = None,
+        task: str | None = None,
+        task_pattern: str | None = None,
+        transport_session_id: str | None = None,
+        relevance: QueryRelevance | None = None,
+    ) -> RecallMap | None:
         if not results:
             return None
 
@@ -1496,19 +1534,21 @@ class RecallMapBuilder:
             )
 
         revision = self.store.recall_map_revision() if key else None
+        cyrillic = _embeddings.cyrillic_stem_enabled()
         cached = self._cache.get(key)
         groups: list[_Group] | None = None
         if (
             revision is not None
             and isinstance(cached, _CachedStructure)
             and cached.revision == revision
+            and cached.cyrillic == cyrillic
             and cached.templates
         ):
             groups = self._recount(cached.templates, pool)
             self.last_cache_hit = groups is not None
         if groups is None:
             groups = self._cluster(pool, anchor_assignment=anchor_assignment)
-            self._remember(key, revision, groups)
+            self._remember(key, revision, cyrillic, groups)
         built = self._finish(
             groups,
             scope=map_scope,
@@ -2545,7 +2585,7 @@ class RecallMapBuilder:
     # -- cache ---------------------------------------------------------
 
     def _remember(
-        self, key: str, revision: int | None, groups: list[_Group]
+        self, key: str, revision: int | None, cyrillic: bool, groups: list[_Group]
     ) -> None:
         if not key or revision is None:
             return
@@ -2559,7 +2599,9 @@ class RecallMapBuilder:
             )
             for group in groups
         )
-        self._put_cache_entry(key, _CachedStructure(revision=revision, templates=templates))
+        self._put_cache_entry(
+            key, _CachedStructure(revision=revision, cyrillic=cyrillic, templates=templates)
+        )
 
     def _put_cache_entry(self, key: str, entry: _CachedStructure | int) -> None:
         self._cache.pop(key, None)
