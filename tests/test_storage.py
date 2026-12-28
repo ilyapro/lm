@@ -64,6 +64,40 @@ def test_node_contents_read_current_sources_without_unrelated_fields(tmp_path: P
             store.get_node_contents([decayed.id])
 
 
+def test_recent_traces_page_across_scopes_skips_older_history(tmp_path: Path) -> None:
+    with MemoryStore(tmp_path / "memory.sqlite3") as store:
+        for index, name in enumerate("abcyzx"):
+            store.create_node(
+                node_id=name, level="trace", content=f"Reading {name}",
+                context={"scope": ("global", "project:harbor")[index % 2]},
+                timestamp=f"2026-01-0{2 - index // 3}T00:00:00Z",
+            )
+
+        def page_steps() -> int:
+            steps = 0
+
+            def progress() -> int:
+                nonlocal steps
+                steps += 1
+                return 0
+
+            store.connection.set_progress_handler(progress, 1)
+            try:
+                page = store.list_nodes(level="trace", offset=1, limit=3)
+            finally:
+                store.connection.set_progress_handler(None, 0)
+            assert [node.id for node in page] == ["b", "a", "z"]
+            return steps
+
+        small = page_steps()
+        with store.transaction():
+            for i in range(300):
+                store.create_node(
+                    level="trace", content=f"Archive {i}", timestamp="2025-01-01T00:00:00Z",
+                )
+        assert page_steps() < 2 * small
+
+
 def test_list_nodes_filters_source_citations_with_scope_level_and_pagination(tmp_path: Path) -> None:
     with MemoryStore(tmp_path / "memory.sqlite3") as store:
         source = store.append_trace("Harbor inspection evidence.")
