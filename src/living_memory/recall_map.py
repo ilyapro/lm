@@ -1404,6 +1404,7 @@ class RecallMapBuilder:
         #: build, so one read answers all of them.
         self._fts_total: int | None = None
         self._term_df: dict[str, int] = {}
+        self._content_terms: dict[str, list[str] | None] = {}
         self._df_available = True
 
     # -- public API ----------------------------------------------------
@@ -1688,11 +1689,13 @@ class RecallMapBuilder:
         # labels. A path names a directory, so it always needs its own vocabulary.
         terms: list[str] = []
         for group in groups:
-            terms.extend(_terms(group.label))
+            if group.label:
+                terms.extend(_terms(group.label))
             if group.stage in (STAGE_PATH, STAGE_EMBEDDING):
                 group.candidates = self._bucket_term_candidates(group.members)
                 terms.extend(group.candidates)
         self._document_frequencies(terms)
+        del terms
 
         rescue = [group for group in structural if not self._deliverable(group.label)]
         self._prewarm_bucket_terms(rescue)
@@ -1702,12 +1705,20 @@ class RecallMapBuilder:
             group.label = group.ask_hint = self._ctfidf_label(group)
         return self._disambiguate(groups)
 
-    @staticmethod
-    def _topic_groups(pool: list[_Member]) -> tuple[list[_Group], list[_Group], list[_Member]]:
+    def _topic_groups(
+        self, pool: list[_Member]
+    ) -> tuple[list[_Group], list[_Group], list[_Member]]:
         structural: dict[tuple[str, ...], list[_Member]] = {}
         paths: dict[tuple[str, ...], list[_Member]] = {}
         rest: list[_Member] = []
+        # Only repeated texts can share tokens across members. Keep their
+        # extraction lazy, and release unique texts' tokens after counting.
+        seen: set[str] = set()
         for member in pool:
+            text = member.node.content
+            if text in seen:
+                self._content_terms[text] = None
+            seen.add(text)
             if member.topic[0] == STAGE_STRUCTURAL:
                 structural.setdefault(member.topic, []).append(member)
             elif member.topic[0] == STAGE_PATH:
@@ -1778,6 +1789,7 @@ class RecallMapBuilder:
             if hint_followed_label:
                 group.ask_hint = _followed_hint(group.stage, resolved, group.ask_hint)
             group.label = resolved
+            group.candidates = group.ranked = None
         return groups
 
     def _unique_label(self, group: _Group, label: str, seen: set[str]) -> str:
@@ -2020,23 +2032,26 @@ class RecallMapBuilder:
         unit = _normalize_vector(mean)
         return EncodedVector(unit, first.encoder_id) if unit is not None else None
 
-    @staticmethod
-    def _bucket_term_candidates(bucket: list[_Member]) -> dict[str, int]:
+    def _bucket_term_candidates(self, bucket: list[_Member]) -> dict[str, int]:
         counted: Counter[str] = Counter()
         for member in bucket:
-            counted.update(_terms(member.node.content))
+            text = member.node.content
+            terms = self._content_terms.get(text)
+            if terms is None:
+                terms = _terms(text)
+                if text in self._content_terms:
+                    self._content_terms[text] = terms
+            counted.update(terms)
         ordered = sorted(counted, key=lambda term: (-counted[term], term))
         return {term: counted[term] for term in ordered[:CTFIDF_TERM_BUDGET]}
 
     def _prewarm_bucket_terms(self, groups: list[_Group]) -> None:
-        if not self._df_available:
-            return
         terms: list[str] = []
         for group in groups:
             if group.candidates is None:
                 group.candidates = self._bucket_term_candidates(group.members)
                 terms.extend(group.candidates)
-        if terms:
+        if terms and self._df_available:
             self._document_frequencies(terms)
 
     def _ctfidf_label(self, group: _Group) -> str:
@@ -2066,8 +2081,7 @@ class RecallMapBuilder:
 
         # A suffix can itself collide with a later, initially unique label.
         if group.candidates is None:
-            group.candidates = self._bucket_term_candidates(group.members)
-            self._document_frequencies(list(group.candidates))
+            self._prewarm_bucket_terms([group])
         counts = group.candidates
         if not counts:
             return []
@@ -2142,6 +2156,7 @@ class RecallMapBuilder:
 
         self._fts_total = None
         self._term_df = {}
+        self._content_terms = {}
         self._df_available = True
 
     def _document_count(self) -> int:
