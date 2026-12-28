@@ -1970,11 +1970,17 @@ def test_withheld_and_dropped_clusters_are_journaled_by_name_and_count(
 
 def test_filter_names_follow_the_delivery_boundary_on_repeated_builds(store, monkeypatch):
     nodes = _rich_gist_pool(store)
-    for topic in ("journal evidence topic alpha", "journal evidence topics beta",
-                  "zebra project", "zebra project"):
-        nodes.append(make_node(store, f"note {len(nodes)}", topic=topic))
+    for topic in (
+        "journal evidence topic alpha",
+        "journal evidence topics beta",
+        "zebra project",
+        "zebra project",
+    ):
+        nodes.append(make_node(store, f"{topic} {len(nodes)}", topic=topic))
     builder = RecallMapBuilder(store, max_clusters=2)
-    monkeypatch.setattr(builder, "_deliverable", lambda label: not label.startswith(("journal", "zebra")))
+    monkeypatch.setattr(
+        builder, "_deliverable", lambda label: not label.startswith(("journal", "zebra"))
+    )
 
     # The space at the cut disappears, reversing the raw labels' sort order.
     withheld = [
