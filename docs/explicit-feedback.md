@@ -115,20 +115,22 @@ probes share one cap before id/time filtering; events sort by
 with inclusive window boundaries. Duplicate results use their first position.
 Closed events remain eligible; the credit ledger decides once-only credit.
 
-After selecting a ranked delivery, `apply_explicit_marks` compares its
-`delivery.content_sha256` with the current `nodes.content_fingerprint` in the
-transaction that records the audit and applies feedback. For a snippet this
-checks the complete source, even if only text outside the excerpt changed.
-`delivered_sha256` identifies the displayed body and cannot substitute for the
-source digest. Missing or unusable source evidence leaves delivery eligibility
-unchanged. A mismatch keeps the original event and rank without trying older
-events. The rejected mark cannot claim credit, reinforce a query edge, create
-a negative or cancel one. A later delivery of the new text is independently
-eligible.
+After selecting a ranked delivery, `apply_explicit_marks` checks the result's
+`scope` and `delivery.content_sha256` against `nodes.scope` and
+`nodes.content_fingerprint` in the transaction that records the audit and
+applies feedback. The event scope still owns the query and its weights.
+Neither it nor the caller's scope substitutes for the node's scope. Each
+known field counts independently. For a snippet the digest covers the complete
+source, even text outside the excerpt. `delivered_sha256` identifies the
+displayed body and cannot substitute for the source digest.
+
+A mismatch keeps the original event and rank without trying older events.
+The rejected mark cannot claim credit, reinforce a query edge, create a
+negative or cancel one. A fresh delivery is independently eligible.
 
 Lookup credit compares the actual response with the selected source and
-checks the response against current content in each numeric transaction
-and again when writing anchor edges. Request audit includes misses and
+checks the returned scope and text against the current node in each numeric
+transaction and again when writing anchor edges. Request audit includes misses and
 survives skipped credit. Implicit learning and new attestations exclude
 mismatched occurrences before building the event's IDF index. This preserves
 the original ranks of eligible results and leaves closure and provenance
@@ -160,6 +162,7 @@ A dropped mark gets one reason, checked in this order:
 | `no_transport` | the call has no transport identity, so there is no session to join |
 | `not_delivered` | no eligible caller event in the window delivered it (missing/conflicting identity, foreign scope, unknown id, too old) |
 | `content_changed` | the selected result and the current node have different source fingerprints |
+| `scope_changed` | the result records a different node scope from the current one |
 | `unconfirmed` | feedback preparation, verification or audit could not be confirmed |
 
 ## Audit table `recall_feedback_marks`

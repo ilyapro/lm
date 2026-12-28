@@ -158,7 +158,7 @@ SQLite transaction, using the shared feedback preparation. Existing anchors need
 no encoding. Application rereads the event, ledger, source nodes and consuming
 trace under the transaction, using the event's current scope and server-side
 grounding. Grading skips missing or decayed nodes and results whose recorded
-source digest differs from the current content. The remaining results share
+node scope or source digest differs from the current node. The remaining results share
 the IDF index and retain their original ranks. Existing closure retains
 its first `feedback_trace_id`. Optional anchor preparation or write failure does
 not cancel otherwise valid numeric credit.
