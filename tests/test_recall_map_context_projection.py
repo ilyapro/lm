@@ -186,6 +186,17 @@ def test_ambiguous_provenance_and_context_keys_match_full_node_on_both_paths(
         store.close()
 
 
+def test_only_repeated_requested_names_require_the_full_object() -> None:
+    with MemoryStore(":memory:") as store:
+        sql = storage_module._json_object_projection_sql("context", RECALL_MAP_CONTEXT_KEYS)
+        raw = r'{"kind":true,"nested":{"kind":false},"unused":1,"unused":"' + "x" * 32768 + '"}'
+        fields, = store.connection.execute(
+            f"SELECT {sql} FROM (SELECT ? AS context)", (raw,),
+        ).fetchone()
+        assert len(fields) < 128
+        assert storage_module._decode_projected_json_object(fields, RECALL_MAP_CONTEXT_KEYS) == {"kind": True}
+
+
 def test_unicode_escaping_value_types_and_legacy_json_compatibility(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

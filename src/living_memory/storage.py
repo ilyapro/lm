@@ -1634,15 +1634,16 @@ def _json_object_projection_sql(
         projected = f"NULLIF(json_extract({column}, {paths}), '{empty_array}')"
     # SQLite paths take the first match and can alias a key at NUL. Count
     # only requested decoded names and let json.loads resolve ambiguous rows.
-    # GLOB checks for the escape without computing its character offset.
-    nul = rf"{column} GLOB '*\u0000*'" if has_nul is None else int(has_nul)
+    nul = rf"instr({column}, '\u0000')" if has_nul is None else int(has_nul)
+    # Where available, reuse the parse from json_valid for json_each.
+    source = f"jsonb({column})" if sqlite3.sqlite_version_info >= (3, 45) else column
     return (
         f"CASE WHEN {column} IS NULL OR {column} = '' OR {column} = '{{}}' THEN NULL"
         f" WHEN typeof({column}) = 'text' THEN CASE"
         f" WHEN {nul} OR NOT json_valid({column}) THEN 'R' || {column}"
         " ELSE (SELECT CASE WHEN count(*) = 0 THEN NULL"
         f" WHEN count(*) > count(DISTINCT key) THEN 'R' || {column}"
-        f" ELSE {projected} END FROM json_each({column}) WHERE key IN ({names})) END"
+        f" ELSE {projected} END FROM json_each({source}) WHERE key IN ({names})) END"
         f" WHEN typeof({column}) = 'blob' THEN {column}"
         " ELSE NULL END"
     )
