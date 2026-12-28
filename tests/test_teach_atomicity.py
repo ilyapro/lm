@@ -166,7 +166,8 @@ def test_teach_guard_preserves_explicit_presence_without_loading_body(mcp, monke
     result = mcp.tools["memory_teach"](1, CORRECTION, context=CONTEXT, **arguments)
     assert guard_reads == ([] if marks is None else [[1]])
     assert ("feedback_marks" in result) == (marks is not None)
-    assert {"prepare_teach", "memory_teach"} <= set(body_readers)
+    assert "prepare_teach" not in body_readers
+    assert body_readers.count("memory_teach") == 1
     assert result["original"]["id"] == original.id
     assert store.get_node(original.id).decayed == decayed
     assert store.get_node(result["corrective_trace"]["id"]).content == CORRECTION

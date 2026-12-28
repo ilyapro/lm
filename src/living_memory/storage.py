@@ -3850,18 +3850,16 @@ class MemoryStore:
         provenance: Mapping[str, Any] | None = None,
         level: NodeLevel | None = None,  # moves the node, same id and history, to a level
         _existing: Node | None = None,
+        _correction: dict[str, str] | None = None,
     ) -> Node:
         """Update changed facts atomically, using the vector roles of create_node.
 
-        ``_existing`` is a stats-only fast path for a caller that already read
-        this node inside the current transaction: the update reuses that
-        snapshot instead of selecting the row again. Any content or JSON change
-        needs the raw row for byte-exact merging, and outside a transaction the
-        snapshot is ignored because a competing writer may have committed.
+        Stats and a correction append can use the caller's current transaction
+        snapshot. Replacing content or JSON needs the raw row for byte comparison.
         """
 
         if _existing is not None and (
-            stats is None
+            (stats is None and _correction is None)
             or content is not None
             or context is not None
             or embedding is not None
@@ -3870,7 +3868,7 @@ class MemoryStore:
             or provenance is not None
             or level is not None
         ):
-            raise ValueError("_existing is only valid for a stats-only update")
+            raise ValueError("_existing requires a stats-only update or a correction append")
         row = None
         if _existing is not None and self._conn.in_transaction:
             if _existing.id != node_id:
@@ -3890,9 +3888,6 @@ class MemoryStore:
         stats_data = existing.stats
         if stats:
             stats_data.update(stats)
-        provenance_data = dict(existing.provenance if provenance is None else provenance)
-        source_traces = _as_list(provenance_data.pop("source_traces", existing.source_traces))
-        corrections = _as_list(provenance_data.pop("corrections", existing.corrections))
         new_content = existing.content if content is None else content
         content_changed = new_content != existing.content
         content_vector = None if embedding is None else copy_vector(embedding)
@@ -3924,24 +3919,27 @@ class MemoryStore:
         json_values = {}
         if context is not None or context_data != existing.context:
             json_values["context"] = context_data
-        if vector is not None:
-            _record_embedding_space(provenance_data, vector)
-        elif not content_changed and "embedding_space" in existing.provenance:
-            provenance_data["embedding_space"] = existing.provenance["embedding_space"]
-        else:
-            provenance_data.pop("embedding_space", None)
         if provenance is not None or vector is not None or (content_changed and "embedding_space" in existing.provenance):
+            provenance_data = dict(existing.provenance if provenance is None else provenance)
+            source_traces = _as_list(provenance_data.pop("source_traces", existing.source_traces))
+            corrections = _as_list(provenance_data.pop("corrections", existing.corrections))
+            if vector is not None:
+                _record_embedding_space(provenance_data, vector)
+            elif not content_changed and "embedding_space" in existing.provenance:
+                provenance_data["embedding_space"] = existing.provenance["embedding_space"]
+            else:
+                provenance_data.pop("embedding_space", None)
             json_values["provenance"] = provenance_data
             if provenance is not None and "source_traces" in provenance:
                 json_values["source_traces"] = source_traces
             if provenance is not None and "corrections" in provenance:
                 json_values["corrections"] = corrections
+        if _correction is not None:
+            json_values["corrections"] = [*existing.corrections, _correction]
         if vector is not None and self._node_embedding_column_present():
             json_values["embedding"] = vector
         for key, value in json_values.items():
             encoded = _json_dumps(value)
-            # A stats-only snapshot has no raw row to compare bytes with; the
-            # decoded context differs, so its canonical encoding is written.
             if row is None or encoded != row[key]:
                 values[key] = encoded
         values["updated_at"] = _utc_now()
@@ -3998,18 +3996,20 @@ class MemoryStore:
         new: str,
         by: str,
         stats: Mapping[str, Any] | None = None,
+        _existing: Node | None = None,
     ) -> Node:
-        """Append correction metadata and apply accompanying stats in one update."""
+        """Append to current history, optionally using the teaching transaction's read."""
 
-        existing = self.get_node(node_id)
-        if existing is None:
-            raise KeyError(node_id)
-        corrections = list(existing.corrections)
-        corrections.append({"timestamp": _utc_now(), "old": old, "new": new, "by": by})
-        provenance = dict(existing.provenance)
-        provenance["corrections"] = corrections
-        provenance["source_traces"] = existing.source_traces
-        return self.update_node(node_id, provenance=provenance, stats=stats)
+        if not self._conn.in_transaction:
+            _existing = None
+        with self.transaction():
+            original = _existing or self.get_node(node_id)
+            if original is None:
+                raise KeyError(node_id)
+            return self.update_node(
+                node_id, stats=stats, _existing=original,
+                _correction={"timestamp": _utc_now(), "old": old, "new": new, "by": by},
+            )
 
     def soft_delete_node(self, node_id: str, reason: str | None = None) -> Node:
         with self.transaction():

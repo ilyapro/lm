@@ -664,7 +664,7 @@ def prepare_teach(
     """
 
     with guard():
-        original = store.get_node(trace_id)
+        original = store.get_node_feedback_stats(trace_id)
         if original is None:
             raise KeyError(trace_id)
         content = _correction_text(correction)
@@ -894,6 +894,7 @@ def memory_teach(
 
                 corrected_original = store.add_correction(
                     original.id,
+                    _existing=original,
                     old=original.content,
                     new=correction_text,
                     by=teacher,
