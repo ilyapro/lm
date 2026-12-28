@@ -5407,6 +5407,10 @@ class MemoryStore:
         failed projection rolls back consumption too. Network delivery remains
         outside that transaction.
 
+        Ordered body receipts from the selection are optional. If their
+        insertion fails, roll back that insert and save the bare selection.
+        Map attribution uses the exact results encoded by the successful insert.
+
         By default return the full SQLite-derived event. ``event_id_only``
         returns the writer's identity without reading and decoding the event
         again; serialization and history recording are unchanged. Both modes
@@ -5475,8 +5479,14 @@ class MemoryStore:
             if not log_event:
                 event: RecallEvent | str | None = None
             else:
+                header = (
+                    event_id, query, scope, requested_scope or scope,
+                    _json_dumps(list(resolved_scopes or (scope,))), _json_dumps(ambient),
+                    None if depth is None else str(depth), int(max_results),
+                )
+
                 def insert(summaries: list[dict[str, Any]]) -> str:
-                    encoded_results = _json_dumps(summaries)
+                    encoded = _json_dumps(summaries)
                     self._conn.execute(
                         """
                         INSERT INTO recall_events (
@@ -5488,26 +5498,10 @@ class MemoryStore:
                         )
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, ?, ?)
                         """,
-                        (
-                            event_id,
-                            query,
-                            scope,
-                            requested_scope or scope,
-                            _json_dumps(list(resolved_scopes or (scope,))),
-                            _json_dumps(ambient),
-                            None if depth is None else str(depth),
-                            int(max_results),
-                            encoded_results,
-                            agent,
-                            task,
-                            session_id,
-                            transport_session_id,
-                            now,
-                            encoded_recall_map,
-                            task_pattern,
-                        ),
+                        (*header, encoded, agent, task, session_id, transport_session_id,
+                         now, encoded_recall_map, task_pattern),
                     )
-                    return encoded_results
+                    return encoded
 
                 result_ids = _recall_result_node_ids(normalized_results)
                 if selection is not None and selection.receipts:
@@ -5519,6 +5513,8 @@ class MemoryStore:
                         with self.transaction():
                             encoded_results = insert(delivered)
                     except Exception:
+                        if not self._conn.in_transaction:
+                            raise  # SQLite rolled back the required access write too.
                         logging.getLogger(__name__).warning(
                             "could not record recall delivery for event %s", event_id, exc_info=True,
                         )

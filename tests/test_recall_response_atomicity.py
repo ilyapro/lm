@@ -244,6 +244,18 @@ def test_optional_receipt_failure_keeps_formed_answer_eligible(runtime):
     assert claim["recall_event_id"] == first["recall_event_id"]
 
 
+def test_receipt_cannot_restart_a_rolled_back_consumption(runtime):
+    store, _, _, call = runtime
+    before = snapshot(store)
+    store.connection.execute("""CREATE TEMP TRIGGER lose_transaction
+        BEFORE INSERT ON recall_events WHEN json_type(NEW.results, '$[0].delivery') IS NOT NULL
+        BEGIN SELECT RAISE(ROLLBACK, 'transaction lost'); END""")
+    with pytest.raises((sqlite3.DatabaseError, ToolError)):
+        call()
+    assert not store.connection.in_transaction
+    assert snapshot(store) == before
+
+
 def test_optional_maintenance_failure_preserves_success(runtime, monkeypatch):
     store, node, correction, call = runtime
 

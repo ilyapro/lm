@@ -333,8 +333,11 @@ def recall_delivery_records(
     for entry in shaped:
         node = entry.get("node", entry)
         node_id = node["id"]
-        body = RecallBody(entry["delivery"], node.get("content", ""))
-        records[node_id] = body.receipt(sources[node_id], digest)
+        kind = entry["delivery"]
+        if kind in (DELIVERY_FULL, DELIVERY_SNIPPET):
+            records[node_id] = RecallBody(kind, node["content"]).receipt(sources[node_id], digest)
+        else:
+            records[node_id] = {"kind": kind}
     return records
 
 

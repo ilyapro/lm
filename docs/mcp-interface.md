@@ -569,8 +569,8 @@ but context or provenance was compacted.
 
 Session dedup is keyed by the transport-derived `transport_session_id` and
 reads shaped-content evidence from the 200 most recent recall events before
-retrieval. Each selected result retains its ranking/access/feedback history;
-after constructing the final response, the handler adds a `delivery` record
+retrieval. Each selected result retains its ranking/access/feedback history.
+The handler uses the chosen response bodies to prepare a `delivery` record
 with `kind` and, for full/snippet bodies, `content_sha256` (source text) and
 `delivered_sha256` (response text). Stubs need only their kind; a dropped result
 records `kind: "omitted"`. Both response views use the same evidence. Only `full` and `snippet` records prove content delivery:
@@ -593,12 +593,11 @@ id, session dedup is skipped; within-response dedup and snippeting still apply.
 The experimental fingerprint repeat control reads the same content records
 within its own bounded window and remains disabled by default.
 
-Recording response content is an optional atomic event update after response
-construction. Read or write failure logs a warning and permits re-delivery,
-without cancelling the recall or its selection/access/feedback history. These
-records describe formed responses, not transport acknowledgments: a failed
-connection can lose a response after its record was saved. Exact-id lookup
-remains the full-content access path; there is no network exactly-once promise.
+The event insert includes the optional receipts. If receipt preparation or
+storage fails, the server logs a warning and saves the selection without
+receipts, permitting re-delivery. Required response or transaction failure
+rolls back the event and access together. A connection can lose a response
+after commit. Exact-id lookup remains the full-content access path.
 
 Env knobs — every diet lever has its own rollback valve:
 

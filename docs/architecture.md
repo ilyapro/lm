@@ -98,9 +98,10 @@ without changing the other surface.
    compacted metadata for diagnostic consumers. Both views point to
    `memory_lookup(node_id=...)` for complete content and current validity;
    `context_key` retrieves one original context field and lookup's
-   `view="full"` restores the complete stored node. After shaping, an optional
-   atomic event update records each selected result's delivery class and, for
-   full/snippet bodies, source/body hashes. Selection IDs and scores retain their access and
+   `view="full"` restores the complete stored node. Both views render the
+   same ordered bodies used to prepare optional delivery classes and source/body
+   hashes for the event insert. Only full and snippet bodies carry hashes.
+   Selection IDs and scores retain their access and
    feedback roles. Missing delivery evidence permits re-delivery, including
    for legacy events. Without a transport session id, session dedup is skipped.
    Optional map, delivery-receipt and passage-maintenance failures do not undo
