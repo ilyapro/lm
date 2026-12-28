@@ -92,20 +92,21 @@ def test_actual_consumers_preserve_payload_without_full_closure_readback(
         decoded.append(original_decode(row))
         return decoded[-1]
 
-    def close(*args, **kwargs):
+    def close(event_id, trace_id, **kwargs):
         assert decoded and all(read == event for read in decoded)
+        closure_calls.append((event_id, trace_id, kwargs))
         with monkeypatch.context() as observe:
-            returned = closure_rows(store, observe)
-            result = original_close(*args, **kwargs)
-        assert returned == [(["feedback_trace_id"], (result,))]
-        closure_calls.append((args, kwargs, result))
+            rows = closure_rows(store, observe)
+            result = original_close(event_id, trace_id, **kwargs)
+        assert rows == [(["feedback_trace_id"], (trace_id,))]
+        assert result == trace_id
         return result
 
     with monkeypatch.context() as observe:
         observe.setattr(store, "mark_recall_event_feedback", close)
         observe.setattr(storage, "_recall_event_from_row", decode)
         trace_id, result = consume(mcp, route, source, event)
-    assert closure_calls == [((event.id, trace_id), {"trace_id_only": True}, trace_id)]
+    assert closure_calls == [(event.id, trace_id, {"trace_id_only": True})]
     closed = store.get_recall_event(event.id)
     assert closed.feedback_applied_at
     assert closed == replace(event, feedback_applied=True, feedback_trace_id=trace_id,
