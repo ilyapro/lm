@@ -376,3 +376,86 @@ def test_one_bound_across_interleaved_pattern_ranges(sample):
     rows = store.recall_work_followups(work, since=SINCE, medoid_ids=[], limit=6)
     assert [row["event_id"] for row in rows] == [row.id for row in reversed(events)]
     assert store.recall_work_followups(work, since=SINCE, medoid_ids=[], limit=5) is None
+
+
+def test_work_range_excludes_unrelated_and_expired_events(sample):
+    store, clock, work = sample
+    offers(store, clock)
+    conn = store.connection
+
+    def read():
+        steps = 0
+
+        def count():
+            nonlocal steps
+            steps += 1
+
+        conn.set_progress_handler(count, 1)
+        try:
+            verdict = RecallMapBuilder(store)._read_curtailment(work)
+            history = store.recent_recall_map_history(work=work, limit=3)
+        finally:
+            conn.set_progress_handler(None, 0)
+        assert verdict.offers == len(history) == 3
+        return steps
+
+    baseline = read()
+    with store.transaction():
+        conn.executemany(
+            "INSERT INTO recall_events(id, scope, query, task, created_at) VALUES (?, ?, '', ?, ?)",
+            ((str(i), SCOPE, f"foreign-{i}", clock[0]) for i in range(3000)),
+        )
+        conn.executemany(
+            "INSERT INTO recall_events(id, scope, query, task, created_at, recall_map) "
+            "VALUES (?, ?, '', 'repair', '2025-12-31T23:59:59Z', '{}')",
+            ((f"old-{i}", SCOPE) for i in range(3000)),
+        )
+    # Keep the map read bounded too, so both reads have unchanged windows.
+    assert read() < 2 * baseline
+    conn.execute("ANALYZE")
+    assert read() < 2 * baseline
+
+
+def test_long_work_keys_require_exact_equality_before_limit(sample):
+    store, _, _ = sample
+    label = "雪" * 50 + "\0a" + "尾" * 500
+    other = label.replace("a", "b")
+    work = RecallWork.resolve(SCOPE, task=label)
+    payload = {"clusters": []}
+    first = event(store, context={"task": label}, recall_map=payload)
+    second = event(store, context={"task": other, "task_pattern": label}, recall_map=payload)
+    event(store, context={"task": other}, recall_map=payload)
+    event(store, context={"task": label, "task_pattern": other}, recall_map=payload)
+    options = dict(since=SINCE, medoid_ids=[], limit=2)
+    rows = store.recall_work_followups(work, **options)
+    assert rows == full_followups(store, work, **options)
+    assert [row["event_id"] for row in rows] == [second.id, first.id]
+    assert [row["id"] for row in store.recent_recall_map_history(work=work, limit=1)] == [second.id]
+
+
+def test_empty_labels_distinguish_work_transport_and_diagnostics(sample):
+    store, _, work = sample
+
+    def put(pattern, task):
+        return event(store, context={"task": task, "task_pattern": pattern,
+                                     "transport_session_id": "repair"},
+                     recall_map={"clusters": []}).id
+
+    legacy = put(None, "repair")
+    empty = put("", "repair")
+    named = put("repair", "other")
+    anonymous = put(None, None)
+    blanks = put("", "")
+
+    def history(**filters):
+        return [r["id"] for r in store.recent_recall_map_history(scope=SCOPE, **filters)]
+
+    assert history(work=work) == [named, empty, legacy]
+    transport = RecallWork.resolve(SCOPE, task_pattern="", task="", transport_session_id="repair")
+    assert history(work=transport) == [blanks, anonymous]
+    assert history(work=RecallWork(SCOPE, "work", "")) == [blanks, empty]
+    assert history(task_pattern="repair") == [anonymous, named]
+    assert history(task_pattern="repair", task="repair") == [named, legacy]
+    assert history(task_pattern="", task="repair") == [blanks, empty, legacy]
+    assert history(task="repair") == [empty, legacy]
+    assert history(work=work, transport_session_id="other") == []

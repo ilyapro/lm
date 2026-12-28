@@ -89,6 +89,9 @@ def test_recall_events_index_consolidation_migration_and_plans(tmp_path: Path) -
         store.connection.executescript(
             """
             ALTER TABLE recall_events ADD COLUMN fingerprint TEXT;
+            DROP INDEX idx_recall_events_scope_work_created;
+            CREATE INDEX idx_recall_events_scope_pattern_created
+                ON recall_events(scope, task_pattern, created_at DESC);
             CREATE INDEX idx_recall_events_fingerprint_created
                 ON recall_events(fingerprint, created_at DESC);
             CREATE INDEX idx_recall_events_session_pending_created
