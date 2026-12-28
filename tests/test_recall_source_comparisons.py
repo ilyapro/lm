@@ -9,11 +9,12 @@ import sys
 from fastmcp import Client
 import pytest
 
-from living_memory.delivery import DeliveryHistory, recall_delivery_records, shape_recall_results
+from living_memory.delivery import DeliveryHistory, recall_delivery_records, select_recall_bodies, shape_recall_results
 from living_memory.models import Node, content_identity
 from living_memory.retrieval import MemoryRecallService, RecallResult
 from living_memory.score_gate import QueryRelevance
 from living_memory.server import _select_distinct_results, create_mcp_server
+from test_lookup import FakeMCP
 
 
 def row(node_id, content="Shared fact.", **kwargs):
@@ -273,6 +274,55 @@ def test_native_recall_preserves_selection_history_and_feedback(
 
     try:
         asyncio.run(scenario())
+    finally:
+        mcp.auto_consolidation.close()
+        store.close()
+
+
+def test_rejected_group_leader_cannot_bear_a_selected_session_repeat():
+    rows = [replace(row(str(i), text), lexical_score=float(i != 3)) for i, text in enumerate("AAABBB")]
+    repeat = rows[-1]
+    records = recall_delivery_records([repeat], shape([repeat]))
+    history = DeliveryHistory([{"node_id": repeat.node_id, "delivery": records[repeat.node_id]}])
+    twins = {}
+    selected, residual = _select_distinct_results(
+        rows[:3], rows[3:], 3, history, relevance=QueryRelevance(rows, threshold=0.35), twins=twins,
+    )
+    assert selected == [rows[0], rows[4], repeat]
+    assert residual == rows[1:4]
+    bodies, _ = select_recall_bodies(
+        selected, twins=twins, delivery_history=history, session_dedup=True,
+        snippet_ladder=None, snippet_max_chars=1000, query=None,
+    )
+    assert bodies[-1].duplicate_of == rows[4].node_id
+
+
+@pytest.mark.parametrize("view", ["knowledge", "full"])
+@pytest.mark.parametrize("count", [2, 3])
+def test_native_recall_compares_each_consumed_source_once_per_snapshot(monkeypatch, view, count):
+    for key, value in {"LIVING_MEMORY_EMBEDDING_BACKEND": "hash", "LM_RECALL_MIN_SCORE": "off",
+                       "LM_AUTO_CONSOLIDATE_POLICY": "off", "LM_DECAY_SWEEP_INTERVAL_SEC": "0"}.items():
+        monkeypatch.setenv(key, value)
+    mcp = create_mcp_server(":memory:", mcp_factory=FakeMCP)
+    store = mcp.memory_store
+    rank = MemoryRecallService.rank_candidates
+
+    def ranked(service, *args, **kwargs):
+        return sorted(rank(service, *args, **kwargs), key=lambda r: r.node_id)
+
+    monkeypatch.setattr(MemoryRecallService, "rank_candidates", ranked)
+    try:
+        for i, level in enumerate(("trace", "concept", "schema")[:count]):
+            store.create_node(node_id=str(i), level=level, content="Cobalt routing requires approval.")
+        for changed in (False, True):
+            if changed:
+                store.update_node("1", context={"task": "independent"})
+            with identity_work() as work:
+                response = mcp.tools["memory_recall"](query="cobalt routing", depth=0, max_results=2, view=view)
+            assert work["ids"] == (["0", "1"] if changed or count == 2 else ["0", "1", "2"])
+            assert [r["delivery"] for r in response["results"]] == [
+                "full", "full" if changed else "twin_duplicate",
+            ]
     finally:
         mcp.auto_consolidation.close()
         store.close()
