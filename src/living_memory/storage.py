@@ -1103,18 +1103,6 @@ _RECALL_EXPLICIT_CREDIT_SCHEMA_SQL = f"""
         ON {RECALL_EXPLICIT_CREDIT_TABLE}(node_id, credited_at DESC);
 """
 
-#: Audit of every explicit ``used``/``irrelevant`` mark an agent passed,
-#: accepted or not. ``accepted = 1`` only for an id a recall event on the
-#: same transport session delivered (the newest such event within the
-#: lookup-credit window); a dropped mark keeps its ``reject_reason``
-#: (``not_delivered``, ``no_transport``, ``empty``, ``duplicate``,
-#: ``conflict``) and ``recall_event_id = ''``. ``source_id`` is the trace id
-#: for memory_remember/memory_teach and the new recall event id for
-#: memory_recall; ``rank`` is the 0-based rank in the delivering event.
-#: Recording happens under ``LM_EXPLICIT_FEEDBACK_POLICY`` ``audit`` and
-#: ``credit``; ``off`` writes nothing. Additive, created on every open, no
-#: foreign keys, no SCHEMA_VERSION bump — the ledger's rules. The one index
-#: supports inspection of accepted and dropped marks by recall event.
 #: Whole-content vectors the consolidation pass clusters traces by. Multi-window
 #: nodes store per-window vectors in ``node_chunk_embeddings`` whose whole-text
 #: vector is not any single chunk, so this table caches whole-content vectors
@@ -1204,6 +1192,9 @@ def _redundant_consolidation_chunk_exists_sql(alias: str = "ce") -> str:
         )
     """
 
+#: Explicit feedback audit. A resolved delivery retains its event and
+#: rank even when the version check rejects the mark. Only accepted marks
+#: can affect learning.
 _RECALL_FEEDBACK_MARKS_SCHEMA_SQL = f"""
     CREATE TABLE IF NOT EXISTS {RECALL_FEEDBACK_MARKS_TABLE} (
         id INTEGER PRIMARY KEY,
@@ -5942,6 +5933,17 @@ class MemoryStore:
                 for row in self.current_map_reads(reads)
                 if row["event_id"] in eligible and _in_delivery_window(row, earliest, latest)
             }
+
+    def changed_node_contents(self, versions: Mapping[str, str]) -> set[str]:
+        """Return ids with a known source fingerprint different from the one supplied."""
+        if not versions:
+            return set()
+        return {row[0] for row in self._conn.execute(
+            """SELECT n.id FROM json_each(?) AS request
+               JOIN nodes AS n ON n.id = request.key
+               WHERE n.content_fingerprint != '' AND n.content_fingerprint != request.value""",
+            (_json_dumps(versions),),
+        )}
 
     def current_map_reads(self, reads: Mapping[str, str]) -> list[sqlite3.Row]:
         """Read only receipts whose scope and content version still match."""

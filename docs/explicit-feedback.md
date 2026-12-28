@@ -68,7 +68,7 @@ Under `LM_EXPLICIT_FEEDBACK_POLICY=off` the summary is
 
 ## Resolution
 
-Implemented in `feedback.resolve_explicit_marks`. A marked id is **accepted**
+A marked id is **accepted**
 only if an eligible `recall_events` row delivered it. The current transport's
 deliveries remain eligible regardless of context or scope. For a delivery on
 another transport, both calls must declare the same nonblank `session_id`
@@ -115,9 +115,20 @@ probes share one cap before id/time filtering; events sort by
 with inclusive window boundaries. Duplicate results use their first position.
 Closed events remain eligible; the credit ledger decides once-only credit.
 
+After selecting a ranked delivery, `apply_explicit_marks` compares its
+`delivery.content_sha256` with the current `nodes.content_fingerprint` in the
+transaction that records the audit and applies feedback. For a snippet this
+checks the complete source, even if only text outside the excerpt changed.
+`delivered_sha256` identifies the displayed body and cannot substitute for the
+source digest. Missing or unusable source evidence leaves delivery eligibility
+unchanged. A mismatch keeps the original event and rank without trying older
+events. The rejected mark cannot claim credit, reinforce a query edge, create
+a negative or cancel one. A later delivery of the new text is independently
+eligible. Lookup credit retains its separate read semantics.
+
 Each preparation, guarded revalidation and application reads current facts.
 Only matching result JSON and event/query/scope/claim facts reach preparation;
-application loads full events only for selected deliveries it needs. The selector
+application reads selected result objects and event headers. The selector
 reads candidate identity and membership in one read snapshot. It checks each
 candidate's time before reading its membership and stops once all
 requested ids have a proven delivery. Older unnecessary result bodies do not
@@ -139,6 +150,8 @@ A dropped mark gets one reason, checked in this order:
 | `conflict` | named in both `used` and `irrelevant` (every occurrence is dropped) |
 | `no_transport` | the call has no transport identity, so there is no session to join |
 | `not_delivered` | no eligible caller event in the window delivered it (missing/conflicting identity, foreign scope, unknown id, too old) |
+| `content_changed` | the selected result and the current node have different source fingerprints |
+| `unconfirmed` | feedback preparation, verification or audit could not be confirmed |
 
 ## Audit table `recall_feedback_marks`
 
@@ -149,7 +162,7 @@ keys, no `SCHEMA_VERSION` bump.
 | column | notes |
 |---|---|
 | `id` | INTEGER PRIMARY KEY |
-| `recall_event_id` | the delivering event; `''` when dropped |
+| `recall_event_id` | the delivering event, or `''` if unresolved |
 | `node_id` | as passed (stripped); `''` for an `empty` mark |
 | `mark` | `CHECK (mark IN ('used','irrelevant'))` |
 | `accepted` | 0/1 |
@@ -158,7 +171,7 @@ keys, no `SCHEMA_VERSION` bump.
 | `source_id` | the trace id for remember/teach, the *new* recall event id for recall |
 | `transport_session_id` | NULL without transport |
 | `agent` | `context.agent` / `ambient_context.agent` |
-| `rank` | 0-based result rank; NULL for a map read or dropped mark |
+| `rank` | 0-based result rank, NULL for a map read or unresolved mark |
 | `marked_at` | storage clock |
 
 Index `idx_recall_feedback_marks_event(recall_event_id, mark, accepted)`

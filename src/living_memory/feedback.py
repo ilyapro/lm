@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 import logging
 import math
 import os
+import re
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
@@ -94,6 +95,8 @@ EXPLICIT_MARK_REJECT_REASONS: tuple[str, ...] = (
     "conflict",
     "no_transport",
     "not_delivered",
+    "content_changed",
+    "unconfirmed",
 )
 
 # Blame multiplier for a delivered-but-ungrounded result under the
@@ -798,7 +801,7 @@ class ExplicitMark:
     accepted: bool
     reject_reason: str | None = None
     #: The delivering event header (newest eligible caller event within the window
-    #: naming the node); None for a dropped mark.
+    #: naming the node), retained when its source version has changed.
     event: RecallEventHeader | None = None
     #: 0-based position in the delivering event's results.
     rank: int | None = None
@@ -997,7 +1000,7 @@ def apply_explicit_marks(
 
     Order: resolve (unless ``resolved`` is passed — memory_recall resolves
     before recording its own event, so its marks can only name *earlier*
-    deliveries), audit every mark, then apply query-relative feedback.
+    deliveries), check source versions, audit every mark, then apply feedback.
     Under ``credit`` each accepted ``used`` mark claims
     basis ``explicit`` (``source_id`` ``mark:<audit row id>``) and, when new,
     is reinforced exactly as a grounded result at its delivered rank with
@@ -1021,7 +1024,6 @@ def apply_explicit_marks(
     outcome = ExplicitMarks(policy=policy)
     if policy == "off":
         return outcome
-    reads = {}
     try:
         marks = (
             resolved
@@ -1033,30 +1035,56 @@ def apply_explicit_marks(
         if not marks:
             return outcome
         reads = {m.node_id: m.map_lookup_id for m in marks if m.accepted and m.map_lookup_id}
-        with ExitStack() as guard:
-            if reads:
-                guard.enter_context(store.transaction())
-                current = {row["node_id"] for row in store.current_map_reads(reads)}
-                for mark in marks:
-                    if mark.accepted and mark.map_lookup_id and mark.node_id not in current:
-                        mark.accepted = False
-                        mark.reject_reason = "not_delivered"
-                        mark.event = None
-            _record_explicit_marks(store, outcome, via_tool, source_id, transport_session_id,
-                                   agent, preparation)
+        versions = {}
+        for mark in marks:
+            delivery = mark.result.get("delivery")
+            if not mark.accepted or not isinstance(delivery, Mapping):
+                continue
+            source = delivery.get("content_sha256")
+            if isinstance(source, str) and re.fullmatch(r"[0-9a-fA-F]{64}", source):
+                versions[mark.node_id] = source.lower()
+
+        # Recall resolved before its own event. Keep that selection, but bind
+        # validation, audit and all feedback effects to one writer snapshot.
+        with store.transaction(immediate=True):
+            try:
+                rejected = store.changed_node_contents(versions)
+                reason = "content_changed"
+            except Exception:
+                _LOG.warning("explicit source verification failed", exc_info=True)
+                rejected = set(versions)
+                reason = "unconfirmed"
+            current = {row["node_id"] for row in store.current_map_reads(reads)} if reads else set()
+            for mark in marks:
+                if not mark.accepted:
+                    continue
+                if mark.map_lookup_id and mark.node_id not in current:
+                    mark.accepted = False
+                    mark.reject_reason = "not_delivered"
+                    mark.event = None
+                elif mark.node_id in rejected:
+                    mark.accepted = False
+                    mark.reject_reason = reason
+            try:
+                _record_explicit_marks(store, outcome, via_tool, source_id, transport_session_id,
+                                       agent, preparation)
+            except Exception:
+                if reads:
+                    raise
+                # Preserve an ordinary audit that completed before acknowledgement
+                # failed. Never retry it or report acceptance without its row ids.
+                _LOG.warning("explicit feedback write failed for %s %s", via_tool, source_id, exc_info=True)
+        if outcome.mark_ids:
+            return outcome
     except Exception:
         _LOG.warning(
             "explicit feedback marks failed for %s %s", via_tool, source_id, exc_info=True
         )
-        # Ordinary audit ids survive later optional credit failures. Map
-        # validation and audit share a transaction whose exit must also succeed.
-        if reads or not outcome.mark_ids:
-            return ExplicitMarks(policy=policy, marks=[
-                replace(mark, accepted=False, event=None, rank=None,
-                        reject_reason=mark.reject_reason or "unconfirmed")
-                for mark in (outcome.marks or _explicit_mark_requests(used, irrelevant, transport_session_id))
-            ])
-    return outcome
+    return ExplicitMarks(policy=policy, marks=[
+        replace(mark, accepted=False, event=None, rank=None,
+                reject_reason=mark.reject_reason or "unconfirmed")
+        for mark in (outcome.marks or _explicit_mark_requests(used, irrelevant, transport_session_id))
+    ])
 
 
 def _record_explicit_marks(
