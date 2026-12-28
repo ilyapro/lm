@@ -7009,23 +7009,24 @@ class MemoryStore:
         """Discover lexical identities and ranks without materializing bodies."""
 
         if (
-            level is None
-            and pending_encoder is None
-            and isinstance(limit, int)
-            and 0 <= limit <= sys.maxsize
+            level is not None
+            or pending_encoder is not None
+            or not isinstance(limit, int)
+            or not 0 <= limit <= sys.maxsize
         ):
-            if limit == 0:
-                return []
-            fts_query = _fts_query(query)
-            if not fts_query:
-                return []
-            with self.read_snapshot():
-                winners = self._search_content_fast(fts_query, scope=scope, limit=limit)
-            if winners is not None:
-                return [(node_id, score) for _, node_id, score in winners]
-        return self._search_content_ids_sql(
-            query, level=level, scope=scope, limit=limit, pending_encoder=pending_encoder,
-        )
+            return self._search_content_ids_sql(
+                query, level=level, scope=scope, limit=limit, pending_encoder=pending_encoder,
+            )
+        if limit == 0:
+            return []
+        fts_query = _fts_query(query)
+        if not fts_query:
+            return []
+        with self.read_snapshot():
+            winners = self._search_content_fast(fts_query, scope=scope, limit=limit)
+            if winners is None:
+                return self._search_content_ids_sql(query, scope=scope, limit=limit)
+        return [(node_id, score) for _, node_id, score in winners]
 
     def _search_content_ids_sql(
         self, query: str, *, scope: str | None, limit: int,
