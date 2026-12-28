@@ -265,6 +265,41 @@ def test_ungraded_feedback_never_tokenizes(sources, monkeypatch, case):
     assert not store.pending_recall_events(scope=CONTEXT["scope"], context=CONTEXT)
 
 
+def test_only_new_query_identities_read_sources_after_failed_encoding(sources, monkeypatch):
+    mcp, nodes = sources
+    store = mcp.memory_store
+    first, other = nodes[0], nodes[3]
+    reads, batches = [], []
+    get_contents = store.get_node_contents
+
+    def deliver(node, scope):
+        return store.record_recall_event(
+            query="routing", scope=scope, requested_scope=CONTEXT["scope"],
+            ambient_context=CONTEXT, results=[{"node_id": node.id}],
+        )
+
+    def read(ids):
+        result = get_contents(ids)
+        reads.append((store.connection.in_transaction, set(result)))
+        return result
+
+    def encode(texts):
+        batches.append(texts)
+        if len(batches) == 1:
+            events.append(deliver(other, "project:other"))
+            raise RuntimeError("encoder unavailable")
+        return [[1.0, 0.0] for _ in texts]
+
+    events = [deliver(first, first.scope)]
+    monkeypatch.setattr(store, "get_node_contents", read)
+    monkeypatch.setattr(feedback, "_anchor_embedder", lambda store: encode)
+    mcp.tools["memory_remember"](CONTENT, CONTEXT)
+    assert batches == [["routing"], ["routing"]]
+    assert reads == [(False, {first.id}), (False, {other.id}), (True, {first.id, other.id})]
+    assert [store.credited_node_ids(event.id) for event in events] == [{first.id}, {other.id}]
+    assert [anchor.scope for anchor in store.list_query_anchors()] == ["project:other"]
+
+
 def test_source_tokens_are_fresh_after_unlocked_preparation_and_next_call(sources, monkeypatch):
     mcp, nodes = sources
     store = mcp.memory_store
@@ -292,7 +327,7 @@ def test_source_tokens_are_fresh_after_unlocked_preparation_and_next_call(source
     monkeypatch.setattr(grounding, "token_set", counted)
     monkeypatch.setattr(feedback, "_encode_missing_feedback_queries", change_during_encoding)
     response = mcp.tools["memory_remember"](CONTENT, CONTEXT)
-    assert calls == {CONTENT: 3, source.content: 1, changed: 2}
+    assert calls == {CONTENT: 2, source.content: 1, changed: 1}
     assert all(store.get_recall_event(event.id).feedback_trace_id == response["node"]["id"]
                for event in events)
     assert all(not store.credited_node_ids(event.id) for event in events)
@@ -307,7 +342,7 @@ def test_source_tokens_are_fresh_after_unlocked_preparation_and_next_call(source
     )
     calls.clear()
     mcp.tools["memory_remember"](CONTENT, CONTEXT)
-    assert calls == {CONTENT: 3, source.content: 3}
+    assert calls == {CONTENT: 2, source.content: 2}
     assert store.credited_node_ids(event.id) == {source.id}
 
 
