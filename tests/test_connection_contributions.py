@@ -267,6 +267,17 @@ def test_related_batch_reads_only_requested_pairs_and_keeps_repeats_current(grap
         assert store.connection.total_changes == before
 
 
+def test_related_batch_preserves_empty_historical_metadata(graph):
+    store, source, target = graph
+    edge = store.create_connection(source, target, "related", weight=.7)
+    with store.transaction():
+        store.connection.execute("UPDATE connections SET metadata = X'' WHERE id = ?", (edge.id,))
+        before = store.connection.total_changes
+        store.merge_related_edges([(source, target, .5, {})])
+        assert store.connection.total_changes == before
+        assert store.get_connection(edge.id) == edge
+
+
 def test_related_batch_uses_current_transaction_snapshot(graph):
     store, source, target = graph
     edge = (source, target, .4, {"left": True})

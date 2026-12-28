@@ -4138,7 +4138,7 @@ class MemoryStore:
                 # Identical canonical metadata needs neither decoding nor merging.
                 previous_json = metadata_json = raw
             else:
-                previous = _json_loads(raw, {})
+                previous = _connection_metadata(raw)
                 if relation_type == "related" and has_file_evidence(previous):
                     previous_weight = self._conn.execute(
                         f"SELECT {checked_weight_sql()} FROM connections"
@@ -13594,13 +13594,16 @@ def _node_from_row(row: sqlite3.Row, *, include_embedding: bool = True) -> Node:
     )
 
 
+def _connection_metadata(raw: str | bytes) -> dict[str, Any]:
+    return {} if not raw or raw == "{}" else _json_loads(raw, {})
+
+
 def _connection_from_row(row: sqlite3.Row) -> Connection:
     try:
         checked = row["checked_weight"]
     except IndexError:
         checked = None
-    raw_meta = row["metadata"]
-    metadata = {} if (not raw_meta or raw_meta == "{}") else _json_loads(raw_meta, {})
+    metadata = _connection_metadata(row["metadata"])
     return Connection(
         id=str(row["id"]),
         source_id=str(row["source_id"]),
