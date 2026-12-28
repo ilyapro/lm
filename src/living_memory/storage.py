@@ -3935,7 +3935,7 @@ class MemoryStore:
             if provenance is not None and "corrections" in provenance:
                 json_values["corrections"] = corrections
         if _correction is not None:
-            json_values["corrections"] = [*existing.corrections, _correction]
+            json_values["corrections"] = [*existing.corrections, {"timestamp": _utc_now(), **_correction}]
         if vector is not None and self._node_embedding_column_present():
             json_values["embedding"] = vector
         for key, value in json_values.items():
@@ -4000,15 +4000,11 @@ class MemoryStore:
     ) -> Node:
         """Append to current history, optionally using the teaching transaction's read."""
 
-        if not self._conn.in_transaction:
-            _existing = None
+        nested = self._conn.in_transaction
         with self.transaction():
-            original = _existing or self.get_node(node_id)
-            if original is None:
-                raise KeyError(node_id)
             return self.update_node(
-                node_id, stats=stats, _existing=original,
-                _correction={"timestamp": _utc_now(), "old": old, "new": new, "by": by},
+                node_id, stats=stats, _existing=_existing if nested else None,
+                _correction={"old": old, "new": new, "by": by},
             )
 
     def soft_delete_node(self, node_id: str, reason: str | None = None) -> Node:

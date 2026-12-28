@@ -171,21 +171,21 @@ def test_json_updates_preserve_value_types(node_store, field):
 def test_correction_conflict_preserves_committed_peer_and_retry_appends(node_store, monkeypatch):
     store, node = node_store
     with MemoryStore(store.db_path) as peer:
-        read = store.get_node
+        decode = storage._node_from_row
         committed = []
 
-        def interleave(node_id):
-            original = read(node_id)
-            monkeypatch.setattr(store, "get_node", read)
-            committed.append(peer.add_correction(node_id, old="prior", new="peer", by="reviewer"))
+        def interleave(row, **kwargs):
+            original = decode(row, **kwargs)
+            monkeypatch.setattr(storage, "_node_from_row", decode)
+            committed.append(peer.add_correction(original.id, old="prior", new="peer", by="reviewer"))
             return original
 
-        monkeypatch.setattr(store, "get_node", interleave)
+        monkeypatch.setattr(storage, "_node_from_row", interleave)
         with pytest.raises(sqlite3.OperationalError) as conflict:
             store.add_correction(node.id, old="prior", new="local", by="author")
         assert conflict.value.sqlite_errorcode == sqlite3.SQLITE_BUSY_SNAPSHOT
         assert not store.connection.in_transaction
-        assert committed == [read(node.id)]
+        assert committed == [store.get_node(node.id)]
 
         updated = store.add_correction(node.id, old="prior", new="local", by="author")
         assert updated == peer.get_node(node.id)
