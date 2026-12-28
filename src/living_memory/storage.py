@@ -7025,8 +7025,18 @@ class MemoryStore:
             winners = self._search_content_fast(fts_query, scope=scope, limit=limit)
             if winners is not None:
                 return [(node_id, score) for _, node_id, score in winners]
-        rows = self._search_content_rows(query, projection="n.id", level=level, scope=scope,
-                                         limit=limit, pending_encoder=pending_encoder)
+        return self._search_content_ids_sql(
+            query, level=level, scope=scope, limit=limit, pending_encoder=pending_encoder,
+        )
+
+    def _search_content_ids_sql(
+        self, query: str, *, scope: str | None, limit: int,
+        level: NodeLevel | None = None, pending_encoder: str | None = None,
+    ) -> list[tuple[str, float]]:
+        rows = self._search_content_rows(
+            query, projection="n.id", level=level, scope=scope, limit=limit,
+            pending_encoder=pending_encoder,
+        )
         return [(str(row["id"]), float(row["score"])) for row in rows]
 
     def iter_recall_content_ids(
@@ -7052,7 +7062,7 @@ class MemoryStore:
         limit = max(limits)
         named = plan.named_scopes
         scopes = plan.search_scopes if plan.restricted else (*named, None)
-        winners: dict[str | None, list[tuple[str, float]]] = {}
+        winners: dict[str | None, tuple[int, list[tuple[str, float]]]] = {}
         if isinstance(limit, int) and 0 < limit <= sys.maxsize:
             if not plan.restricted and named:
                 match = _fts_query(query)
@@ -7114,15 +7124,22 @@ class MemoryStore:
                         else:
                             for scope in unique_scopes:
                                 if scope not in active_scopes:
-                                    winners[scope] = []
+                                    winners[scope] = limit, []
         for scope in scopes:
-            rows = winners.get(scope)
-            if rows is None:
-                rows = self.search_content_ids(query, scope=scope, limit=limit)
+            if scope in winners:
+                safe_limit, rows = winners[scope]
+                for size in limits:
+                    if size > safe_limit:
+                        yield size, self._search_content_ids_sql(query, scope=scope, limit=size)
+                    else:
+                        yield size, rows if size == limit else rows[:size]
+                continue
+
+            rows = self.search_content_ids(query, scope=scope, limit=limit)
             for size in limits:
                 if size == limit:
                     yield size, rows
-                elif scope not in winners and any(
+                elif any(
                     left[1] == right[1] for left, right in pairwise(rows[:size + 1])
                 ):
                     # Include the first excluded row. Without the heap's full
@@ -7139,7 +7156,7 @@ class MemoryStore:
         *,
         include_unnamed: bool,
         active_meta: _ActiveNodeMeta | None = None,
-    ) -> dict[str | None, list[tuple[str, float]]]:
+    ) -> dict[str | None, tuple[int, list[tuple[str, float]]]]:
         groups: dict[str | None, list[tuple[float, float, float, str]]] = {
             scope: [] for scope in scopes
         }
@@ -7284,13 +7301,18 @@ class MemoryStore:
         if include_unnamed:
             # Every whole-store winner is also a winner in its partition.
             groups[None] = nlargest(limit + 1, chain.from_iterable(groups.values()))
-        winners: dict[str | None, list[tuple[str, float]]] = {}
+        winners: dict[str | None, tuple[int, list[tuple[str, float]]]] = {}
         for scope, group in groups.items():
             group.sort(reverse=True)
             # SQLite's original plan decides complete ties. Include one extra
             # contender to catch ties across the cutoff as well as within it.
-            if not any(left[:3] == right[:3] for left, right in pairwise(group)):
-                winners[scope] = [(str(node_id), -score) for score, _, _, node_id in group[:limit]]
+            safe_limit = next(
+                (i for i, (left, right) in enumerate(pairwise(group)) if left[:3] == right[:3]),
+                limit,
+            )
+            winners[scope] = safe_limit, [
+                (str(node_id), -score) for score, _, _, node_id in group[:safe_limit]
+            ]
         return winners
 
     def _search_content_fast(
