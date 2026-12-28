@@ -14,7 +14,7 @@ from living_memory import delivery, server
 from living_memory.models import Node
 from living_memory.retrieval import RecallResult
 from living_memory.storage import MemoryStore
-from test_delivery_shaping import evidence
+from test_delivery_shaping import evidence, expected_receipt
 
 
 class EagerHistory(delivery.DeliveryHistory):
@@ -109,12 +109,10 @@ def native_runs(tmp_path_factory):
                             # Receipts independently name each current source and actual body.
                             for entry in response["results"]:
                                 row = next(row for row in event.results if row["node_id"] == entry["id"])
-                                if entry["delivery"] in ("full", "snippet"):
-                                    expected = evidence(store.get_node(entry["id"]), entry["content"])["delivery"]
-                                    expected["kind"] = entry["delivery"]
-                                    assert row["delivery"] == expected
-                                else:
-                                    assert row["delivery"] == {"kind": entry["delivery"]}
+                                kind = entry["delivery"]
+                                source = store.get_node(entry["id"]).content
+                                body = entry["content"] if kind in ("full", "snippet") else None
+                                assert row["delivery"] == expected_receipt(kind, source, body)
             finally:
                 mcp.auto_consolidation.close()
                 store.close()
@@ -281,13 +279,8 @@ def test_native_full_source_digests_across_replacement(tmp_path, monkeypatch, vi
         assert body["content"] == (source if kind == "full" else "")
         receipt, = store.get_recall_event(response["recall_event_id"]).results
         assert receipt["node_id"] == node.id
-        expected = {"kind": kind}
-        encoded = source.encode("utf-8")
-        if kind == "full":
-            digest = hashlib.sha256(encoded).hexdigest()
-            expected.update(content_sha256=digest, delivered_sha256=digest)
-        assert receipt["delivery"] == expected
-        assert inputs == [encoded]
+        assert receipt["delivery"] == expected_receipt(kind, source, source if kind == "full" else None)
+        assert inputs == [source.encode("utf-8")]
 
     async def scenario():
         async with Client(mcp) as client:

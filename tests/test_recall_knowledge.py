@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import Path
@@ -13,7 +12,7 @@ from fastmcp import Client
 
 from living_memory import delivery
 from living_memory.delivery import shape_recall_results
-from test_delivery_shaping import delivered_history
+from test_delivery_shaping import delivered_history, expected_receipt
 from living_memory.models import Node
 from living_memory.postsession.client import LiveMemoryClient, McpMemoryIndex
 from living_memory.retrieval import RecallResult
@@ -178,14 +177,11 @@ def test_mcp_schema_twins_share_one_complete_offer(tmp_path, view, first_level, 
                 assert second["content_ref"]["duplicate_of"] == ids[0]
                 assert second["content_ref"]["node_id"] == ids[1]
 
-            def full_record(body):
-                digest = hashlib.sha256(body.encode()).hexdigest()
-                return {"kind": "full", "content_sha256": digest, "delivered_sha256": digest}
-
             event = store.get_recall_event(response["recall_event_id"])
             assert event.result_ids == expected_ids
             assert [r["delivery"] for r in event.results] == [
-                full_record(text), full_record(fact) if extra else {"kind": "twin_duplicate"},
+                expected_receipt("full", text, text),
+                expected_receipt("full", fact, fact) if extra else expected_receipt("twin_duplicate", text),
             ]
             repeat = _structured(await client.call_tool("memory_recall", {**query, "used": expected_ids}))
             assert repeat["feedback_marks"]["accepted"] == 2

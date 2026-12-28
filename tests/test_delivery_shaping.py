@@ -116,12 +116,17 @@ def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def expected_receipt(kind, source, body=None):
+    receipt = {"kind": kind, "content_sha256": digest(source)}
+    if body is not None:
+        receipt["delivered_sha256"] = digest(body)
+    return receipt
+
+
 def evidence(node, excerpt=None):
-    return {"node_id": node.id, "delivery": {
-        "kind": "full" if excerpt is None else "snippet",
-        "content_sha256": digest(node.content),
-        "delivered_sha256": digest(node.content if excerpt is None else excerpt),
-    }}
+    kind = "full" if excerpt is None else "snippet"
+    body = node.content if excerpt is None else excerpt
+    return {"node_id": node.id, "delivery": expected_receipt(kind, node.content, body)}
 
 
 def delivered_history(results, ids):

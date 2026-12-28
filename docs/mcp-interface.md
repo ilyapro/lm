@@ -570,10 +570,11 @@ but context or provenance was compacted.
 Session dedup is keyed by the transport-derived `transport_session_id` and
 reads shaped-content evidence from the 200 most recent recall events before
 retrieval. Each selected result retains its ranking/access/feedback history.
-The handler uses the chosen response bodies to prepare a `delivery` record
-with `kind` and, for full/snippet bodies, `content_sha256` (source text) and
-`delivered_sha256` (response text). Stubs need only their kind; a dropped result
-records `kind: "omitted"`. Both response views use the same evidence. Only `full` and `snippet` records prove content delivery:
+In both views each selected result's `delivery` record includes `kind` and
+`content_sha256` for the complete source, even for duplicate stubs and
+below-threshold references. Unselected candidates have no ranked receipt.
+Only `full` and `snippet` records include `delivered_sha256` for the response
+text and prove content delivery:
 withheld text, duplicate stubs, and legacy events without these records
 cannot suppress a later full result. Selection recognizes previously offered
 versions from these same records; shaping also checks the offered excerpt.

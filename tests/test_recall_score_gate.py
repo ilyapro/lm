@@ -36,6 +36,7 @@ from living_memory.score_gate import (
     trigger_gate_score,
 )
 from living_memory.storage import MemoryStore
+from test_delivery_shaping import expected_receipt
 
 SCOPE = "project:gate"
 
@@ -624,7 +625,9 @@ def test_mcp_withheld_lookup_is_bounded_and_keeps_session_feedback(tmp_path, mon
             event = mcp.memory_store.get_recall_event(first["recall_event_id"])
             assert [entry["node_id"] for entry in event.results] == refs
             assert all(entry["withheld"] == "below_threshold" for entry in event.results)
-            assert all(entry["delivery"] == {"kind": "below_threshold"} for entry in event.results)
+            for entry in event.results:
+                source = sources[entry["node_id"]]
+                assert entry["delivery"] == expected_receipt("below_threshold", source)
 
             from living_memory.attestation import attest_recall_usage
             attested = attest_recall_usage(mcp.memory_store, event.id, [sources[refs[0]]])

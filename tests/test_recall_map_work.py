@@ -13,6 +13,7 @@ from living_memory.recall_map import RecallMapBuilder, cache_key
 from living_memory.server import create_mcp_server
 from living_memory.storage import MemoryStore, RecallWork
 
+from test_delivery_shaping import expected_receipt
 from test_recall_map_curtail import OPERATOR_VALVES, cluster, offered, residual
 from test_transport_identity import _structured
 
@@ -91,7 +92,8 @@ def test_recall_skips_unusable_session_history(tmp_path, isolated, monkeypatch, 
                     entry, = actual["results"]
                     assert entry["delivery"] == "below_threshold"
                     assert entry["node"]["content"] == ""
-                    assert event.results[0]["delivery"] == {"kind": "below_threshold"}
+                    source = store.get_node(entry["node"]["id"]).content
+                    assert event.results[0]["delivery"] == expected_receipt("below_threshold", source)
                     assert actual["recall_map"]["sel"]["n"] == 3
                     stored_map = store.recent_recall_map_history()[0]
                     assert stored_map["id"] == event.id

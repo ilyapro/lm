@@ -45,7 +45,8 @@ once-only credit shared by lookup, explicit use and grounded feedback retain
 their ordinary boundaries.
 
 Ranked feedback follows the complete source version recorded at recall,
-including for snippets. A proven mismatch excludes that occurrence from
+including for snippets, duplicates and below-threshold references.
+A proven mismatch excludes that occurrence from
 learning and from the IDF calculation for other results. Original ranks,
 provenance and closure remain intact. Lookup also checks the returned text
 against the source when applying numeric credit and again when writing query

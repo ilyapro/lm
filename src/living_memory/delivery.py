@@ -330,9 +330,8 @@ class RecallBody:
     duplicate_of: str | None = None
 
     def receipt(self, source: str, digest: Callable[[str], str]) -> dict[str, str]:
-        record = {"kind": self.delivery}
+        record = {"kind": self.delivery, "content_sha256": digest(source)}
         if self.delivery in (DELIVERY_FULL, DELIVERY_SNIPPET):
-            record["content_sha256"] = digest(source)
             record["delivered_sha256"] = (
                 record["content_sha256"] if self.content is source else digest(self.content)
             )
