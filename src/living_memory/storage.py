@@ -1689,6 +1689,19 @@ _RECALL_CANDIDATE_SELECT_SQL = (
 )
 
 
+def _needs_python_json(text: str) -> bool:
+    """Receiving SQLite TEXT checks UTF-8 even in unselected members.
+
+    SQLite can stop at a raw NUL and accepts integers beyond Python's
+    digit limit. Let json.loads decide on any possible oversized number.
+    """
+    limit = sys.get_int_max_str_digits()
+    return "\x00" in text or (
+        0 < limit < len(text)
+        and "0" * (limit + 1) in text.translate(str.maketrans("0123456789", "0000000000"))
+    )
+
+
 def _json_member_path(key: str) -> str:
     # Keep dots and brackets literal even when the name contains a quote.
     encoded = json.dumps(key, ensure_ascii=True)[1:-1].replace(r'\"', r'\u0022')
@@ -2230,6 +2243,7 @@ class MemoryStore:
 
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         register_file_evidence(self._conn)
+        self._conn.create_function("_lm_needs_python_json", 1, _needs_python_json)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
         # Must precede journal_mode = WAL on a brand-new database: WAL setup
@@ -3492,29 +3506,38 @@ class MemoryStore:
         and identity from the same snapshot. Its selected records must still
         reject malformed sources and vectors before recording consumption.
         """
-        fields = {}
+        fields = {"provenance": "supersedes"}
         if for_recall:
             vector = "embedding" if self._node_embedding_column_present() else "NULL"
-            # Recall uses the full reader's last value for repeated JSON keys.
             columns = (
-                "provenance,"
                 " CASE WHEN NOT json_valid(source_traces) THEN source_traces END AS invalid_sources,"
                 f" CASE WHEN NOT json_valid({vector}) THEN {vector} END AS invalid_vector"
             )
         else:
             columns = "level, content, scope, decayed"
-            fields["provenance"] = "supersedes"
         if context_key is not None:
             fields["context"] = context_key
 
         params = []
         for column, key in fields.items():
+            source = column
+            fallback = ""
+            if for_recall and column == "provenance":
+                # Recall requires a Python-readable object before recording access.
+                # Keep JSON5, malformed text and legacy bytes out of SQLite paths.
+                valid = "typeof(provenance) = 'text' AND json_valid(provenance)"
+                source = f"CASE WHEN {valid} THEN provenance END"
+                fallback = (
+                    f" WHEN NOT ({valid}) THEN provenance"
+                    " WHEN json_type(provenance) != 'object' OR _lm_needs_python_json(provenance) THEN provenance"
+                )
             # SQLite paths take the first match and can alias a key at NUL.
             # Check decoded names together and let json.loads resolve ambiguity.
             params.extend((None if "\x00" in key else _json_member_path(key), key))
             columns += (
-                f", {column} -> ? AS {column}_value"
-                ", CASE WHEN (SELECT count(*) FILTER (WHERE key = ?) > 1"
+                f", ({source}) -> ? AS {column}_value"
+                f", CASE WHEN {column} = '{{}}' THEN NULL{fallback}"
+                " WHEN (SELECT count(*) FILTER (WHERE key = ?) > 1"
                 f" OR max(instr(key, char(0))) FROM json_each({column}))"
                 f" THEN {column} END AS raw_{column}"
             )
@@ -3533,7 +3556,6 @@ class MemoryStore:
                         _json_loads(row["invalid_sources"], [])
                     if row["invalid_vector"] is not None:
                         _json_loads(row["invalid_vector"], None)
-                    node["provenance"] = _json_loads(row["provenance"], {})
                 else:
                     node.update(level=row["level"], content=str(row["content"]),
                                 scope=str(row["scope"]), decayed=bool(row["decayed"]))
@@ -3541,11 +3563,14 @@ class MemoryStore:
                     raw = row[f"raw_{column}"]
                     if raw is not None:
                         obj = _json_loads(raw, {})
-                        node[column] = {key: obj[key]} if key in obj else {}
+                        if isinstance(obj, dict):
+                            obj = {key: obj[key]} if key in obj else {}
+                        node[column] = obj
                     else:
                         value = row[f"{column}_value"]
                         node[column] = {key: _json_loads(value, None)} if value is not None else {}
-                node["provenance"]["corrections"] = _json_loads(row["corrections"], [])
+                corrections = row["corrections"]
+                node["provenance"]["corrections"] = [] if corrections == "[]" else _json_loads(corrections, [])
                 nodes[node["id"]] = node
         return nodes
 

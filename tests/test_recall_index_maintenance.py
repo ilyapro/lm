@@ -277,6 +277,37 @@ def test_required_malformed_knowledge_still_raises(mcp, route):
     assert store.connection.execute("SELECT access_count FROM nodes WHERE id = ?", (target.id,)).fetchone()[0] == 0
 
 
+@pytest.mark.parametrize("column,raw", [
+    ("provenance", '{"supersedes":true,}'),
+    ("provenance", '{"other":1}\x00trailing'),
+    ("provenance", "{unquoted:1}"),
+    ("provenance", "null"),
+    ("provenance", b'{"other":"\xff"}'),
+    ("source_traces", "[1,]"),
+    ("embedding", "[1,]"),
+    ("corrections", "[1,]"),
+])
+def test_bad_selected_knowledge_fails_before_recording(mcp, monkeypatch, column, raw):
+    store = mcp.memory_store
+    target = store.append_trace(CONTENT, {"scope": SCOPE})
+    with store.transaction():
+        store.connection.execute(f"UPDATE nodes SET {column} = CAST(? AS TEXT) WHERE id = ?", (raw, target.id))
+
+    def unexpected(**kwargs):
+        pytest.fail("invalid knowledge reached consumption")
+
+    monkeypatch.setattr(store, "record_recall", unexpected)
+
+    async def scenario():
+        async with Client(mcp) as client:
+            with pytest.raises(ToolError):
+                await recall(client)
+
+    asyncio.run(scenario())
+    assert store.list_recall_events() == []
+    assert store.connection.execute("SELECT access_count FROM nodes WHERE id = ?", (target.id,)).fetchone()[0] == 0
+
+
 @pytest.mark.parametrize("column", ["content_fingerprint", "provenance"])
 def test_pending_discovery_and_hydration_sql_read_errors_still_raise(mcp, column):
     store = mcp.memory_store
