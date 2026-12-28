@@ -166,11 +166,13 @@ _RECALL_EVENT_CANONICAL_INDEXES: tuple[tuple[str, str], ...] = (
     ),
     (
         "idx_recall_events_transport_created",
-        "CREATE INDEX idx_recall_events_transport_created ON recall_events(transport_session_id, created_at)",
+        "CREATE INDEX idx_recall_events_transport_created "
+        "ON recall_events(transport_session_id, created_at) WHERE transport_session_id IS NOT NULL",
     ),
     (
         "idx_recall_events_session_created",
-        "CREATE INDEX idx_recall_events_session_created ON recall_events(session_id, created_at)",
+        "CREATE INDEX idx_recall_events_session_created "
+        "ON recall_events(session_id, created_at) WHERE session_id IS NOT NULL",
     ),
     # One entry per event: count open events by scope, read closed results by application time.
     (
