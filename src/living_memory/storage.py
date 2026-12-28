@@ -1347,6 +1347,17 @@ def pack_chunk_embedding(values: Iterable[float]) -> bytes:
     return buffer.tobytes()
 
 
+def _check_embedding_size(size: int, dimensions: int) -> None:
+    if dimensions < 0:
+        raise ValueError("dimensions must not be negative")
+    expected = dimensions * CHUNK_EMBEDDING_ITEMSIZE
+    if size != expected:
+        raise ValueError(
+            f"chunk embedding blob is {size} bytes, expected {expected} "
+            f"for {dimensions} float32 values"
+        )
+
+
 def unpack_chunk_embedding(blob: bytes | memoryview, dimensions: int) -> list[float]:
     """Decode a float32 little-endian BLOB of exactly ``dimensions`` values.
 
@@ -1355,15 +1366,8 @@ def unpack_chunk_embedding(blob: bytes | memoryview, dimensions: int) -> list[fl
     short vector, so a mismatch has to be an error rather than a guess.
     """
 
-    if dimensions < 0:
-        raise ValueError("dimensions must not be negative")
     raw = bytes(blob)
-    expected = dimensions * CHUNK_EMBEDDING_ITEMSIZE
-    if len(raw) != expected:
-        raise ValueError(
-            f"chunk embedding blob is {len(raw)} bytes, expected {expected} "
-            f"for {dimensions} float32 values"
-        )
+    _check_embedding_size(len(raw), dimensions)
     buffer = array("f")
     buffer.frombytes(raw)
     if sys.byteorder != "little":  # pragma: no cover - little-endian CI
@@ -1465,6 +1469,19 @@ class QueryAnchor:
     created_at: str
     updated_at: str
     encoder_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class QueryAnchorState:
+    """Match validation and annotation fields. Only historical scores need text."""
+
+    id: str
+    scope: str
+    decayed: bool
+    encoder_id: str | None
+    query: str | None
+    created_at: str
+    updated_at: str
 
 
 @dataclass(frozen=True)
@@ -10739,6 +10756,38 @@ class MemoryStore:
         ).fetchone()
         return None if row is None else _query_anchor_from_row(row)
 
+    def get_query_anchor_states(
+        self, anchor_ids: Iterable[str], *, include_query: bool,
+    ) -> dict[str, QueryAnchorState]:
+        """Validate selected rows without transferring or unpacking their vectors."""
+        states = {}
+        if not self._anchor_tables_present():
+            return states
+        # A current-space nomination already requires the encoder column.
+        encoder = "encoder_id" if not include_query or self._anchor_has_encoder() else "NULL"
+        text = "query" if include_query else "NULL"
+        for batch in _node_read_batches(anchor_ids, batch_size=self._variable_batch_size()):
+            placeholders = ",".join("?" for _ in batch)
+            rows = self._conn.execute(
+                f"""SELECT id, scope, decayed, {encoder}, {text}, created_at, updated_at,
+                           dimensions, CASE WHEN typeof(embedding) = 'blob' THEN length(embedding) END,
+                           reinforcement_count, usefulness_score
+                    FROM {QUERY_ANCHOR_TABLE} WHERE id IN ({placeholders})""",
+                batch,
+            )
+            for key, scope, decayed, space, query, created, updated, dims, size, count, score in rows:
+                # Preserve full-row decoding errors, including for historical vectors.
+                if size is None:
+                    raise TypeError("expected an embedding blob")
+                _check_embedding_size(size, int(dims))
+                int(count)
+                float(score)
+                states[str(key)] = QueryAnchorState(
+                    str(key), str(scope), bool(decayed), space, str(query) if include_query else None,
+                    str(created), str(updated),
+                )
+        return states
+
     def has_query_anchor(self, scope: str, fingerprint: str) -> bool:
         """Test exact identity, including decayed anchors, without reading the payload."""
 
@@ -11424,6 +11473,27 @@ class MemoryStore:
             params,
         ).fetchall()
         return [_query_anchor_edge_from_row(row) for row in rows]
+
+    def get_query_anchor_targets(
+        self, anchor_ids: Iterable[str],
+    ) -> dict[str, list[tuple[str, float]]]:
+        """Live targets by anchor, heaviest first with target ID breaking ties."""
+        targets: dict[str, list[tuple[str, float]]] = {}
+        if not self._anchor_tables_present():
+            return targets
+        for batch in _node_read_batches(anchor_ids, batch_size=self._variable_batch_size()):
+            placeholders = ",".join("?" for _ in batch)
+            rows = self._conn.execute(
+                f"""SELECT e.anchor_id, e.target_id, e.weight, e.hits
+                    FROM {QUERY_ANCHOR_EDGE_TABLE} e JOIN nodes n ON n.id = e.target_id
+                    WHERE e.anchor_id IN ({placeholders}) AND n.decayed = 0
+                    ORDER BY e.anchor_id, e.weight DESC, e.target_id""",
+                batch,
+            )
+            for key, target, weight, hits in rows:
+                targets.setdefault(str(key), []).append((str(target), float(weight)))
+                int(hits)  # Keep the edge decoder's validation.
+        return targets
 
     def get_query_anchor_links(self, target_ids: Sequence[str]) -> list[QueryAnchorLink]:
         """Read edge weights and anchor label state for selected targets.

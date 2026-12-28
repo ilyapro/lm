@@ -54,7 +54,7 @@ def _patch_matches(monkeypatch: pytest.MonkeyPatch, sims: dict[str, float]) -> N
         SimpleNamespace(anchor=SimpleNamespace(id=anchor_id), similarity=sim)
         for anchor_id, sim in sims.items()
     ]
-    monkeypatch.setattr(irrelevance, "match_anchors", lambda *a, **k: list(matches))
+    monkeypatch.setattr(irrelevance, "_match_anchors", lambda *a, **k: list(matches))
 
 
 def _old_formula(rows, sims, factor=0.5):

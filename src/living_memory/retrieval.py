@@ -72,7 +72,7 @@ from living_memory.query_anchors import (
     _PreparedAnchorVectors,
     _prepare_anchor_vectors,
     _rank_anchors,
-    match_anchors,
+    _match_anchors,
 )
 from living_memory.schema_dedup import collapse_schema_duplicates, schema_dedup_enabled
 from living_memory.relations import (
@@ -2888,7 +2888,7 @@ class MemoryRecallService:
         source = self._anchor_vector_source(encoder_id)
         if source is None:
             return []
-        return match_anchors(
+        return _match_anchors(
             source, vector, plan, limit=ANCHOR_MATCH_LIMIT if limit is None else limit,
             min_similarity=min_similarity, include_targets=include_targets,
             encoder_id=encoder_id, historical_scores=scores,

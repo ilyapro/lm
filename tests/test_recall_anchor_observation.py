@@ -80,9 +80,9 @@ def recall(service, *, query="situation", depth=1, scope="project:demo"):
 
 def count_work(monkeypatch, store):
     counts = Counter()
-    for obj, name in ((qa, "_rank_anchors"), (store, "get_query_anchor"),
+    for obj, name in ((qa, "_rank_anchors"), (store, "get_query_anchor_states"),
                       (irrelevance, "has_active_irrelevance"),
-                      (store, "list_query_anchor_edges"), (store, "query_anchor_revision")):
+                      (store, "get_query_anchor_targets"), (store, "query_anchor_revision")):
         original = getattr(obj, name)
 
         def counted(*args, _original=original, _name=name, **kwargs):
@@ -112,12 +112,12 @@ def test_shared_and_independent_observations_agree(tmp_path, monkeypatch, numpy,
         graph = depth != 0 and seeding
         assert counts["_rank_anchors"] == 1
         assert independent["_rank_anchors"] == (2 if graph else 1)
-        assert counts["get_query_anchor"] * (2 if graph else 1) == independent["get_query_anchor"]
+        assert counts["get_query_anchor_states"] * (2 if graph else 1) == independent["get_query_anchor_states"]
         # Cold preparation rechecks the revision inside its vector-read snapshot.
         assert counts["query_anchor_revision"] == 3
         assert independent["query_anchor_revision"] == (4 if graph else 3)
-        assert counts["list_query_anchor_edges"] == independent["list_query_anchor_edges"]
-        assert bool(counts["list_query_anchor_edges"]) == graph
+        assert counts["get_query_anchor_targets"] == independent["get_query_anchor_targets"]
+        assert bool(counts["get_query_anchor_targets"]) == graph
         ids = [row["node"]["id"] for rows in expected for row in rows]
         assert "decayed" not in ids
         if scope:
@@ -158,7 +158,7 @@ def test_disabled_and_empty_paths_do_not_gain_work(tmp_path, monkeypatch, case, 
         assert counts["_rank_anchors"] == int(case not in ("no-anchors", "empty-vector")
                                               and (graph or case == "no-match"))
         if not graph:
-            assert counts["list_query_anchor_edges"] == 0
+            assert counts["get_query_anchor_targets"] == 0
 
 
 @pytest.mark.parametrize("second_connection", [False, True])

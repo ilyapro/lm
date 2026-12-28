@@ -80,7 +80,7 @@ from living_memory.query_anchors import (
     ANCHOR_MATCH_COSINE_THRESHOLD,
     ANCHOR_MATCH_LIMIT,
     AnchorMatch,
-    match_anchors,
+    _match_anchors,
 )
 from living_memory.storage import QUERY_IRRELEVANCE_TABLE, MemoryStore
 
@@ -340,7 +340,7 @@ def query_demotions(
     if strength_cap <= 0.0 or not query_embedding or not has_active_irrelevance(store):
         return {}
     if matches is None:
-        matches = match_anchors(
+        matches = _match_anchors(
             store,
             query_embedding,
             scope_plan,
