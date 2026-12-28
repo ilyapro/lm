@@ -265,6 +265,9 @@ class DeliveryHistory:
         self._versions: dict[tuple[str, str], set[str]] = {}
         # Only strings actually hashed in this request enter the cache.
         self.digest = cache(_content_digest)
+        remaining = len(candidates) if candidates is not None else None
+        if remaining == 0:
+            return
         for result in results:
             delivery = result.get("delivery")
             if not isinstance(delivery, Mapping) or delivery.get("kind") not in (
@@ -283,10 +286,18 @@ class DeliveryHistory:
                 if source != self.digest(candidates[node_id].content):
                     continue
             bodies = self._versions.setdefault((node_id, source), set())
-            if source not in bodies:
-                if body == source:
-                    bodies.clear()
+            if source in bodies:
+                continue
+            if body != source:
                 bodies.add(body)
+                continue
+            # A full body absorbs every other receipt for this candidate version.
+            bodies.clear()
+            bodies.add(source)
+            if remaining is not None:
+                remaining -= 1
+                if remaining == 0:
+                    break
 
     def has_content(self, node: Node) -> bool:
         if not self._versions:

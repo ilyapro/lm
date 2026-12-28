@@ -186,6 +186,20 @@ def test_candidate_proofs_keep_current_versions_and_complete_body_dominates(even
     assert event_store.recall_delivery_history("reader") == rows
 
 
+def test_stop_at_last_current_full_body_even_within_one_event():
+    a = Node(id="a", level="trace", content="Current fact.")
+    b = replace(a, id="b")
+    stub = evidence(b)
+    stub["delivery"]["kind"] = "session_duplicate"
+    rows = iter([evidence(a), evidence(a), evidence(replace(b, content="Old")), stub,
+                 evidence(b, "Current"), evidence(b, "fact."), evidence(b), evidence(a)])
+    assert not DeliveryHistory(rows, candidates={})._versions
+    history = DeliveryHistory(rows, candidates={a.id: a, b.id: b})
+    source = digest(a.content)
+    assert history._versions == {(a.id, source): {source}, (b.id, source): {source}}
+    assert list(rows) == [evidence(a)]
+
+
 def test_repeated_evidence_retention_is_per_event(event_store):
     nodes = [Node(id=f"synthetic-{i}", level="trace", content=f"Known fact {i}") for i in range(20)]
     summaries = []
@@ -227,10 +241,13 @@ def test_repeated_evidence_retention_is_per_event(event_store):
     print(f"delivery history Python peak: stream={stream_peak}, list={list_peak}")
 
 
-@pytest.mark.parametrize("failure", [None, "read", "parse", "reduce", "close"])
+@pytest.mark.parametrize("covered,failure", [
+    (False, None), (False, "read"), (False, "parse"), (False, "reduce"), (False, "close"),
+    (True, None), (True, "parse"), (True, "close"),
+])
 @pytest.mark.parametrize("view", ["knowledge", "full"])
 def test_native_recall_finishes_history_before_response_and_discards_partial_proof(
-    tmp_path, monkeypatch, caplog, failure, view,
+    tmp_path, monkeypatch, caplog, covered, failure, view,
 ):
     for key, value in {
         "LIVING_MEMORY_EMBEDDING_BACKEND": "hash",
@@ -256,11 +273,16 @@ def test_native_recall_finishes_history_before_response_and_discards_partial_pro
 
             first, _, _ = await recall()
             event = store.get_recall_event(first["recall_event_id"])
+            replacement = store.create_node(
+                level="concept", content="Cobalt alloys need a separate inspection.",
+                context={"scope": node.scope},
+            )
             store.record_recall_event(
                 query=event.query, scope=event.scope,
                 ambient_context={"transport_session_id": event.transport_session_id},
                 results=[*event.results, evidence(replace(node, id="unrelated")),
-                         evidence(replace(node, content="Old version."))],
+                         evidence(replace(node, content="Old version.")),
+                         *([evidence(replacement)] if covered else [])],
             )
             if failure == "parse":
                 with store.transaction():
@@ -272,9 +294,13 @@ def test_native_recall_finishes_history_before_response_and_discards_partial_pro
 
             def checked_selection(*args, **kwargs):
                 assert watch.cursors and watch.cursors[-1].closed
-                limited, _, _, history = args
-                expected_key = (node.id, digest(limited[0].node.content))
-                assert history._versions.keys() <= {expected_key}
+                limited, residual, _, history = args
+                assert residual[0].node_id == replacement.id
+                if len(watch.cursors) == 1:
+                    expected = {(node.id, digest(limited[0].node.content))}
+                    if covered:
+                        expected.add((replacement.id, digest(replacement.content)))
+                    assert history._versions.keys() == (set() if failed else expected)
                 return select(*args, **kwargs)
 
             monkeypatch.setattr(server, "_select_distinct_results", checked_selection)
@@ -298,14 +324,15 @@ def test_native_recall_finishes_history_before_response_and_discards_partial_pro
 
             monkeypatch.setattr(server, "DeliveryHistory", CheckedHistory)
 
+            failed = failure and not (covered and failure == "parse")
             _, entry, body = await recall()
-            assert watch.cursors[-1].reads >= 1
-            assert entry["delivery"] == ("full" if failure else "session_duplicate")
-            if failure:
+            assert watch.cursors[-1].reads == (1 if covered or failure in ("read", "reduce") else 2)
+            assert entry["delivery"] == ("full" if failed else "session_duplicate")
+            if failed:
                 assert body["content"] == node.content
                 assert "could not read recall delivery history" in caplog.text
             else:
-                assert watch.cursors[-1].reads == 2
+                assert "could not read recall delivery history" not in caplog.text
             watch.failure = None
             if failure == "parse":
                 with store.transaction():
