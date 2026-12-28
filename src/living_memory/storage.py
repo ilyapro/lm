@@ -4242,7 +4242,9 @@ class MemoryStore:
                 reasons.setdefault(primary, []).append(reason)
         return reasons
 
-    def list_supersedes_pairs(self, node_ids: Iterable[str]) -> list[tuple[str, str]]:
+    def list_supersedes_pairs(
+        self, node_ids: Iterable[str], *, for_recall: bool = False,
+    ) -> list[tuple[str, str]]:
         """Return unique (correction, original) pairs touching any requested id.
 
         Both directions matter even when the counterpart is decayed or outside
@@ -4254,7 +4256,11 @@ class MemoryStore:
         if not id_set:
             return []
         batch_size = 400  # Each id binds once per endpoint.
-        idx = self._get_supersedes_index(build=len(id_set) > batch_size)
+        # Ranking amortizes the index across recalls even for a single batch.
+        build = len(id_set) > batch_size or (
+            for_recall and (len(id_set) >= 16 or self._active_node_meta is not None)
+        )
+        idx = self._get_supersedes_index(build=build)
         if idx is not None:
             pairs: set[tuple[str, str]] = set()
             by_src = idx.targets_by_source

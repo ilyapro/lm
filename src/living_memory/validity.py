@@ -11,13 +11,13 @@ def supersedes_sets(
 ) -> tuple[dict[str, tuple[str, ...]], set[str]]:
     """Incident edges as (superseded -> corrections, superseding ids).
 
-    Shared by ranking, selection and knowledge reads. Do not follow absent
+    For ranking and selection. Do not follow absent
     intermediates or discard edges whose correction cannot be delivered.
     Runtime storage and replay expose the same incident-pair reader.
     """
     corrections: dict[str, set[str]] = {}
     superseding: set[str] = set()
-    for source, target in store.list_supersedes_pairs(node_ids):
+    for source, target in store.list_supersedes_pairs(node_ids, for_recall=True):
         superseding.add(source)
         corrections.setdefault(target, set()).add(source)
     return (
@@ -56,12 +56,13 @@ def read_validity(
     The caller supplies the surface's existing scope admission. Recall uses
     validity_fields with its ranking observation instead of reading edges again.
     """
-    ids = tuple(dict.fromkeys(node_ids))
-    corrections, _ = supersedes_sets(store, ids)
-    references = correction_references(
-        store, {node_id: corrections.get(node_id, ()) for node_id in ids}, plan,
-    )
+    corrections: dict[str, list[str]] = {node_id: [] for node_id in node_ids}
+    # Incident pairs are unique and ordered by source, then target.
+    for source, target in store.list_supersedes_pairs(corrections):
+        if target in corrections:
+            corrections[target].append(source)
+    references = correction_references(store, corrections, plan)
     return {
-        node_id: validity_fields(node_id in corrections, references[node_id])
-        for node_id in ids
+        node_id: validity_fields(bool(sources), references[node_id])
+        for node_id, sources in corrections.items()
     }

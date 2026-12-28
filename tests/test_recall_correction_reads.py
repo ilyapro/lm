@@ -121,7 +121,9 @@ def test_selected_validity_reuses_only_current_domains(tmp_path, monkeypatch, le
         assert meta is not None
         check(["b", "d"])
         assert store._supersedes_index is None
-        index = store._get_supersedes_index()
+        service = MemoryRecallService(store, embedder=Encoder())
+        service.memory_recall("Harbor", depth=1, log_access=False, log_event=False)
+        index = store._supersedes_index
         assert index is not None
         statements = []
         store.connection.set_trace_callback(statements.append)
@@ -181,10 +183,10 @@ def test_recall_reads_once_and_observes_external_changes_and_rollback(tmp_path, 
         original = store.list_supersedes_pairs
         calls = []
 
-        def read(ids):
+        def read(ids, **kwargs):
             ids = tuple(ids)
             calls.append(ids)
-            return original(ids)
+            return original(ids, **kwargs)
 
         monkeypatch.setattr(store, "list_supersedes_pairs", read)
 

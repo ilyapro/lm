@@ -403,10 +403,10 @@ def test_recall_keeps_selected_knowledge_consistent_across_teach(tmp_path, monke
             read_pairs = store.list_supersedes_pairs
             corrections = []
             with ThreadPoolExecutor(max_workers=1) as executor, monkeypatch.context() as patch:
-                def teach_then_read_pairs(ids):
+                def teach_then_read_pairs(ids, **kwargs):
                     if not corrections:
                         corrections.append(executor.submit(asyncio.run, teach(original)).result(timeout=30))
-                    return read_pairs(ids)
+                    return read_pairs(ids, **kwargs)
 
                 patch.setattr(store, "list_supersedes_pairs", teach_then_read_pairs)
                 during = await recall()
@@ -472,11 +472,11 @@ def test_broad_recall_reuses_windows_across_lookup_and_scope_move(tmp_path, monk
             counts[-1][1] += 1
             yield row
 
-    def validity(ids):
+    def validity(ids, **kwargs):
         counts[-1][0] += 1
         if counts[-1][0] == 1 and on_validity:
             on_validity()
-        return pairs(ids)
+        return pairs(ids, **kwargs)
 
     def checkpoint_then_record(**kwargs):
         # The consumption savepoint has not yet touched the database. A pinned
@@ -575,10 +575,10 @@ def test_mcp_selection_does_not_cache_rolled_back_windows(tmp_path, monkeypatch)
                 uncommitted = peer.chunk_corpus_revisions()
                 pairs = store.list_supersedes_pairs
 
-                def rollback_during_read(ids):
+                def rollback_during_read(ids, **kwargs):
                     assert peer.connection.in_transaction
                     peer.connection.rollback()
-                    return pairs(ids)
+                    return pairs(ids, **kwargs)
 
                 with monkeypatch.context() as patch:
                     patch.setattr(store, "list_supersedes_pairs", rollback_during_read)

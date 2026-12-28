@@ -838,7 +838,9 @@ class _SchemeStore:
         self._resolver = resolver
         self._supersedes_pairs = tuple(supersedes_pairs)
 
-    def list_supersedes_pairs(self, node_ids: Iterable[str]) -> list[tuple[str, str]]:
+    def list_supersedes_pairs(
+        self, node_ids: Iterable[str], *, for_recall: bool = False,
+    ) -> list[tuple[str, str]]:
         ids = set(node_ids)
         if not ids:
             return []
