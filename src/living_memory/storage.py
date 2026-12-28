@@ -1291,7 +1291,7 @@ def _recall_node_predicate(plan: ScopePlan) -> tuple[str, tuple[str, ...]]:
     return f"decayed = 0 AND scope IN ({placeholders})", scopes
 
 
-# One validity batch binds each id twice for incident edges and once for scopes.
+# Incident pairs bind each id twice. Both validity readers can serve this many ids directly.
 _VALIDITY_BATCH_SIZE = 400
 
 
@@ -3397,7 +3397,7 @@ class MemoryStore:
             active = meta.scope_by_id
             scopes = {nid: active[nid] for nid in ids if nid in active}
             ids.difference_update(scopes)
-        for chunk in _node_read_batches(ids, batch_size=_VALIDITY_BATCH_SIZE):
+        for chunk in _node_read_batches(ids):
             placeholders = ",".join("?" for _ in chunk)
             rows = self._conn.execute(
                 f"SELECT id, scope FROM nodes WHERE id IN ({placeholders}) ORDER BY id", chunk
