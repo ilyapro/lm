@@ -14,6 +14,7 @@ from living_memory import delivery, server
 from living_memory.models import Node
 from living_memory.retrieval import RecallResult
 from living_memory.storage import MemoryStore
+from test_delivery_shaping import evidence
 
 
 class EagerHistory(delivery.DeliveryHistory):
@@ -30,16 +31,6 @@ class EagerHistory(delivery.DeliveryHistory):
     def uncovered_excerpt(self, node, budget, query, passage, proofs):
         excerpt = delivery._relevant_excerpt(node.content, budget, query, passage)
         return None if self.covers(node, excerpt) else excerpt
-
-
-def evidence(node, excerpt=None):
-    return {"node_id": node.id, "delivery": {
-        "kind": "full" if excerpt is None else "snippet",
-        "content_sha256": hashlib.sha256(node.content.encode("utf-8")).hexdigest(),
-        "delivered_sha256": hashlib.sha256(
-            (node.content if excerpt is None else excerpt).encode("utf-8")
-        ).hexdigest(),
-    }}
 
 
 def count_hashes(patch):

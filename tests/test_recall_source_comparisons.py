@@ -9,11 +9,12 @@ import sys
 from fastmcp import Client
 import pytest
 
-from living_memory.delivery import DeliveryHistory, recall_delivery_records, select_recall_bodies, shape_recall_results
+from living_memory.delivery import DeliveryHistory, select_recall_bodies, shape_recall_results
 from living_memory.models import Node, content_identity
 from living_memory.retrieval import MemoryRecallService, RecallResult
 from living_memory.score_gate import QueryRelevance
 from living_memory.server import _select_distinct_results, create_mcp_server
+from test_delivery_shaping import evidence
 from test_lookup import FakeMCP
 
 
@@ -166,8 +167,7 @@ def test_withheld_and_empty_content_cannot_create_a_collision_or_bearer(view):
 def test_session_repeat_keeps_its_slot_and_delivery_uses_the_first_bearer(gate):
     first, twin, later = row("first"), row("twin"), row("later", "Later fact.")
     first, twin, later = [replace(result, lexical_score=1.0) for result in (first, twin, later)]
-    records = recall_delivery_records([twin], shape([twin]))
-    history = DeliveryHistory([{"node_id": key, "delivery": value} for key, value in records.items()])
+    history = DeliveryHistory([evidence(twin.node)])
     selected, residual = _select_distinct_results(
         [first, twin], [later], 2, history,
         relevance=QueryRelevance([first, twin, later], threshold=0.35) if gate else None,
@@ -181,8 +181,7 @@ def test_session_repeat_keeps_its_slot_and_delivery_uses_the_first_bearer(gate):
 def test_partial_replacement_keeps_a_later_intentional_session_repeat():
     first, filler, twin, repeated = [row(name) for name in ("first", "filler", "twin", "repeated")]
     later = row("later", "Later fact.")
-    records = recall_delivery_records([repeated], shape([repeated]))
-    history = DeliveryHistory([{"node_id": key, "delivery": value} for key, value in records.items()])
+    history = DeliveryHistory([evidence(repeated.node)])
     selected, residual = _select_distinct_results([first, filler, twin, repeated], [later], 4, history)
     assert selected == [first, filler, repeated, later]
     assert residual == [twin]
@@ -282,8 +281,7 @@ def test_native_recall_preserves_selection_history_and_feedback(
 def test_rejected_group_leader_cannot_bear_a_selected_session_repeat():
     rows = [replace(row(str(i), text), lexical_score=float(i != 3)) for i, text in enumerate("AAABBB")]
     repeat = rows[-1]
-    records = recall_delivery_records([repeat], shape([repeat]))
-    history = DeliveryHistory([{"node_id": repeat.node_id, "delivery": records[repeat.node_id]}])
+    history = DeliveryHistory([evidence(repeat.node)])
     twins = {}
     selected, residual = _select_distinct_results(
         rows[:3], rows[3:], 3, history, relevance=QueryRelevance(rows, threshold=0.35), twins=twins,

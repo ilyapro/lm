@@ -8,6 +8,7 @@ full-node diet, provenance compaction, stats trim, sparse entries).
 """
 
 import copy
+import hashlib
 import json
 import tracemalloc
 from typing import Any
@@ -18,7 +19,6 @@ import pytest
 from living_memory import delivery
 from living_memory.delivery import (
     DeliveryHistory,
-    recall_delivery_records,
     CONTEXT_VALUE_CHARS_ENV,
     DEFAULT_CONTEXT_VALUE_MAX_CHARS,
     DEFAULT_PROVENANCE_VALUE_MAX_CHARS,
@@ -112,15 +112,20 @@ def make_result(node: Node, **overrides: Any) -> RecallResult:
     return RecallResult(**defaults)
 
 
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def evidence(node, excerpt=None):
+    return {"node_id": node.id, "delivery": {
+        "kind": "full" if excerpt is None else "snippet",
+        "content_sha256": digest(node.content),
+        "delivered_sha256": digest(node.content if excerpt is None else excerpt),
+    }}
+
+
 def delivered_history(results, ids):
-    records = recall_delivery_records(results, [
-        {"id": row.node.id, "content": row.node.content, "delivery": "full"}
-        for row in results if row.node.id in ids
-    ])
-    return DeliveryHistory([
-        {"node_id": node_id, "delivery": delivery}
-        for node_id, delivery in records.items()
-    ])
+    return DeliveryHistory(evidence(row.node) for row in results if row.node.id in ids)
 
 
 def shape(

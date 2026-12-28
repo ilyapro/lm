@@ -10,11 +10,12 @@ import pytest
 from fixture_vectors import fixture_vector
 from living_memory import delivery, retrieval
 from living_memory.chunking import TextChunk, chunk_text
-from living_memory.delivery import DeliveryHistory, recall_delivery_records, shape_recall_results
+from living_memory.delivery import DeliveryHistory, shape_recall_results
 from living_memory.health_audit import ReadOnlyAuditStore
 from living_memory.models import SourcePassage
 from living_memory.retrieval import MemoryRecallService, RecallResult
 from living_memory.storage import MemoryStore
+from test_delivery_shaping import evidence
 
 
 QUERY = "почему закрыт шлюз"
@@ -256,8 +257,8 @@ def test_semantic_excerpt_session_coverage_validity_and_recipe(tmp_path):
         first = shape([result], correction_refs={node.id: ["visible"]})
         assert first[0]["superseded"] is True
         assert first[0]["superseded_by"] == ["visible"]
-        records = recall_delivery_records([result], first)
-        history = DeliveryHistory([{"node_id": node.id, "delivery": records[node.id]}])
+        assert first[0]["delivery"] == "snippet"
+        history = DeliveryHistory([evidence(node, first[0]["content"])])
         assert shape([result], history=history)[0]["delivery"] == "session_duplicate"
         different = replace(result, semantic_passage=SourcePassage(
             result.semantic_passage.content_fingerprint, 0, 60,

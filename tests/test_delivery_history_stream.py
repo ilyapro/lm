@@ -4,7 +4,6 @@ import asyncio
 from collections.abc import Iterator
 from dataclasses import replace
 import gc
-import hashlib
 import json
 import sqlite3
 import tracemalloc
@@ -17,18 +16,7 @@ from living_memory.delivery import DeliveryHistory
 from living_memory.models import Node
 from living_memory.retrieval import RecallResult, _recall_result_summary
 from living_memory.storage import MemoryStore
-
-
-def digest(text):
-    return hashlib.sha256(text.encode()).hexdigest()
-
-
-def evidence(node, *, excerpt=None):
-    return {"node_id": node.id, "score": 0.75, "delivery": {
-        "kind": "full" if excerpt is None else "snippet",
-        "content_sha256": digest(node.content),
-        "delivered_sha256": digest(node.content if excerpt is None else excerpt),
-    }}
+from test_delivery_shaping import digest, evidence
 
 
 class HistoryCursor:
