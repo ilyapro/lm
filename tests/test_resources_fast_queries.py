@@ -6,12 +6,13 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 import heapq
 import json
+import sqlite3
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from living_memory import resources
+from living_memory import health_audit, resources
 from living_memory.health_audit import (
     _ratio,
     access_metrics,
@@ -467,3 +468,72 @@ def test_consolidated_node_query_counts(tmp_path, fixed_now):
         assert len(_nodes_queries(
             store, lambda: access_metrics(store, scope="project:alpha")
         )) == 2
+
+
+@pytest.mark.parametrize("collision", [False, True])
+def test_density_batches_distant_repeats_and_checks_exact_text(
+    tmp_path, fixed_now, monkeypatch, collision,
+):
+    if collision:
+        monkeypatch.setattr(health_audit, "hash", lambda text: 0, raising=False)
+    with MemoryStore(tmp_path / "pairs.sqlite3") as store:
+        texts = ["same", "other"] + ["я" * 100 + "\0" + str(i) for i in range(600)]
+        with store.connection:
+            store.connection.executemany(
+                """
+                INSERT INTO nodes(id, level, content, content_fingerprint, scope,
+                                  timestamp, created_at, updated_at)
+                VALUES (?, 'trace', ?, ?, 'project:alpha', '2025-01-01', '', '')
+                """,
+                ((str(i), text, str(i // len(texts))) for i, text in enumerate(texts * 6)),
+            )
+        store.connection.execute("PRAGMA query_only = ON")
+        for scope in (None, "project:alpha"):
+            expected = _reference_health(store, scope, window_hours=168, top_stale=5)
+            assert memory_health(store, scope=scope) == expected
+            assert duplicate_density(store, scope=scope) == expected["dedup"]
+            queries = _nodes_queries(store, lambda: duplicate_density(store, scope=scope))
+            assert len(queries) < 20
+
+
+@pytest.mark.parametrize("report", [duplicate_density, memory_health])
+@pytest.mark.parametrize("failure", [False, True])
+def test_density_finishes_in_the_scan_snapshot(tmp_path, report, failure):
+    path = tmp_path / "snapshot.sqlite3"
+    with MemoryStore(path) as writer, health_audit.open_read_only_store(path) as reader:
+        assert writer.connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        for i, text in enumerate(("a", "b", "a")):
+            writer.create_node(node_id=str(i), level="trace", content=text * 200)
+        conn = reader.connection
+        conn.execute("PRAGMA query_only = ON")
+        scanned = 0
+        comparisons = []
+
+        def interleave(cursor, values):
+            nonlocal scanned
+            row = sqlite3.Row(cursor, values)
+            if "rowid" in row.keys() and "content" in row.keys():
+                scanned += 1
+                if scanned == 3:
+                    with writer.connection:
+                        writer.connection.execute("UPDATE nodes SET content = content || id")
+            if row.keys() == ["content"]:
+                comparisons.append(cursor)
+                if failure:
+                    raise sqlite3.OperationalError("comparison failed")
+            return row
+
+        conn.row_factory = interleave
+        if failure:
+            with pytest.raises(sqlite3.OperationalError, match="comparison failed"):
+                report(reader)
+        else:
+            result = report(reader)
+            assert result.get("dedup", result)["distinct_contents"] == 2
+        assert scanned == 3
+        assert len(comparisons) == 1
+        with pytest.raises(sqlite3.ProgrammingError, match="closed cursor"):
+            comparisons[0].fetchone()
+        assert not conn.in_transaction
+        conn.row_factory = sqlite3.Row
+        assert duplicate_density(reader)["distinct_contents"] == 3
