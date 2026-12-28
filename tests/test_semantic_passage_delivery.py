@@ -41,9 +41,16 @@ class QueryEmbedder:
         return fixture_vector([1.0, 0.0, 0.0])
 
 
-def put_match(store, content, start, end, *, scope=SCOPE, level="trace"):
+class LexicalEmbedder(QueryEmbedder):
+    def embed(self, text):
+        return fixture_vector([0.0, 0.0, 0.0])
+
+
+def put_match(store, content, start, end, *, scope=SCOPE, level="trace", sources=()):
     store.set_chunk_embedder(lambda texts: [fixture_vector([0.0, 1.0, 0.0]) for _ in texts])
-    node = store.create_node(level=level, content=content, context={"scope": scope})
+    node = store.create_node(
+        level=level, content=content, context={"scope": scope}, provenance={"source_traces": list(sources)},
+    )
     # Overlapping windows, with the winning window starting inside the clause.
     spans = [(0, min(200, len(content))), (start, end), (max(0, start - 10), end)]
     store.replace_node_chunks(node.id, [
@@ -338,10 +345,6 @@ def test_source_aware_budget_through_mcp(tmp_path, monkeypatch, view, budget, ca
         start = content.index(condition)
         end = len(content) - 1
 
-    class LexicalEmbedder(QueryEmbedder):
-        def embed(self, text):
-            return fixture_vector([0.0, 0.0, 0.0])
-
     embedder = LexicalEmbedder() if case == "lexical_only" else QueryEmbedder()
     monkeypatch.setenv("LIVING_MEMORY_EMBEDDING_BACKEND", "hash")
     monkeypatch.delenv("LM_DELIVERY_SNIPPET_CHARS", raising=False)
@@ -398,3 +401,65 @@ def test_source_aware_budget_through_mcp(tmp_path, monkeypatch, view, budget, ca
     finally:
         mcp.auto_consolidation.close()
         mcp.memory_store.close()
+
+
+@pytest.mark.parametrize("budget", [200, 2400])
+@pytest.mark.parametrize("semantic", [False, True])
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("target", ["quote", "neighbour"])
+def test_evidence_label_in_source_through_mcp(tmp_path, monkeypatch, budget, semantic, legacy, target):
+    import asyncio
+
+    from fastmcp import Client
+    from living_memory import server
+    from living_memory.consolidation import _format_evidence_content
+    from test_transport_identity import _structured
+
+    monkeypatch.setenv("LIVING_MEMORY_EMBEDDING_BACKEND", "hash")
+    monkeypatch.setenv("LM_DELIVERY_SNIPPET_LADDER", str(budget))
+    embedder = QueryEmbedder() if semantic else LexicalEmbedder()
+    monkeypatch.setattr(server, "MemoryRecallService", lambda store: MemoryRecallService(store, embedder=embedder))
+    mcp = server.create_mcp_server(tmp_path / "memory.sqlite3")
+    store = mcp.memory_store
+    context = {"scope": SCOPE}
+    quote = "Never release the lilac seal!"
+    neighbour = "Keep the brass key."
+    b = store.append_trace(neighbour + " " + BACKGROUND * 3, context)
+    a = store.append_trace(BACKGROUND * 3 + f"Log entry:\n- {b.id}: {quote}", context)
+    if legacy:
+        content = f"Evidence: logs (case records, not steps)\n- {a.id}: {a.content}\n- {b.id}: {b.content}"
+    else:
+        content = _format_evidence_content(store, "logs", [b, a])
+    fact, owner = (quote, a) if target == "quote" else (neighbour, b)
+    start = content.index(fact) + len(fact.split()[0]) + 1
+    carrier = put_match(store, content, start, start + 7, level="concept", sources=[a.id, b.id])
+
+    async def scenario():
+        async with Client(mcp) as client:
+            response = _structured(await client.call_tool("memory_recall", {
+                "query": QUERY if semantic else fact, "scope": SCOPE, "depth": 0,
+            }))
+            entry = next(item for item in response["results"] if item["id"] == carrier.id)
+            body = entry["content"]
+            assert entry["delivery"] == "snippet" and len(body) <= budget
+            assert body.startswith("Evidence: logs (case records, not steps)\n")
+            assert fact in body and "[Context omitted]" in body
+            if legacy:
+                assert "[Unverified source labels]" in body
+            else:
+                assert "[Unverified" not in body
+                label = body[:body.index(fact)].rsplit("\n- ", 1)[-1]
+                assert label.startswith(owner.id + ": ")
+                if target == "quote":
+                    assert f"Log entry:\n> - {b.id}: {quote}" in body
+            assert entry["content_ref"] == {"node_id": carrier.id, "full_content_chars": len(content)}
+            lookup = _structured(await client.call_tool("memory_lookup", {"node_ids": [carrier.id, a.id, b.id]}))
+            assert {item["id"]: item["content"] for item in lookup["results"]} == {
+                carrier.id: content, a.id: a.content, b.id: b.content,
+            }
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        mcp.auto_consolidation.close()
+        store.close()
