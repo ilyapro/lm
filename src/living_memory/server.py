@@ -1839,7 +1839,6 @@ def _register_tools(
                         store.attach_recall_map(
                             recall_service.last_recall_event_id,
                             payload,
-                            selection=selection,
                         )
                         response["recall_map"] = (
                             payload if view == "full"

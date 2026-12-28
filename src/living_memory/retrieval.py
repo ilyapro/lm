@@ -1658,7 +1658,7 @@ class MemoryRecallService:
         materializing lightweight results after selection and passage resolution.
         Direct retrieval resolves every scored row and returns full nodes.
         Logging flags independently control the consumption transaction. An
-        optional caller-owned selection serves both the map and delivery receipt.
+        optional caller-owned selection supplies ordered delivery receipts.
         """
         self.last_recall_event_id = None
         self.last_residual = []

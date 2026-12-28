@@ -241,8 +241,7 @@ to the same work supplies one of these signals:
 
 Recalls without maps can supply the first two signals. Only map-bearing events
 contribute offers and markers to the curtail cadence. Global node access
-timestamps and globally aggregated lookup-consumed bits do not establish that
-this consumer used a map.
+timestamps do not establish that this consumer used a map.
 
 The offer begins when the map payload is persisted, either with the recall event
 or during attachment. SQLite records the order of recalls, offers and attributable
@@ -257,7 +256,9 @@ transport unless a confirmed map read selects the originating offer's work.
 The receipt binds just that lookup and returned medoid to a map shown on the
 same transport. A later change to the node does not erase the read.
 An explicit label supports a resumed connection after it recalls under the label.
-The shared corpus delivery ledger serves its own measurement consumers.
+Historical `recall_delivery_history` rows retain their recorded values until
+telemetry expiry. A missing row or a NULL outcome means unmeasured. Use the
+work observations and lookup requests above to establish a follow.
 
 Unreadable history and unknown work do not justify curtailment. The memo can
 delay a history read while the current builder's known offers remain below the
