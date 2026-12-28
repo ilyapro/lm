@@ -101,39 +101,42 @@ class _TraceDensity:
         self.total = 0
         self.first: dict[int, int | str] = {}
         self.lookups = 0
+        self.previous: str | None = None
         self.exact: set[str] = set()
         self.pending: dict[str, int] = {}
 
     def add(self, rowid: int, content: str | None) -> None:
         self.total += 1
-        if content is None:
+        if content is None or content == self.previous:
             return
+        self.previous = content
         # Short strings cost about as much as a hash and rowid.
         if len(content) <= 64:
             self.exact.add(content)
             return
         first = self.first.setdefault(hash(content), rowid)
-        if first == rowid or first == content:
+        if first == rowid:
             return
-        if isinstance(first, str):
-            self.exact.add(content)
-        else:
+        if isinstance(first, int):
             self.pending[content] = first
             if len(self.pending) >= 256:
                 self._compare()
+        elif first != content:
+            self.exact.add(content)
 
     def _compare(self) -> None:
         if not self.pending:
             return
-        # Once lookups outnumber distinct hashes, keep recurring representatives
-        # directly so cycling through a small vocabulary stops issuing queries.
-        keep = self.lookups >= len(self.first)
+        # For a cycling vocabulary, trade additional reads for direct comparison
+        # only after averaging two lookups per distinct hash.
+        keep = self.lookups >= 2 * len(self.first)
+        rowids = set(self.pending.values())
+        self.lookups += len(rowids)
         with closing(self.connection.execute(
             "SELECT content FROM json_each(?) AS ids JOIN nodes ON nodes.rowid = ids.value",
-            (json.dumps(list(set(self.pending.values()))),),
+            (json.dumps(sorted(rowids)),),
         )) as rows:
             for (content,) in rows:
-                self.lookups += 1
                 if keep:
                     self.first[hash(content)] = content
                 self.pending.pop(content, None)
