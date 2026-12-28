@@ -182,14 +182,27 @@ def test_schema_transition_keeps_current_cited_evidence_and_its_age(store, clock
     consolidate(store, "schema")
     current = store.get_node(owner.id)
     assert current.level == "schema"
-    expected = {**{trace.id: stamp(10) for trace in traces[1:]}, **{trace.id: stamp(12) for trace in declared}}
+    expected = {
+        **{trace.id: stamp(10) for trace in traces[1:]},
+        **{trace.id: stamp(12) for trace in declared},
+    }
     assert current.provenance["source_coverage"] == expected
     assert current.source_traces == sorted(expected)
     assert current.context["procedure"] == [trace.content for trace in declared]
 
+    assert current.provenance["source_selection"]["excluded_sources"] == {
+        traces[0].id: f"replaced-by:{declared[0].id}",
+    }
+
+    # The superseded trace decayed at the end of the transition pass.
     clock[0] = 13
+    consolidate(store, "schema")
+    stable = store.get_node(owner.id)
+    assert stable.provenance["source_selection"]["excluded_sources"] == {}
+    assert stable.provenance["source_coverage"] == expected
+    clock[0] = 14
     assert not consolidate(store, "schema").schemas_updated
-    assert store.get_node(owner.id) == current
+    assert store.get_node(owner.id) == stable
 
 
 @pytest.mark.parametrize("kind", ["cluster", "schema", "evidence"])
