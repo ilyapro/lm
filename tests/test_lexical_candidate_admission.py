@@ -382,6 +382,65 @@ def test_broad_discovery_scans_distinct_winners_once(tmp_path):
         assert sum("nodes_fts MATCH" in sql for sql in statements) == 1
 
 
+@pytest.mark.parametrize("analyzed", [False, True])
+@pytest.mark.parametrize("restricted", [False, True])
+@pytest.mark.parametrize("all_tied", [False, True])
+def test_warm_partitions_send_only_tied_limits_to_sqlite(
+    tmp_path, monkeypatch, analyzed, restricted, all_tied,
+):
+    monkeypatch.setattr(storage, "_ACTIVE_NODE_META_MIN_NODES", 0)
+    with MemoryStore(tmp_path / "ties.sqlite3") as store:
+        # Equal BM25 throughout. In the mixed case only project and whole-store
+        # ranks 3 and 4 tie on both secondary keys.
+        for scope, scores in (
+            (SCOPE, ((.9, .7), (.8, .7), (.8, .6), (.8, .6))),
+            ("global", ((.4, .7), (.3, .7), (.2, .7), (.1, .7))),
+        ):
+            for index, (confidence, usefulness) in enumerate(scores):
+                put(store, f"{scope[0]}{4-index}", scope=scope, stats={} if all_tied else {
+                    "confidence": confidence, "usefulness_score": usefulness,
+                })
+        if analyzed:
+            store.connection.execute("ANALYZE")
+        plan = resolve_scope(scope=SCOPE if restricted else None, ambient_context={"project": "lexical"})
+        scopes = plan.search_scopes if restricted else (*plan.named_scopes, None)
+        with store.read_snapshot():
+            assert store._get_active_node_meta() is not None
+            expected = {
+                size: [(row["id"], row["score"]) for scope in scopes
+                       for row in store._search_content_rows(
+                           QUERY, projection="n.id", level=None, scope=scope, limit=size,
+                       )]
+                for size in (3, 2, 4)
+            }
+            statements = []
+            store.connection.set_trace_callback(statements.append)
+            try:
+                assert store.recall_content_ids_by_limit(QUERY, plan, tuple(expected)) == expected
+            finally:
+                store.connection.set_trace_callback(None)
+            tied = 3 * len(scopes) if all_tied else 2 * (len(scopes) - 1)
+            assert sum("nodes_fts MATCH" in sql for sql in statements) == 1 + tied
+
+
+def test_failed_partition_still_uses_individual_fast_search(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "_ACTIVE_NODE_META_MIN_NODES", 0)
+    with MemoryStore(tmp_path / "fallback.sqlite3") as store:
+        put(store, "local")
+        put(store, "shared", scope="global", stats={"confidence": 0.1})
+        plan = resolve_scope(scope=SCOPE)
+        expected = [row for scope in plan.search_scopes
+                    for row in store.search_content_ids(QUERY, scope=scope)]
+
+        def mixed_types(*args, **kwargs):
+            raise TypeError
+
+        monkeypatch.setattr(store, "_partitioned_content_winners", mixed_types)
+        monkeypatch.setattr(store, "_search_content_rows", lambda *a, **kw: pytest.fail("unexpected SQL"))
+        with store.read_snapshot():
+            assert list(store.iter_recall_content_ids(QUERY, plan, limit=10)) == expected
+
+
 def test_broad_discovery_preserves_storage_order_and_projection_errors(tmp_path):
     with MemoryStore(tmp_path / "projection.sqlite3") as store:
         plan = ScopePlan("global", (SCOPE, "global", "*"))
