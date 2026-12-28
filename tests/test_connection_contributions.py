@@ -211,3 +211,121 @@ def test_stale_outer_snapshot_cannot_overwrite_concurrent_contribution(graph, co
                 contribute(left, source, target, weight=.5, metadata={"left": True})
         assert left.get_connection(committed.id) == committed
         assert not left.connection.in_transaction
+
+
+@pytest.mark.parametrize("history", [
+    {"basis": "implicit_recall_feedback"},
+    {"basis": "implicit_recall_feedback", "kind": "content_reference"},
+    {"rule": "R4b", "files": ["gone"]},
+    {"kind": "duplicate_content"},
+    {"value": True, "extra": {"old": 1}},
+])
+def test_related_batch_matches_ordered_writer(graph, history, monkeypatch):
+    store, source, target = graph
+    first = store.create_connection(source, target, "related", weight=.94, metadata=history)
+    edges = [
+        (source, target, .1234565, {"basis": "cluster", "value": 1}),
+        (target, source, -1., {"value": None}),
+        (source, target, .6543217, {"value": 1., "tag": True}),
+        (source, target, .2, {"tag": True}),
+        (target, source, 2., {"extra": "new"}),
+    ]
+    monkeypatch.setattr(storage, "_utc_now", lambda: "2099-01-01T00:00:00Z")
+    monkeypatch.setattr(storage, "new_ulid", lambda: "reverse")
+    with pytest.raises(RuntimeError, match="undo"):
+        with store.transaction():
+            for left, right, weight, meta in edges:
+                store.create_connection(left, right, "related", weight=weight, metadata=meta, merge=True)
+            expected = list(store.connection.iterdump())
+            raise RuntimeError("undo")
+    assert store.get_connection(first.id) == first
+    with store.transaction():
+        store.merge_related_edges(edges)
+    assert list(store.connection.iterdump()) == expected
+
+
+def test_related_batch_reads_only_requested_pairs_and_keeps_repeats_current(graph):
+    store, source, target = graph
+    other = store.append_trace("Unrelated pier").id
+    stray = store.create_connection(source, other, "related")
+    with store.transaction():
+        store.connection.execute("UPDATE connections SET weight = 'bad' WHERE id = ?", (stray.id,))
+        edge = (source, target, .6, {"keep": True})
+        following = (target, other, .4, {"keep": False})
+        reads = []
+        store.connection.set_trace_callback(reads.append)
+        try:
+            store.merge_related_edges([edge, following, (source, target, .2, {"add": True})])
+        finally:
+            store.connection.set_trace_callback(None)
+        pair_reads = [sql for sql in reads if "FROM connections" in sql or "JOIN connections" in sql]
+        assert len(pair_reads) == 1
+        merged, = store.list_connections(source_id=source, target_id=target)
+        assert merged.weight == .6 and merged.metadata == {"keep": True, "add": True}
+        before = store.connection.total_changes
+        store.merge_related_edges([edge] * 500)
+        assert store.connection.total_changes == before
+
+
+def test_related_batch_preserves_empty_historical_metadata(graph):
+    store, source, target = graph
+    edge = store.create_connection(source, target, "related", weight=.7)
+    with store.transaction():
+        store.connection.execute("UPDATE connections SET metadata = X'' WHERE id = ?", (edge.id,))
+        before = store.connection.total_changes
+        store.merge_related_edges([(source, target, .5, {})])
+        assert store.connection.total_changes == before
+        assert store.get_connection(edge.id) == edge
+
+
+def test_related_batch_uses_current_transaction_snapshot(graph):
+    store, source, target = graph
+    edge = (source, target, .4, {"left": True})
+    with MemoryStore(store.db_path) as right:
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            with store.transaction():
+                store.list_connections()
+                committed = right.create_connection(source, target, "related", weight=.9, metadata={"right": True})
+                store.merge_related_edges([edge])
+        assert store.get_connection(committed.id) == committed
+        with store.transaction():
+            store.merge_related_edges([edge])
+        merged = store.get_connection(committed.id)
+        assert merged.weight == .9 and merged.metadata == {"left": True, "right": True}
+
+
+def test_related_batch_rolls_back_on_invalid_history_or_missing_endpoint(graph):
+    store, source, target = graph
+    bad = store.create_connection(target, source, "related")
+    with store.transaction():
+        store.connection.execute("UPDATE connections SET metadata = '{' WHERE id = ?", (bad.id,))
+    before = list(store.connection.iterdump())
+    for last, error in [(source, ValueError), ("missing", KeyError)]:
+        with pytest.raises(error), store.transaction():
+            store.merge_related_edges([(source, target, .7, {}), (target, last, .8, {})])
+        assert list(store.connection.iterdump()) == before
+        assert not store.connection.in_transaction
+
+
+def test_related_batch_follows_unchanged_exact_copy_inside_savepoint(graph, monkeypatch):
+    store, _, target = graph
+    copy = store.append_trace(store.get_node(target).content)
+    edge, = store.list_connections(source_id=copy.id, target_id=target)
+    anchor = query_anchors.upsert_anchor(store, "exit", "global", [1., 0.], []).anchor
+    store.upsert_query_anchor_edge(anchor.id, target, weight=.2)
+    follow = store._follow_replacement_with_anchor_edges
+
+    def fail(*args, **kwargs):
+        follow(*args, **kwargs)
+        raise RuntimeError("anchor fault")
+
+    same = [(copy.id, target, edge.weight, edge.metadata)]
+    with store.transaction():
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_follow_replacement_with_anchor_edges", fail)
+            with pytest.raises(RuntimeError, match="anchor fault"):
+                store.merge_related_edges(same)
+        assert store.list_query_anchor_edges(anchor_id=anchor.id)[0].target_id == target
+        store.merge_related_edges(same)
+        assert store.list_query_anchor_edges(anchor_id=anchor.id)[0].target_id == copy.id
+    assert store.get_connection(edge.id) == edge

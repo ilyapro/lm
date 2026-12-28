@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from heapq import heappush, heappushpop, heapreplace, nlargest
-from itertools import chain, groupby, pairwise
+from itertools import batched, chain, groupby, pairwise
 from pathlib import Path
 from threading import RLock
 from typing import Any, Literal, TypeVar
@@ -4083,79 +4083,147 @@ class MemoryStore:
         """Apply one edge write inside the caller's transaction."""
 
         self._validate_connection_type(relation_type)
-        existing = None
         metadata_data = dict(metadata or {})
+        existing = None
         if merge:
-            row = self._conn.execute(
+            existing = self._conn.execute(
                 """
                 SELECT * FROM connections
                 WHERE source_id = ? AND target_id = ? AND type = ?
                 """,
                 (source_id, target_id, relation_type),
             ).fetchone()
-            if row is not None:
-                existing = _connection_from_row(row)
-                previous_weight = existing.weight
-                if existing.type == "related" and has_file_evidence(existing.metadata):
+        row = self._write_connection(
+            source_id, target_id, relation_type, weight, metadata_data,
+            (existing["weight"], existing["metadata"]) if existing is not None else None,
+            merge=merge, validate_endpoints=validate_endpoints,
+        )
+        return _connection_from_row(existing if row is None else row)
+
+    def merge_related_edges(
+        self, edges: Sequence[tuple[str, str, float, dict[str, Any]]],
+    ) -> None:
+        """Read exact pairs and apply contributions in order.
+
+        Only the enclosing transaction keeps a batch read current. Without
+        one, reserve a writer separately for each contribution.
+        """
+        if not self._conn.in_transaction:
+            for source, target, weight, metadata in edges:
+                self.create_connection(
+                    source, target, "related", weight=weight, metadata=metadata, merge=True,
+                )
+            return
+
+        # Short, repeatable VALUES statements bound preparation cost on large clusters.
+        for batch in batched(edges, 64):
+            current: dict[tuple[str, str], tuple[float, str] | None] = {
+                (source, target): None for source, target, _, _ in batch
+            }
+            values = ",".join(["(?,?)"] * len(current))
+            rows = self._conn.cursor()
+            rows.row_factory = None
+            rows.execute(
+                f"""
+                WITH wanted(s, t) AS (VALUES {values})
+                SELECT s, t, c.weight, c.metadata
+                FROM wanted CROSS JOIN connections c
+                ON c.source_id = s AND c.target_id = t AND c.type = 'related'
+                """,
+                tuple(chain.from_iterable(current)),
+            )
+            for source, target, weight, raw in rows:
+                current[source, target] = weight, raw
+            for source, target, weight, metadata in batch:
+                row = self._write_connection(
+                    source, target, "related", weight, metadata, current[source, target],
+                    merge=True, validate_endpoints=True, batch=True,
+                )
+                if row is not None:
+                    current[source, target] = row["weight"], row["metadata"]
+
+    def _write_connection(
+        self, source_id: str, target_id: str, relation_type: ConnectionType,
+        weight: float, metadata_data: dict[str, Any], existing: tuple[float, str] | None,
+        *, merge: bool, validate_endpoints: bool, batch: bool = False,
+    ) -> sqlite3.Row | None:
+        """Return the written row, or None when the existing row is retained."""
+        previous_json = metadata_json = None
+        if existing is not None:
+            stored_weight, raw = existing
+            previous_weight = float(stored_weight)
+            if batch and raw == _json_dumps(metadata_data) and not has_file_evidence(metadata_data):
+                # Identical canonical metadata needs neither decoding nor merging.
+                previous_json = metadata_json = raw
+            else:
+                previous = _connection_metadata(raw)
+                if relation_type == "related" and has_file_evidence(previous):
                     previous_weight = self._conn.execute(
-                        f"SELECT {checked_weight_sql()} FROM connections WHERE id = ?", (existing.id,),
+                        f"SELECT {checked_weight_sql()} FROM connections"
+                        " WHERE source_id = ? AND target_id = ? AND type = 'related'",
+                        (source_id, target_id),
                     ).fetchone()[0]
                 if (is_semantic_relation(relation_type, metadata_data)
-                        and (previous_weight is None
-                             or not is_semantic_relation(existing.type, existing.metadata))):
-                    # Fresh semantic evidence replaces technical history; the
-                    # old marker and weight do not describe this contribution.
+                        and (previous_weight is None or not is_semantic_relation(relation_type, previous))):
+                    # Technical history supplies neither weight nor provenance.
                     existing = None
                 else:
-                    weight = max(float(weight), previous_weight or 0.0)
-                    metadata_data = {**existing.metadata, **metadata_data}
+                    previous_json = _json_dumps(previous)
+                    metadata_data = {**previous, **metadata_data}
+            if existing is not None:
+                weight = max(float(weight), previous_weight or 0.0)
+        if merge:
             weight = round(min(1.0, max(0.0, float(weight))), 6)
 
-        # An existing edge's foreign keys already establish both endpoints.
-        # New edges and replacement writes validate identity without node payloads.
         if validate_endpoints and existing is None:
             for node_id in (source_id, target_id):
                 if self._conn.execute("SELECT 1 FROM nodes WHERE id = ?", (node_id,)).fetchone() is None:
                     raise KeyError(node_id)
 
-        now = _utc_now()
-        metadata_json = _json_dumps(metadata_data)
-        if (existing is not None and weight == existing.weight
-                and metadata_json == _json_dumps(existing.metadata)):
-            connection = existing
-        else:
-            row = self._conn.execute(
-                """
-                INSERT INTO connections (
-                    id, source_id, target_id, type, weight, metadata, created_at, updated_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(source_id, target_id, type) DO UPDATE SET
-                    weight = excluded.weight,
-                    metadata = excluded.metadata,
-                    updated_at = excluded.updated_at
-                RETURNING *
-                """,
-                (
-                    new_ulid(),
-                    source_id,
-                    target_id,
-                    relation_type,
-                    float(weight),
-                    metadata_json,
-                    now,
-                    now,
-                ),
-            ).fetchone()
-            connection = _connection_from_row(row)
-        duplicate = (
+        metadata_json = metadata_json or _json_dumps(metadata_data)
+        unchanged = existing is not None and weight == existing[0] and metadata_json == previous_json
+        copy_marker = (
             relation_type in ("related", "supersedes")
             and metadata_data.get("kind") == _DUPLICATE_CONTENT_KIND
-            and any(node.id == source_id for node in self.list_duplicate_replacements(target_id))
         )
-        if is_correction(relation_type, metadata_data) or duplicate:
-            self._follow_replacement_with_anchor_edges(source_id, target_id, now=now)
-        return connection
+        correction = is_correction(relation_type, metadata_data)
+        if unchanged and not (copy_marker or correction):
+            return None
+
+        # A batch keeps the same per-write savepoint as create_connection.
+        with self.transaction() if batch else nullcontext():
+            now = _utc_now()
+            row = None
+            if not unchanged:
+                row = self._conn.execute(
+                    """
+                    INSERT INTO connections (
+                        id, source_id, target_id, type, weight, metadata, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(source_id, target_id, type) DO UPDATE SET
+                        weight = excluded.weight,
+                        metadata = excluded.metadata,
+                        updated_at = excluded.updated_at
+                    RETURNING *
+                    """,
+                    (
+                        new_ulid(),
+                        source_id,
+                        target_id,
+                        relation_type,
+                        float(weight),
+                        metadata_json,
+                        now,
+                        now,
+                    ),
+                ).fetchone()
+            duplicate = copy_marker and any(
+                node.id == source_id for node in self.list_duplicate_replacements(target_id)
+            )
+            if correction or duplicate:
+                self._follow_replacement_with_anchor_edges(source_id, target_id, now=now)
+            return row
 
     def _follow_replacement_with_anchor_edges(
         self, source_id: str, target_id: str, *, now: str
@@ -4407,60 +4475,6 @@ class MemoryStore:
                 endpoint = conn.source_id if by == "source" else conn.target_id
                 result[endpoint].append(conn)
         return result
-
-    def read_related_edge_states(
-        self,
-        *,
-        source_id: str | None = None,
-        source_ids: Iterable[str] | None = None,
-        target_ids: Iterable[str] | None = None,
-    ) -> dict[tuple[str, str], tuple[float, str]]:
-        """Read raw ``(weight, metadata_json)`` for existing ``related`` edges.
-
-        Unfiltered read used by batch diff-only merge writers to skip unchanged
-        edges without losing non-semantic, file-evidence, or duplicate rows.
-        """
-        sources = [source_id] if source_id is not None else list(dict.fromkeys(source_ids or ()))
-        if not sources:
-            return {}
-        targets = list(dict.fromkeys(target_ids)) if target_ids is not None else None
-        if targets is not None and not targets:
-            return {}
-
-        states: dict[tuple[str, str], tuple[float, str]] = {}
-        if targets is None:
-            for batch in _node_read_batches(sources, batch_size=900):
-                placeholders = ",".join("?" for _ in batch)
-                rows = self._conn.execute(
-                    f"SELECT source_id, target_id, weight, metadata"
-                    f" FROM connections INDEXED BY idx_connections_source_type"
-                    f" WHERE source_id IN ({placeholders}) AND type = 'related'",
-                    batch,
-                ).fetchall()
-                for row in rows:
-                    states[(str(row["source_id"]), str(row["target_id"]))] = (
-                        float(row["weight"]),
-                        str(row["metadata"]),
-                    )
-            return states
-
-        for src_batch in _node_read_batches(sources, batch_size=450):
-            src_ph = ",".join("?" for _ in src_batch)
-            for tgt_batch in _node_read_batches(targets, batch_size=450):
-                tgt_ph = ",".join("?" for _ in tgt_batch)
-                rows = self._conn.execute(
-                    f"SELECT source_id, target_id, weight, metadata"
-                    f" FROM connections INDEXED BY idx_connections_source_type"
-                    f" WHERE source_id IN ({src_ph}) AND type = 'related'"
-                    f" AND target_id IN ({tgt_ph})",
-                    [*src_batch, *tgt_batch],
-                ).fetchall()
-                for row in rows:
-                    states[(str(row["source_id"]), str(row["target_id"]))] = (
-                        float(row["weight"]),
-                        str(row["metadata"]),
-                    )
-        return states
 
     def list_duplicate_replacements(self, node_id: str) -> list[Node]:
         """Live exact copies, separately from semantic corrections."""
@@ -13169,8 +13183,7 @@ def _is_session_instance_scope(scope: str) -> bool:
     return scope > _SESSION_SCOPE_PREFIX and scope < _SESSION_SCOPE_UPPER
 
 
-def _json_dumps(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+_json_dumps = json.JSONEncoder(ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode
 
 
 def _in_delivery_window(row: sqlite3.Row, earliest: datetime, latest: datetime) -> bool:
@@ -13601,13 +13614,16 @@ def _node_from_row(row: sqlite3.Row, *, include_embedding: bool = True) -> Node:
     )
 
 
+def _connection_metadata(raw: str | bytes) -> dict[str, Any]:
+    return {} if not raw or raw == "{}" else _json_loads(raw, {})
+
+
 def _connection_from_row(row: sqlite3.Row) -> Connection:
     try:
         checked = row["checked_weight"]
     except IndexError:
         checked = None
-    raw_meta = row["metadata"]
-    metadata = {} if (not raw_meta or raw_meta == "{}") else _json_loads(raw_meta, {})
+    metadata = _connection_metadata(row["metadata"])
     return Connection(
         id=str(row["id"]),
         source_id=str(row["source_id"]),

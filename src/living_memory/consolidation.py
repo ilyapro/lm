@@ -32,7 +32,6 @@ from datetime import UTC, datetime
 from itertools import islice
 from math import ceil, log1p
 from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Sequence
-import json
 import logging
 import os
 import re
@@ -47,15 +46,11 @@ from living_memory.query_anchors import MAX_SUPERSEDES_CHAIN_DEPTH, resolve_repl
 from living_memory.relations import (
     CLUSTER_MEMBERSHIP_WEIGHT,
     DERIVED_FROM_WEIGHT,
-    has_file_evidence,
     is_correction,
-    is_semantic_relation,
 )
 from living_memory.scope import normalize_scope
 from living_memory.storage import (
     MemoryStore,
-    _DUPLICATE_CONTENT_KIND,
-    _json_dumps,
     _node_read_batches,
     _record_embedding_space,
     new_ulid,
@@ -1785,9 +1780,9 @@ def _connect_schema_to_traces(
         # (cluster/co_access bases) stay unannotated by design.
         **DERIVED_FROM_ANNOTATION,
     }
-    desired = [(schema.id, trace.id, DERIVED_FROM_WEIGHT, metadata) for trace in trace_list]
-    existing = store.read_related_edge_states(source_id=schema.id)
-    _merge_related_edges(store, desired, existing)
+    store.merge_related_edges([
+        (schema.id, trace.id, DERIVED_FROM_WEIGHT, metadata) for trace in trace_list
+    ])
 
 
 def _embedding_space(node: Node) -> str | None:
@@ -3492,53 +3487,6 @@ def _accept_cluster_match(score: float, strategy: str) -> bool:
     return score >= JACCARD_SIMILARITY_THRESHOLD
 
 
-def _merge_related_edges(
-    store: MemoryStore,
-    edges: Sequence[tuple[str, str, float, dict[str, Any]]],
-    existing_states: Mapping[tuple[str, str], tuple[float, str]],
-) -> None:
-    """Apply merge=True ``related`` upserts only for missing or changed rows."""
-    states = dict(existing_states)
-    for source_id, target_id, weight, metadata in edges:
-        key = (source_id, target_id)
-        current = states.get(key)
-        if current is not None:
-            existing_weight, raw_meta = current
-            incoming_json = _json_dumps(metadata)
-            if raw_meta == incoming_json:
-                merged_weight = round(min(1.0, max(0.0, max(float(weight), existing_weight))), 6)
-                if merged_weight == existing_weight:
-                    continue
-            else:
-                try:
-                    existing_meta = json.loads(raw_meta)
-                except (TypeError, ValueError):
-                    existing_meta = None
-                if (
-                    isinstance(existing_meta, dict)
-                    and not has_file_evidence(existing_meta)
-                    and is_semantic_relation("related", existing_meta)
-                    and existing_meta.get("kind") != _DUPLICATE_CONTENT_KIND
-                ):
-                    merged_weight = round(min(1.0, max(0.0, max(float(weight), existing_weight))), 6)
-                    merged_meta = {**existing_meta, **metadata}
-                    if (
-                        merged_weight == existing_weight
-                        and _json_dumps(merged_meta) == _json_dumps(existing_meta)
-                    ):
-                        continue
-        conn = store.create_connection(
-            source_id,
-            target_id,
-            "related",
-            merge=True,
-            weight=weight,
-            metadata=metadata,
-        )
-        if conn is not None:
-            states[key] = (conn.weight, _json_dumps(conn.metadata))
-
-
 def _update_edge_weights_from_co_access(
     store: MemoryStore, concept: Node, traces: Iterable[Node]
 ) -> None:
@@ -3547,7 +3495,7 @@ def _update_edge_weights_from_co_access(
         return
 
     max_access = max((trace.access_count for trace in trace_list), default=0)
-    source_edges = [
+    edges = [
         (
             concept.id,
             trace.id,
@@ -3556,29 +3504,21 @@ def _update_edge_weights_from_co_access(
         )
         for trace in trace_list
     ]
-    existing_source_edges = store.read_related_edge_states(source_id=concept.id)
-    _merge_related_edges(store, source_edges, existing_source_edges)
 
     co_accessed = sorted(
         (trace for trace in trace_list if trace.access_count > 0),
         key=lambda trace: (-trace.access_count, trace.id),
     )[:20]
-    pair_edges: list[tuple[str, str, float, dict[str, Any]]] = []
     for index, left in enumerate(co_accessed):
         for right in co_accessed[index + 1 :]:
             source_id, target_id = sorted((left.id, right.id))
-            pair_edges.append((
+            edges.append((
                 source_id,
                 target_id,
                 _pair_edge_weight(left, right, max_access),
                 {"basis": "co_access", "left": left.access_count, "right": right.access_count},
             ))
-    if pair_edges:
-        pair_existing = store.read_related_edge_states(
-            source_ids={src for src, _, _, _ in pair_edges},
-            target_ids={tgt for _, tgt, _, _ in pair_edges},
-        )
-        _merge_related_edges(store, pair_edges, pair_existing)
+    store.merge_related_edges(edges)
 
 
 def _source_edge_weight(trace: Node, max_access: int) -> float:
