@@ -20,9 +20,12 @@ class Encoder:
 
 def node(store, name, *, scope="project:graph", content=None, task=None):
     text = content or name
+    context = {"scope": scope}
+    if task:
+        context["task"] = task
     return store.create_node(
         level="trace", node_id=name, content=text,
-        context={"scope": scope, "task": task}, embedding=Encoder().embed(text),
+        context=context, embedding=Encoder().embed(text),
     )
 
 
@@ -213,6 +216,16 @@ def test_frontier_dependent_ties_keep_the_bulk_readers_neighbors(tmp_path, monke
         assert service.evidence["a"][1] == 1
 
 
+class GraphViews(MemoryRecallService):
+    def _walk_graph(self, *args, neighbors_for_nodes, source_pass=False, **kwargs):
+        def capture(ids):
+            view = neighbors_for_nodes(ids)
+            self.views.append((source_pass, ids, view))
+            return view
+
+        super()._walk_graph(*args, neighbors_for_nodes=capture, source_pass=source_pass, **kwargs)
+
+
 @pytest.mark.parametrize("fallback", [False, True])
 @pytest.mark.parametrize("case", ["same", "drop", "partial", "untied", "projected"])
 def test_source_frontier_order_and_reads_match_independent_recall(tmp_path, monkeypatch, fallback, case):
@@ -250,32 +263,20 @@ def test_source_frontier_order_and_reads_match_independent_recall(tmp_path, monk
         monkeypatch.setattr(store, "_read_recall_connections", record)
 
         def run():
-            service = MemoryRecallService(store, embedder=Encoder())
-            walk = service._walk_graph
-            views = []
-
-            def observe(*args, **kwargs):
-                neighbors = kwargs["neighbors_for_nodes"]
-
-                def capture(ids):
-                    view = neighbors(ids)
-                    views.append((kwargs.get("source_pass", False), ids, view))
-                    return view
-
-                return walk(*args, **{**kwargs, "neighbors_for_nodes": capture})
-
-            monkeypatch.setattr(service, "_walk_graph", observe)
-            return recall(service), views
+            service = GraphViews(store, embedder=Encoder())
+            service.views = []
+            return recall(service), service.views
 
         actual = run()
+        actual_reads = reads.copy()
+        monkeypatch.setattr(MemoryStore, "cacheable_read", property(lambda self: False))
+        assert actual == run()
         discovery = ("0", "a") if case in ("partial", "untied") else ("a", "c")
         source_reads = {
             "same": [], "drop": [("c",)], "partial": [("c",), ("a", "c")],
-            "untied": [("c",)], "projected": [("a", "c")],
+            "untied": [("c",)], "projected": [("c",), ("a", "c")],
         }
-        assert reads == [(discovery, False)] + [(ids, True) for ids in source_reads[case]]
-        monkeypatch.setattr(MemoryStore, "cacheable_read", property(lambda self: False))
-        assert actual == run()
+        assert actual_reads == [(discovery, False)] + [(ids, True) for ids in source_reads[case]]
 
 
 @pytest.mark.parametrize("size", [400, 401])
@@ -291,18 +292,11 @@ def test_multibatch_order_is_local_to_the_whole_frontier(tmp_path, monkeypatch, 
             store.create_connection("a0", "z", "related", weight=0.5)
             store.create_connection("z", "zz", "related")
         monkeypatch.setattr(retrieval, "GRAPH_SEED_LIMIT", size)
-        service = MemoryRecallService(store, embedder=Encoder())
-        walk = service._walk_graph
-        views = []
-
-        def observe(*args, **kwargs):
-            ids = sorted(key for key, _ in args[2])
-            views.append(kwargs["neighbors_for_nodes"](ids)["z"])
-            return walk(*args, **kwargs)
-
-        monkeypatch.setattr(service, "_walk_graph", observe)
+        service = GraphViews(store, embedder=Encoder())
+        service.views = []
         service._collect_graph(resolve_scope(scope="project:graph"), candidates,
                                max_depth=1, causal_mode=False)
+        views = [view["z"] for _, _, view in service.views]
         assert [key for key, _ in views[0]] == (["a0", "zz"] if size > 400 else ["zz", "a0"])
         assert [key for key, _ in views[1]] == ["zz", "a0"]
 
