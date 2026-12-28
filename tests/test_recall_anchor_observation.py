@@ -216,7 +216,9 @@ def test_revalidate_mixed_candidates_in_rank_order_before_target_reads():
     with MemoryStore(":memory:") as store:
         populate(store)
         with store.transaction():
-            store.connection.execute("UPDATE query_anchors SET encoder_id = NULL WHERE id LIKE 'anchor-%' AND id != 'anchor-0'")
+            store.connection.execute(
+                "UPDATE query_anchors SET encoder_id = NULL WHERE id LIKE 'anchor-%' AND id != 'anchor-0'"
+            )
             store.connection.execute("UPDATE query_anchors SET embedding = x'00' WHERE id = 'anchor-4'")
             store.connection.execute("UPDATE query_anchor_edges SET hits = 'bad' WHERE anchor_id = 'anchor-1'")
         service = MemoryRecallService(store, embedder=Encoder())
@@ -227,6 +229,8 @@ def test_revalidate_mixed_candidates_in_rank_order_before_target_reads():
         expected = qa.match_anchors(store, fixture_vector(query.embedding), plan, limit=3, historical_scores=scores)
         assert [m.anchor.id for m in expected] == ["anchor-0", "anchor-2", "anchor-3"]
         assert all(m.anchor.embedding for m in expected)
+        # Prepare the vector scan before limiting the match and target batches.
+        service._match_query_anchors(plan, query, limit=1, include_targets=False)
         store.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 2)
         actual = service._match_query_anchors(plan, query, limit=3)
         assert [m.anchor.query for m in actual] == [None, "anchor-2", "anchor-3"]

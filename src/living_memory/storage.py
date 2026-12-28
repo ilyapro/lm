@@ -10765,8 +10765,9 @@ class MemoryStore:
             return states
         for batch in _node_read_batches(anchor_ids, batch_size=self._variable_batch_size()):
             # Reuse ID bindings so even a mixed batch only reads historical text.
-            params = [f"?{i}" for i in range(1, len(batch) + 1)]
-            historical = [param for key, param in zip(batch, params) if key in historical_ids]
+            params = {f"a{i}": key for i, key in enumerate(batch)}
+            ids = ",".join(f":{name}" for name in params)
+            historical = [f":{name}" for name, key in params.items() if key in historical_ids]
             text = f"CASE WHEN id IN ({','.join(historical)}) THEN query END" if historical else "NULL"
             # Without encoder_id only historical nominations are possible.
             encoder = "encoder_id" if len(historical) < len(batch) or self._anchor_has_encoder() else "NULL"
@@ -10774,8 +10775,8 @@ class MemoryStore:
                 f"""SELECT id, scope, decayed, {encoder}, {text}, created_at, updated_at,
                            dimensions, CASE WHEN typeof(embedding) = 'blob' THEN length(embedding) END,
                            reinforcement_count, usefulness_score
-                    FROM {QUERY_ANCHOR_TABLE} WHERE id IN ({','.join(params)})""",
-                batch,
+                    FROM {QUERY_ANCHOR_TABLE} WHERE id IN ({ids})""",
+                params,
             )
             for key, scope, decayed, space, query, created, updated, dims, size, count, score in rows:
                 # Preserve full-row decoding errors, including for historical vectors.
