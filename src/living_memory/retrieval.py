@@ -3867,9 +3867,6 @@ class _LexicalMatcher:
         "_identifier_terms",
         "_ascii_identifier_terms",
         "_all_ident_ascii",
-        "_identifier_set",
-        "_prefix_targets",
-        "_ascii_prefix_targets",
         "_prefix_entries",
         "_ascii_prefix_entries",
         "_token_terms",
@@ -3888,11 +3885,8 @@ class _LexicalMatcher:
             self._identifier_terms: tuple[str, ...] = ()
             self._ascii_identifier_terms: tuple[str, ...] = ()
             self._all_ident_ascii = True
-            self._identifier_set: frozenset[str] = frozenset()
-            self._prefix_targets: tuple[tuple[str, frozenset[str]], ...] = ()
-            self._ascii_prefix_targets: tuple[tuple[str, frozenset[str]], ...] = ()
             self._prefix_entries: tuple[tuple[str, int, str | None, str | None, frozenset[str]], ...] = ()
-            self._ascii_prefix_entries: tuple[tuple[str, int, str | None, str | None, frozenset[str]], ...] = ()
+            self._ascii_prefix_entries = self._prefix_entries
             self._token_terms: frozenset[str] = frozenset()
             return
 
@@ -3920,53 +3914,38 @@ class _LexicalMatcher:
         self._identifier_terms = tuple(identifiers)
         self._ascii_identifier_terms = tuple(ident for ident in identifiers if ident.isascii())
         self._all_ident_ascii = len(self._ascii_identifier_terms) == len(self._identifier_terms)
-        self._identifier_set = frozenset(identifiers)
         self._token_terms = frozenset(token_terms)
 
-        raw_prefixes: dict[str, set[str]] = {}
+        raw_prefixes: dict[str, set[str]] = defaultdict(set)
         for term in token_terms:
-            raw_prefixes.setdefault(term, set()).add(term)
+            raw_prefixes[term].add(term)
             for key in _SYNONYM_KEYS_BY_CANONICAL.get(term, ()):
-                raw_prefixes.setdefault(key, set()).add(term)
+                raw_prefixes[key].add(term)
             if cyrillic:
                 for stem in _CYRILLIC_STEM_KEYS_BY_CANONICAL.get(term, ()):
-                    raw_prefixes.setdefault(stem, set()).add(term)
+                    raw_prefixes[stem].add(term)
 
-        minimal: dict[str, set[str]] = {}
-        for prefix in sorted(raw_prefixes, key=len):
-            targets = raw_prefixes[prefix]
-            for existing in minimal:
-                if prefix.startswith(existing):
-                    minimal[existing].update(targets)
-                    break
+        # All extensions of a prefix are contiguous in lexical order.
+        minimal: list[str] = []
+        for prefix in sorted(raw_prefixes):
+            if minimal and prefix.startswith(minimal[-1]):
+                raw_prefixes[minimal[-1]].update(raw_prefixes[prefix])
             else:
-                minimal[prefix] = set(targets)
+                minimal.append(prefix)
 
-        ordered = sorted(
-            minimal.items(),
-            key=lambda item: (item[0] not in token_terms, -len(item[0]), item[0]),
-        )
-        self._prefix_targets = tuple((prefix, frozenset(targets)) for prefix, targets in ordered)
-        self._ascii_prefix_targets = tuple(
-            item for item in self._prefix_targets if item[0].isascii()
-        )
-
-        def _build_entries(
-            items: tuple[tuple[str, frozenset[str]], ...],
-        ) -> tuple[tuple[str, int, str | None, str | None, frozenset[str]], ...]:
-            entries = []
-            for prefix, targets in items:
-                single = next(iter(targets)) if len(targets) == 1 else None
-                exact: str | None = None
-                if self._use_default_canonical and prefix not in _EVIDENCE_STOP_WORDS:
-                    canonical = _canonical_token_for_policy(prefix, cyrillic)
-                    if canonical in self._token_terms:
-                        exact = canonical
-                entries.append((prefix, len(prefix), single, exact, targets))
-            return tuple(entries)
-
-        self._prefix_entries = _build_entries(self._prefix_targets)
-        self._ascii_prefix_entries = _build_entries(self._ascii_prefix_targets)
+        minimal.sort(key=lambda prefix: (prefix not in token_terms, -len(prefix), prefix))
+        entries = []
+        for prefix in minimal:
+            targets = frozenset(raw_prefixes[prefix])
+            single = next(iter(targets)) if len(targets) == 1 else None
+            exact = None
+            if self._use_default_canonical and prefix not in _EVIDENCE_STOP_WORDS:
+                canonical = _canonical_token_for_policy(prefix, cyrillic)
+                if canonical in token_terms:
+                    exact = canonical
+            entries.append((prefix, len(prefix), single, exact, targets))
+        self._prefix_entries = tuple(entries)
+        self._ascii_prefix_entries = tuple(entry for entry in entries if entry[0].isascii())
 
     def matched_terms(self, content: str) -> set[str]:
         if not self.term_count or not content:
@@ -3998,10 +3977,9 @@ class _LexicalMatcher:
                     if ident in folded and _has_maximal_identifier(content, folded, ident):
                         matched.add(ident)
             elif any(ident in folded for ident in ident_terms):
-                ident_set = self._identifier_set
                 for found in _LEXICAL_IDENTIFIER_RE.findall(content):
                     cf = found.casefold()
-                    if cf in ident_set:
+                    if cf in self.query_terms:
                         matched.add(cf)
 
         prefix_entries = self._ascii_prefix_entries if is_ascii else self._prefix_entries

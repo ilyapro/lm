@@ -103,6 +103,24 @@ def test_lexical_matcher_shared_prefix_does_not_exit_early():
     assert ru_matcher.matched_terms("база и postgres") == {"database"}
 
 
+def test_lexical_matcher_prepares_each_minimal_prefix_once(monkeypatch):
+    terms = _lexical_terms("alpha alphabet alphanumeric beta betamax data database ёлка")
+    calls = []
+    canonical = retrieval._canonical_token_for_policy
+
+    def counted(token, cyrillic):
+        calls.append(token)
+        return canonical(token, cyrillic)
+
+    monkeypatch.setattr(retrieval, "_canonical_token_for_policy", counted)
+    matcher = _LexicalMatcher(terms)
+    assert calls.count("alpha") == calls.count("beta") == calls.count("data") == 1
+    assert not {"alphabet", "alphanumeric", "betamax", "database"}.intersection(calls)
+    assert len(calls) == len(set(calls))
+    for body in ("alpha alphabet alphanumeric beta betamax data db", "ёлка data database beta"):
+        assert matcher.matched_terms(body) == _reference_matched_terms(terms, body)
+
+
 def test_lexical_matcher_handles_arbitrary_manual_query_terms():
     # Callers may pass arbitrary sets to _lexical_support, including stop words,
     # uppercase strings, spaces, punctuation, or empty strings.
