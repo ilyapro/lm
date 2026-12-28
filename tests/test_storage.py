@@ -1441,7 +1441,7 @@ def test_recall_events_transport_index_exists_and_serves_the_probe(tmp_path: Pat
 @pytest.mark.parametrize("order", ["ASC", "DESC"])
 def test_session_window_index_migrates_once(tmp_path: Path, index: str, column: str, order: str) -> None:
     db = tmp_path / "memory.sqlite3"
-    with MemoryStore(db) as store:
+    with MemoryStore(db) as store, store.transaction():
         store.connection.execute(f"DROP INDEX {index}")
         store.connection.execute(f"CREATE INDEX {index} ON recall_events({column}, created_at {order})")
         store.connection.executemany(
