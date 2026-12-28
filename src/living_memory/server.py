@@ -2070,6 +2070,7 @@ def _register_tools(
                         [entry["id"] for entry in results],
                         transport_session_id,
                         occurred_at,
+                        returned_content={entry["id"]: entry["content"] for entry in results},
                         preparation=feedback_preparation,
                     )
                 return response
