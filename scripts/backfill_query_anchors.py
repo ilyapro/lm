@@ -225,7 +225,7 @@ class SourceEvent:
 
 
 def consumed_where(
-    *, until: str | None, scope: str | None, paged: bool = False,
+    *, until: str | None, scope: str | None, seek: bool = False,
 ) -> tuple[str, list[Any]]:
     """``WHERE`` body selecting the consumed events in range."""
 
@@ -236,9 +236,9 @@ def consumed_where(
         clauses.append("e.created_at < ?")
         params.append(until)
     if scope is not None:
-        # On ordered pages, filter inside the created_at range instead of
-        # sorting the entire scope again at each cursor position.
-        clauses.append("+e.scope = ?" if paged else "e.scope = ?")
+        # Keep the scope probe for counts and small scopes. Resume full
+        # pages in created_at order to avoid sorting the scope repeatedly.
+        clauses.append("+e.scope = ?" if seek else "e.scope = ?")
         params.append(scope)
     return " AND ".join(clauses), params
 
@@ -272,10 +272,11 @@ def iter_source_events(
     trace there is nothing to ground against.
     """
 
-    where, base_params = consumed_where(until=until, scope=scope, paged=True)
+    seek = False
     last_created = ""
     last_id = ""
     while True:
+        where, base_params = consumed_where(until=until, scope=scope, seek=seek)
         rows = conn.execute(
             f"""
             SELECT e.id, e.query, e.scope, e.created_at, e.feedback_trace_id,
@@ -291,6 +292,7 @@ def iter_source_events(
         ).fetchall()
         if not rows:
             return
+        seek = len(rows) == page_size
         last_created = str(rows[-1]["created_at"])
         last_id = str(rows[-1]["id"])
         page: list[SourceEvent] = []
