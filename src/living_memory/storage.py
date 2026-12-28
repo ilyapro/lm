@@ -6312,6 +6312,19 @@ class MemoryStore:
     ) -> None:
         """Apply one new event to compatible deliveries in its prior 24h."""
 
+        # Every delivery ends one fixed horizon after its start. Keep the
+        # stored end authoritative even when the inverse falls outside datetime
+        # or strftime emits a short year that would break lexical ordering.
+        try:
+            earliest = _shift_recall_history_hours(
+                occurred_at, -RECALL_DELIVERY_HISTORY_HORIZON_HOURS
+            )
+        except OverflowError:
+            earliest = None
+        if not earliest or len(earliest) != len(occurred_at):
+            earliest = ""
+        window = "delivered_at >= ? AND delivered_at < ? AND outcome_end >= ?"
+        bounds = (earliest, occurred_at, occurred_at)
         unique_results = tuple(dict.fromkeys(result_ids))
         if transport_session_id:
             self._conn.execute(
@@ -6319,20 +6332,20 @@ class MemoryStore:
                 UPDATE {RECALL_DELIVERY_HISTORY_TABLE}
                 SET transport_matched = 1
                 WHERE transport_session_id = ?
-                  AND delivered_at < ? AND outcome_end >= ?
+                  AND {window} AND transport_matched = 0
                 """,
-                (transport_session_id, occurred_at, occurred_at),
+                (transport_session_id, *bounds),
             )
             self._conn.executemany(
                 f"""
                 UPDATE {RECALL_DELIVERY_HISTORY_TABLE}
                 SET transport_consumed = 1
                 WHERE transport_session_id = ?
-                  AND delivered_at < ? AND outcome_end >= ?
-                  AND node_id = ?
+                  AND {window}
+                  AND node_id = ? AND transport_consumed = 0
                 """,
                 (
-                    (transport_session_id, occurred_at, occurred_at, node_id)
+                    (transport_session_id, *bounds, node_id)
                     for node_id in unique_results
                 ),
             )
@@ -6342,11 +6355,11 @@ class MemoryStore:
                 UPDATE {RECALL_DELIVERY_HISTORY_TABLE}
                 SET fallback_consumed = 1
                 WHERE scope = ? AND task = ?
-                  AND delivered_at < ? AND outcome_end >= ?
-                  AND node_id = ?
+                  AND {window}
+                  AND node_id = ? AND fallback_consumed = 0
                 """,
                 (
-                    (scope, task, occurred_at, occurred_at, node_id)
+                    (scope, task, *bounds, node_id)
                     for node_id in unique_results
                 ),
             )
