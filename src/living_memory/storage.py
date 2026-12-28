@@ -186,8 +186,8 @@ _RECALL_EVENT_CANONICAL_INDEXES: tuple[tuple[str, str], ...] = (
     ),
     # Diagnostics and legacy backfill distinguish NULL, empty and explicit patterns.
     (
-        "idx_recall_events_pattern_scope",
-        "CREATE INDEX idx_recall_events_pattern_scope ON recall_events(task_pattern, scope)",
+        "idx_recall_events_scope_pattern",
+        "CREATE INDEX idx_recall_events_scope_pattern ON recall_events(scope, task_pattern)",
     ),
     # Reverse traversal orders both created_at and the implicit rowid DESC.
     (
