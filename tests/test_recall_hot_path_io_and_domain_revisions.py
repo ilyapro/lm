@@ -253,7 +253,7 @@ def test_unmigrated_readonly_snapshot_fallback_and_parity(
         for sql in storage._READ_CACHE_REVISION_TRIGGERS:
             raw.execute(f"DROP TRIGGER IF EXISTS {sql.split()[2]}")
         for idx in (
-            "idx_nodes_concepts_level_id",
+            "idx_nodes_nontrace_scope",
             "idx_recall_feedback_marks_irrelevant_node_event",
             "idx_recall_feedback_marks_used_node_time",
             "idx_recall_explicit_credit_node_time",
@@ -390,14 +390,13 @@ def test_explain_query_plans_avoid_temp_btree_and_use_covering_indexes(tmp_path:
             steps = plan(sql, params)
             assert not any("TEMP B-TREE" in s for s in steps), (label, steps)
 
-        # 3. _schema_dedup_cache uses partial index idx_nodes_concepts_level_id (no full SCAN nodes).
-        dedup_steps = plan(
-            f"{storage._SCHEMA_DEDUP_SELECT_SQL}"
-            " FROM nodes WHERE level IN ('concept', 'schema')"
-            r" AND (instr(provenance, 'procedural') OR instr(provenance, '\u'))"
-        )
-        assert any("idx_nodes_concepts_level_id" in s for s in dedup_steps), dedup_steps
-        assert not any(s.startswith("SCAN nodes") for s in dedup_steps), dedup_steps
+        # 3. Schema deduplication scans only the non-trace index.
+        statements = []
+        conn.set_trace_callback(statements.append)
+        store._get_schema_dedup_cache()
+        conn.set_trace_callback(None)
+        dedup_steps = plan(next(sql for sql in statements if "instr(provenance" in sql))
+        assert any("idx_nodes_nontrace_scope" in s for s in dedup_steps), dedup_steps
 
         # 4. query_anchors layout & foreign queries use covering/upgraded idx_query_anchors_scope_active.
         layout_steps = plan(

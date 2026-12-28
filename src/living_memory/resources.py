@@ -183,13 +183,22 @@ def connection_to_dict(connection: Connection) -> dict[str, Any]:
     }
 
 
+def _population_filter(scope: str | None) -> tuple[str, list[str]]:
+    if scope is None:
+        return "", []
+    # Both partial indexes include decayed rows. Probe the table by rowid
+    # so AVG sees the same input order as a table scan across levels.
+    return """
+        WHERE rowid IN (
+            SELECT rowid FROM nodes WHERE level = 'trace' AND scope = ?
+            UNION ALL
+            SELECT rowid FROM nodes WHERE level != 'trace' AND scope = ?
+        )
+    """, [scope, scope]
+
+
 def count_nodes(store: MemoryStore, scope: str | None = None) -> dict[str, Any]:
-    clauses: list[str] = []
-    params: list[Any] = []
-    if scope is not None:
-        clauses.append("scope = ?")
-        params.append(scope)
-    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    where, params = _population_filter(scope)
     rows = store.connection.execute(
         f"""
         SELECT level, decayed, COUNT(*) AS count
@@ -329,8 +338,7 @@ def _population_summary(
 ) -> dict[str, Any]:
     """Read the requested population dimensions in one nodes pass."""
 
-    scope_clause = "WHERE scope = ?" if scope is not None else ""
-    scope_params = [scope] if scope is not None else []
+    scope_clause, scope_params = _population_filter(scope)
     params = ([window_cutoff] if include_health else []) + scope_params
     health_select = ""
     if include_health:

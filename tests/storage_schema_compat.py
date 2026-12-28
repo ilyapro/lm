@@ -58,7 +58,7 @@ ADDITIVE_OBJECTS = _ADDITIVE_TABLES | PENDING_RECALL_INDEXES | {
     "idx_recall_credit_ledger_node_time",
     "idx_nodes_id_decayed",
     "idx_nodes_context_nul",
-    "idx_nodes_concepts_level_id",
+    "idx_nodes_nontrace_scope",
     "idx_query_anchors_id_decayed",
     "idx_recall_events_session_created",
     "idx_recall_events_created",

@@ -3235,7 +3235,7 @@ class MemoryStore:
             try:
                 cursor.execute(
                     f"{_SCHEMA_DEDUP_SELECT_SQL}"
-                    " FROM nodes WHERE level IN ('concept', 'schema')"
+                    " FROM nodes WHERE level != 'trace' AND level IN ('concept', 'schema')"
                     r" AND (instr(provenance, 'procedural') OR instr(provenance, '\u'))"
                 )
                 _collect_schema_dedup_rows(cursor, cache)
@@ -11965,9 +11965,12 @@ class MemoryStore:
                     ON nodes(level, scope)
                     WHERE level = 'trace';
 
-                CREATE INDEX IF NOT EXISTS idx_nodes_concepts_level_id
-                    ON nodes(level, id)
-                    WHERE level IN ('concept', 'schema');
+                -- Complement the trace range for scoped population reads
+                -- and keep schema deduplication off the trace population.
+                CREATE INDEX IF NOT EXISTS idx_nodes_nontrace_scope
+                    ON nodes(scope, level)
+                    WHERE level != 'trace';
+                DROP INDEX IF EXISTS idx_nodes_concepts_level_id;
 
                 CREATE INDEX IF NOT EXISTS idx_nodes_active_level_source
                     ON nodes(level, scope, id, content_fingerprint)
