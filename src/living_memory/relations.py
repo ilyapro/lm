@@ -37,7 +37,8 @@ _EMPTY_META_SUMMARY: ConnectionMetaSummary = (EDGE_KIND_OTHER, False, False, Non
 _CLUSTER_META_SUMMARY: ConnectionMetaSummary = (EDGE_KIND_OTHER, False, False, CLUSTER_MEMBERSHIP_WEIGHT)
 _CO_ACCESS_META_SUMMARY: ConnectionMetaSummary = (EDGE_KIND_OTHER, False, False, 0.0)
 _CONN_META_SUMMARY_CACHE: dict[str, ConnectionMetaSummary] = {}
-_CONN_META_SUMMARY_CACHE_MAX = 8192
+_CONN_META_SUMMARY_CACHE_MAX = 4096
+_CONN_META_SUMMARY_CACHE_MAX_KEY_LEN = 256
 
 
 def _is_canonical_uint(text: str) -> bool:
@@ -56,27 +57,34 @@ def summarize_connection_metadata(raw_metadata: Any) -> ConnectionMetaSummary:
 
     Returns ``(kind_code, has_file_evidence, file_projection_forced, source_cap)``
     without allocating full metadata dicts on the dominant ``co_access`` / ``cluster``
-    fast paths. Strict JSON validation is preserved so malformed JSON still raises
-    ``json.JSONDecodeError``.
+    fast paths. Only compact raw JSON strings are cached globally so arbitrarily
+    large metadata payloads are never retained across calls. Strict JSON validation
+    is preserved so malformed JSON still raises ``json.JSONDecodeError``.
     """
     if not raw_metadata or raw_metadata == "{}":
         return _EMPTY_META_SUMMARY
+    cacheable = False
     if isinstance(raw_metadata, str):
-        cached = _CONN_META_SUMMARY_CACHE.get(raw_metadata)
-        if cached is not None:
-            return cached
+        cacheable = (
+            type(raw_metadata) is str
+            and len(raw_metadata) <= _CONN_META_SUMMARY_CACHE_MAX_KEY_LEN
+        )
+        if cacheable:
+            cached = _CONN_META_SUMMARY_CACHE.get(raw_metadata)
+            if cached is not None:
+                return cached
         if raw_metadata.startswith('{"basis":"cluster"'):
             if raw_metadata == '{"basis":"cluster"}':
-                return _cache_meta_summary(raw_metadata, _CLUSTER_META_SUMMARY)
+                return _cache_meta_summary(raw_metadata, _CLUSTER_META_SUMMARY) if cacheable else _CLUSTER_META_SUMMARY
             if (
                 raw_metadata.startswith('{"basis":"cluster","co_access":')
                 and raw_metadata.endswith("}")
                 and _is_canonical_uint(raw_metadata[31:-1])
             ):
-                return _cache_meta_summary(raw_metadata, _CLUSTER_META_SUMMARY)
+                return _cache_meta_summary(raw_metadata, _CLUSTER_META_SUMMARY) if cacheable else _CLUSTER_META_SUMMARY
         elif raw_metadata.startswith('{"basis":"co_access"'):
             if raw_metadata == '{"basis":"co_access"}':
-                return _cache_meta_summary(raw_metadata, _CO_ACCESS_META_SUMMARY)
+                return _cache_meta_summary(raw_metadata, _CO_ACCESS_META_SUMMARY) if cacheable else _CO_ACCESS_META_SUMMARY
             if (
                 raw_metadata.startswith('{"basis":"co_access","left":')
                 and raw_metadata.endswith("}")
@@ -84,7 +92,7 @@ def summarize_connection_metadata(raw_metadata: Any) -> ConnectionMetaSummary:
                 rest = raw_metadata[28:-1]
                 sep = rest.find(',"right":')
                 if sep > 0 and _is_canonical_uint(rest[:sep]) and _is_canonical_uint(rest[sep + 9:]):
-                    return _cache_meta_summary(raw_metadata, _CO_ACCESS_META_SUMMARY)
+                    return _cache_meta_summary(raw_metadata, _CO_ACCESS_META_SUMMARY) if cacheable else _CO_ACCESS_META_SUMMARY
         parsed = json.loads(raw_metadata)
     elif isinstance(raw_metadata, Mapping):
         parsed = raw_metadata
@@ -135,7 +143,7 @@ def summarize_connection_metadata(raw_metadata: Any) -> ConnectionMetaSummary:
         source_cap = None
 
     summary: ConnectionMetaSummary = (kind_code, file_ev, file_proj_forced, source_cap)
-    if isinstance(raw_metadata, str):
+    if cacheable:
         return _cache_meta_summary(raw_metadata, summary)
     return summary
 

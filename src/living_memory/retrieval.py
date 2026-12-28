@@ -3162,12 +3162,9 @@ class MemoryRecallService:
         observed_state: tuple[int, int] | None = None
         historical_edges = False
 
-        use_readonly_meta = (
+        use_fast_graph_reader = (
             getattr(self.store.list_recall_connections, "__func__", None)
             is MemoryStore.list_recall_connections
-        )
-        use_fast_graph_reader = (
-            use_readonly_meta
             and _storage._connection_from_row is _storage._DEFAULT_CONNECTION_FROM_ROW
             and _traversal is _DEFAULT_TRAVERSAL
             and is_semantic_relation is _DEFAULT_IS_SEMANTIC_RELATION
@@ -3420,15 +3417,9 @@ class MemoryRecallService:
                             ),
                         )
             else:
-                if use_readonly_meta:
-                    connections = self.store.list_recall_connections(
-                        query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
-                        readonly_metadata=True,
-                    )
-                else:
-                    connections = self.store.list_recall_connections(
-                        query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
-                    )
+                connections = self.store.list_recall_connections(
+                    query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
+                )
                 if optimistic_source_partial:
                     reusable_targets = frozenset().union(*(
                         node_observations[node_id].outgoing_targets for node_id in reusable
@@ -3440,15 +3431,9 @@ class MemoryRecallService:
                         query_ids = node_ids
                         query_frontier = requested_set
                         optimistic_source_partial = False
-                        if use_readonly_meta:
-                            connections = self.store.list_recall_connections(
-                                query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
-                                readonly_metadata=True,
-                            )
-                        else:
-                            connections = self.store.list_recall_connections(
-                                query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
-                            )
+                        connections = self.store.list_recall_connections(
+                            query_ids, limit=MAX_NEIGHBORS_PER_NODE, source_only=source_only, plan=plan,
+                        )
                 fetched = {node_id: [] for node_id in connections}
                 batch_needs_projection = False
                 for node_id, edges in connections.items():

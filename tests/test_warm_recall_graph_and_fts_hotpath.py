@@ -372,3 +372,179 @@ def test_large_frontier_lightweight_edges_and_type_check_parity(
             assert [(e[0], e[1], e[2], e[3], e[4]) for e in graph_edges[nid]] == [
                 (c.source_id, c.target_id, c.type, c.weight, c.created_at) for c in public_edges[nid]
             ]
+
+
+def test_summarize_connection_metadata_caches_only_compact_strings_and_rejects_bad_large_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relations._CONN_META_SUMMARY_CACHE.clear()
+    limit = relations._CONN_META_SUMMARY_CACHE_MAX_KEY_LEN
+
+    # Exact-limit compact string is cached and reused without re-parsing JSON.
+    prefix = '{"rule":"R6","kind":"content_reference","tag":"'
+    suffix = '"}'
+    at_limit = prefix + ("a" * (limit - len(prefix) - len(suffix))) + suffix
+    assert len(at_limit) == limit
+    first = relations.summarize_connection_metadata(at_limit)
+    assert first == (relations.EDGE_KIND_CONTENT_REFERENCE, False, False, relations.CONTENT_REFERENCE_WEIGHT)
+    assert at_limit in relations._CONN_META_SUMMARY_CACHE
+
+    calls = 0
+    real_loads = json.loads
+
+    def counting_loads(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return real_loads(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(relations.json, "loads", counting_loads)
+        assert relations.summarize_connection_metadata(at_limit) == first
+        assert calls == 0
+
+    # Oversized strings (boundary + 1 and large semantic payloads) are never cached globally.
+    over_limit = prefix + ("b" * (limit - len(prefix) - len(suffix) + 1)) + suffix
+    assert len(over_limit) == limit + 1
+    assert relations.summarize_connection_metadata(over_limit) == first
+    assert over_limit not in relations._CONN_META_SUMMARY_CACHE
+
+    large_r4b = json.dumps({
+        "rule": "R4b",
+        "basis": "shared_files",
+        "files": ["src/a.py", "src/b.py"],
+        "note": "z" * 4096,
+    })
+    summary_r4b = relations.summarize_connection_metadata(large_r4b)
+    assert summary_r4b == (
+        relations.EDGE_KIND_OTHER,
+        True,
+        False,
+        relations.shared_files_weight(["src/a.py", "src/b.py"]),
+    )
+    assert large_r4b not in relations._CONN_META_SUMMARY_CACHE
+
+    large_cluster = '{"basis":"cluster","co_access":' + ("9" * limit) + "}"
+    assert len(large_cluster) > limit
+    assert relations.summarize_connection_metadata(large_cluster) == relations._CLUSTER_META_SUMMARY
+    assert large_cluster not in relations._CONN_META_SUMMARY_CACHE
+
+    class _TaggedStr(str):
+        pass
+
+    tagged = _TaggedStr('{"basis":"explicit"}')
+    relations._CONN_META_SUMMARY_CACHE.pop(str(tagged), None)
+    assert relations.summarize_connection_metadata(tagged) == (relations.EDGE_KIND_OTHER, False, False, None)
+    assert str(tagged) not in relations._CONN_META_SUMMARY_CACHE
+
+    for bad in (
+        "{bad" + ("z" * (limit + 64)),
+        '{"basis":"cluster","co_access":0' + ("1" * limit) + "}",
+    ):
+        with pytest.raises(json.JSONDecodeError):
+            relations.summarize_connection_metadata(bad)
+        assert bad not in relations._CONN_META_SUMMARY_CACHE
+
+
+def test_recall_connections_compact_retention_mutation_isolation_and_malformed_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert not hasattr(storage, "_READONLY_CONN_META_CACHE")
+    assert not hasattr(storage, "_EMPTY_READONLY_METADATA")
+    relations._CONN_META_SUMMARY_CACHE.clear()
+
+    with MemoryStore(tmp_path / "compact-meta.sqlite3", chunk_embedder=_StaticEncoder().embed_batch) as store:
+        with store.transaction():
+            _seed_node(store, "hub", "harbor alpha hub", files=["src/a.py"])
+            _seed_node(store, "n-empty", "empty target")
+            _seed_node(store, "n-flat-1", "flat target 1")
+            _seed_node(store, "n-flat-2", "flat target 2")
+            _seed_node(store, "n-large-1", "large target 1", files=["src/a.py"])
+            _seed_node(store, "n-large-2", "large target 2")
+
+            store.create_connection("hub", "n-empty", "requires", weight=0.95, metadata={})
+            store.create_connection(
+                "hub", "n-flat-1", "related", weight=0.85,
+                metadata={"basis": "cluster", "co_access": 3},
+            )
+            store.create_connection(
+                "hub", "n-flat-2", "related", weight=0.85,
+                metadata={"basis": "cluster", "co_access": 3},
+            )
+            store.create_connection(
+                "hub", "n-large-1", "related", weight=0.9,
+                metadata={"rule": "R4b", "basis": "shared_files", "files": ["src/a.py"], "note": "x" * 4096},
+            )
+            store.create_connection(
+                "hub", "n-large-2", "related", weight=0.8,
+                metadata={"kind": "derived_from", "rule": "R5a", "note": "y" * 4096},
+            )
+
+        plan = resolve_scope(scope="project:hot")
+        for source_only in (False, True):
+            conns_default = store.list_recall_connections(["hub"], limit=10, source_only=source_only, plan=plan)["hub"]
+            conns_ro = store.list_recall_connections(
+                ["hub"], limit=10, source_only=source_only, plan=plan, readonly_metadata=True,
+            )["hub"]
+            gedges = store._list_recall_graph_edges(["hub"], limit=10, source_only=source_only, plan=plan)["hub"]
+            assert conns_ro == conns_default
+            assert [(e[0], e[1], e[2], e[3], e[4]) for e in gedges] == [
+                (c.source_id, c.target_id, c.type, c.weight, c.created_at) for c in conns_default
+            ]
+
+        # Only compact raw JSON keys remain in the global summary cache.
+        assert all(
+            len(key) <= relations._CONN_META_SUMMARY_CACHE_MAX_KEY_LEN
+            for key in relations._CONN_META_SUMMARY_CACHE
+        )
+        assert '{"basis":"cluster","co_access":3}' in relations._CONN_META_SUMMARY_CACHE
+
+        # Mutating returned metadata (including empty, repeated compact, and large) never leaks.
+        ro_first = store.list_recall_connections(["hub"], limit=10, plan=plan, readonly_metadata=True)["hub"]
+        by_target = {c.target_id: c for c in ro_first}
+        by_target["n-empty"].metadata["mut"] = "empty"
+        by_target["n-flat-1"].metadata["mut"] = "flat"
+        assert "mut" not in by_target["n-flat-2"].metadata
+        by_target["n-large-1"].metadata["mut"] = "large"
+        by_target["n-large-1"].metadata["files"].append("mutated.py")
+
+        for readonly_flag in (True, False):
+            reread = {
+                c.target_id: c
+                for c in store.list_recall_connections(
+                    ["hub"], limit=10, plan=plan, readonly_metadata=readonly_flag,
+                )["hub"]
+            }
+            assert reread["n-empty"].metadata == {}
+            assert reread["n-flat-1"].metadata == {"basis": "cluster", "co_access": 3}
+            assert reread["n-flat-2"].metadata == {"basis": "cluster", "co_access": 3}
+            assert "mut" not in reread["n-large-1"].metadata
+            assert reread["n-large-1"].metadata["files"] == ["src/a.py"]
+
+        # Warm recall parity between fast graph-edge reader and fallback _traversal path.
+        svc = MemoryRecallService(store, embedder=_StaticEncoder(), anchor_seeding=False)
+        fast_out = svc.memory_recall(
+            "harbor alpha", scope="project:hot", depth=2, max_results=10,
+            log_access=False, log_event=False, repair_pending=False,
+        )
+        orig_traversal = retrieval._traversal
+        with monkeypatch.context() as patch:
+            patch.setattr(retrieval, "_traversal", lambda *a, **kw: orig_traversal(*a, **kw))
+            fallback_svc = MemoryRecallService(store, embedder=_StaticEncoder(), anchor_seeding=False)
+            fallback_out = fallback_svc.memory_recall(
+                "harbor alpha", scope="project:hot", depth=2, max_results=10,
+                log_access=False, log_event=False, repair_pending=False,
+            )
+        assert [asdict(r) for r in fast_out] == [asdict(r) for r in fallback_out]
+
+        # Malformed oversized metadata raises JSONDecodeError across all read paths.
+        with store.transaction():
+            store.connection.execute(
+                "UPDATE connections SET metadata = ? WHERE target_id = 'n-large-2'",
+                ("{bad" + ("z" * 4096),),
+            )
+        with pytest.raises(json.JSONDecodeError):
+            store._list_recall_graph_edges(["hub"], limit=10, plan=plan)
+        with pytest.raises(json.JSONDecodeError):
+            store.list_recall_connections(["hub"], limit=10, plan=plan, readonly_metadata=False)
+        with pytest.raises(json.JSONDecodeError):
+            store.list_recall_connections(["hub"], limit=10, plan=plan, readonly_metadata=True)

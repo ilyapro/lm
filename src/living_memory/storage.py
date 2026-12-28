@@ -51,7 +51,7 @@ from living_memory.models import (
     SourcePassage,
 )
 from living_memory.relations import (
-    _CONN_META_SUMMARY_CACHE,
+    _CONN_META_SUMMARY_CACHE_MAX_KEY_LEN,
     _EMPTY_META_SUMMARY,
     ConnectionMetaSummary,
     checked_weight_sql, current_relation_sql, exact_metadata_sql, has_file_evidence,
@@ -91,9 +91,6 @@ _RECALL_CONNECTION_COLUMNS = (
 )
 _RECALL_CONNECTION_INDEX_EXCESS = 32
 _IMMUTABLE_JSON_SCALARS = (str, int, float, bool, type(None))
-_EMPTY_READONLY_METADATA: dict[str, Any] = {}
-_READONLY_CONN_META_CACHE: dict[str, dict[str, Any]] = {}
-_READONLY_CONN_META_CACHE_MAX = 4096
 
 
 def _dead_connection_sql(alias: str = "") -> str:
@@ -4458,8 +4455,6 @@ class MemoryStore:
         checked_weight: Any,
         meta_cache: dict[str, dict[str, Any]],
         conn_cache: dict[str, Connection] | None = None,
-        *,
-        readonly_metadata: bool = False,
     ) -> Connection:
         cid = conn_id if type(conn_id) is str else str(conn_id)
         if conn_cache is not None:
@@ -4467,21 +4462,11 @@ class MemoryStore:
             if cached_conn is not None:
                 return cached_conn
         if not raw_metadata or raw_metadata == "{}":
-            metadata: dict[str, Any] = _EMPTY_READONLY_METADATA if readonly_metadata else {}
-        elif readonly_metadata:
-            cached_meta = _READONLY_CONN_META_CACHE.get(raw_metadata)
-            if cached_meta is not None:
-                metadata = cached_meta
-            else:
-                parsed = _json_loads(raw_metadata, {})
-                if isinstance(parsed, dict):
-                    if len(_READONLY_CONN_META_CACHE) >= _READONLY_CONN_META_CACHE_MAX:
-                        _READONLY_CONN_META_CACHE.clear()
-                    _READONLY_CONN_META_CACHE[raw_metadata] = parsed
-                    metadata = parsed
-                else:
-                    metadata = parsed
-        else:
+            metadata: dict[str, Any] = {}
+        elif (
+            type(raw_metadata) is str
+            and len(raw_metadata) <= _CONN_META_SUMMARY_CACHE_MAX_KEY_LEN
+        ):
             cached_meta = meta_cache.get(raw_metadata)
             if cached_meta is not None:
                 metadata = cached_meta.copy()
@@ -4494,6 +4479,8 @@ class MemoryStore:
                     metadata = parsed.copy()
                 else:
                     metadata = parsed
+        else:
+            metadata = _json_loads(raw_metadata, {})
         connection = Connection(
             id=cid,
             source_id=source_id if type(source_id) is str else str(source_id),
@@ -4527,11 +4514,7 @@ class MemoryStore:
         if not raw_metadata or raw_metadata == "{}":
             kind_code, file_ev, file_proj_forced, source_cap = _EMPTY_META_SUMMARY
         else:
-            cached_summary = _CONN_META_SUMMARY_CACHE.get(raw_metadata) if type(raw_metadata) is str else None
-            if cached_summary is not None:
-                kind_code, file_ev, file_proj_forced, source_cap = cached_summary
-            else:
-                kind_code, file_ev, file_proj_forced, source_cap = summarize_connection_metadata(raw_metadata)
+            kind_code, file_ev, file_proj_forced, source_cap = summarize_connection_metadata(raw_metadata)
         edge: RecallGraphEdge = (
             source_id if type(source_id) is str else str(source_id),
             target_id if type(target_id) is str else str(target_id),
@@ -4838,7 +4821,7 @@ class MemoryStore:
         """Read bounded recall adjacencies as compact tuples for ``_walk_graph``."""
         return self._read_recall_connections(
             node_ids, limit=limit, source_only=source_only, plan=plan,
-            readonly_metadata=True, lightweight=True,
+            lightweight=True,
         )
 
     def list_recall_connections(
@@ -4852,16 +4835,18 @@ class MemoryStore:
         needs only one object. Close the cursor as soon as every list is full.
         Source qualification projects and orders source contributions before
         this bound, so historical weights cannot spend its adjacency slots.
+        ``readonly_metadata`` is accepted for interface compatibility; each
+        call returns independent metadata dicts without global metadata caching.
         """
+        _ = readonly_metadata
         return self._read_recall_connections(
             node_ids, limit=limit, source_only=source_only, plan=plan,
-            readonly_metadata=readonly_metadata, lightweight=False,
+            lightweight=False,
         )
 
     def _read_recall_connections(
         self, node_ids: Iterable[str], *, limit: int, source_only: bool = False,
-        plan: ScopePlan | None = None, readonly_metadata: bool = False,
-        lightweight: bool = False,
+        plan: ScopePlan | None = None, lightweight: bool = False,
     ) -> dict[str, list[Any]]:
         ids = sorted(set(node_ids))
         result: dict[str, list[Any]] = {node_id: [] for node_id in ids}
@@ -5157,7 +5142,6 @@ class MemoryStore:
                         connection = self._decode_recall_connection(
                             cid, src, tgt, ctype, rmeta, ca, ua, cw,
                             meta_cache, conn_cache,
-                            readonly_metadata=readonly_metadata,
                         )
                         u_list.append(connection)
                 if len(u_list) == limit:
@@ -5214,7 +5198,6 @@ class MemoryStore:
                         edge_item = self._decode_recall_connection(
                             cid, src, tgt, ctype, rmeta, ca, ua, cw,
                             meta_cache, conn_cache,
-                            readonly_metadata=readonly_metadata,
                         )
                     if take_src:
                         src_list.append(edge_item)
