@@ -5043,42 +5043,32 @@ class MemoryStore:
         meta_cache: dict[str, dict[str, Any]] = {}
         conn_cache: dict[str, Connection] = {}
         edge_cache: dict[str, RecallGraphEdge] = {}
-        var_limit = self._variable_batch_size()
         empty_cache_entry: _GraphEdgeCacheEntry = ((), (), True, None)
         cursor = self._conn.cursor()
         cursor.row_factory = None
         try:
-            unfilled = misses
-            ph_probe = ",".join("?" for _ in unfilled)
-            deg: dict[str, int] = {}
-            if 2 * len(unfilled) <= var_limit:
-                for nid, count in cursor.execute(
-                    f"SELECT source_id, COUNT(*) FROM connections WHERE source_id IN ({ph_probe}) GROUP BY source_id"
-                    f" UNION ALL"
-                    f" SELECT target_id, COUNT(*) FROM connections WHERE target_id IN ({ph_probe}) GROUP BY target_id",
-                    (*unfilled, *unfilled),
-                ):
-                    deg[nid] = deg.get(nid, 0) + count
-            else:
-                for nid, count in cursor.execute(
-                    f"SELECT source_id, COUNT(*) FROM connections WHERE source_id IN ({ph_probe}) GROUP BY source_id",
-                    unfilled,
-                ):
-                    deg[nid] = count
-                for nid, count in cursor.execute(
-                    f"SELECT target_id, COUNT(*) FROM connections WHERE target_id IN ({ph_probe}) GROUP BY target_id",
-                    unfilled,
-                ):
-                    deg[nid] = deg.get(nid, 0) + count
+            # Count a loop at both endpoints, before any admission or weight filters.
+            incidences = (
+                "SELECT 1 FROM connections WHERE source_id = requested.id"
+                " UNION ALL SELECT 1 FROM connections WHERE target_id = requested.id"
+            )
+            # Keep one bind per miss, even at SQLite's variable limit. OFFSET is signed 64-bit.
+            offset = min(int(limit) + _RECALL_CONNECTION_INDEX_EXCESS - 1, (1 << 63) - 1)
+            values = ",".join("(?)" for _ in misses)
+            is_hub = dict(cursor.execute(
+                f"WITH requested(id) AS (VALUES {values})"
+                f" SELECT id, EXISTS({incidences} LIMIT 1 OFFSET {offset})"
+                f" FROM requested WHERE EXISTS({incidences})",
+                misses,
+            ))
 
             hi: list[str] = []
             lo: list[str] = []
-            for u in unfilled:
-                d = deg.get(u, 0)
-                if d == 0:
+            for u in misses:
+                if u not in is_hub:
                     if edge_lru is not None:
                         edge_lru.put((scope_key, source_only, limit, u), empty_cache_entry)
-                elif d >= limit + _RECALL_CONNECTION_INDEX_EXCESS:
+                elif is_hub[u]:
                     hi.append(u)
                 else:
                     lo.append(u)
