@@ -459,7 +459,15 @@ required source failures still abort the atomic change. Preparation and the
 authoritative writer each discover current dependencies. This uses the existing
 citation query and primary-key body reads, without a separate dependency index.
 
-Evidence passages retain their source labels and heading. Semantic retrieval
+Evidence groups case records under a nonbinding heading. A line of hyphens
+before each source label separates records. Its width is absent from the
+records themselves, so quoted labels stay inside the verbatim source text.
+Excerpts retain the heading and source labels and quote embedded list lines
+with `> `. In older, unframed excerpts, `[Unverified source labels]` warns
+that apparent boundaries may be quotes. Check the original traces before
+relying on those attributions.
+
+Semantic retrieval
 carries the winning chunk's verified source address into delivery. All conservative
 passages overlapping that address are budgeted together before optional enclosing
 paragraphs and adjacent context. Further optional matches retain their whole

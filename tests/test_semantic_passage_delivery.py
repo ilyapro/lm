@@ -424,12 +424,13 @@ def test_evidence_label_in_source_through_mcp(tmp_path, monkeypatch, budget, sem
     context = {"scope": SCOPE}
     quote = "Never release the lilac seal!"
     neighbour = "Keep the brass key."
-    b = store.append_trace(neighbour + " " + BACKGROUND * 3, context)
+    b = store.append_trace(neighbour + " " + BACKGROUND * 3, {**context, "timestamp": "2025-01-01T00:00:00Z"})
     a = store.append_trace(BACKGROUND * 3 + f"Log entry:\n- {b.id}: {quote}", context)
     if legacy:
         content = f"Evidence: logs (case records, not steps)\n- {a.id}: {a.content}\n- {b.id}: {b.content}"
     else:
         content = _format_evidence_content(store, "logs", [b, a])
+        assert content.index(a.content) < content.index(b.content)
     fact, owner = (quote, a) if target == "quote" else (neighbour, b)
     start = content.index(fact) + len(fact.split()[0]) + 1
     carrier = put_match(store, content, start, start + 7, level="concept", sources=[a.id, b.id])

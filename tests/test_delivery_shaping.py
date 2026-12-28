@@ -819,6 +819,23 @@ def test_ladder_first_bearer_bounds_oversized_content() -> None:
     assert shaped[0]["content_ref"]["full_content_chars"] == len(huge)
 
 
+def test_nested_evidence_keeps_verbatim_bodies_and_source_coordinates() -> None:
+    from living_memory.source_text import evidence_spans, format_evidence
+
+    nested = format_evidence("readings", [("InspectionLog", "Do not\nopen the latch!")])
+    records = [
+        ("first", f"  Overview.\r\n{nested}\n----\n- second: Δ = −7.5 ± 0.1.\n"),
+        ("second", "Key count: 17.\n-----"),
+        ("third", "  No exceptions.  "),
+    ]
+    content = format_evidence("inventory", records)
+    heading, spans = evidence_spans(content)
+    assert heading == "Evidence: inventory (case records, not steps)"
+    assert [(label, content[start:end]) for label, start, end in spans] == [
+        (f"- {source}: ", body) for source, body in records
+    ]
+
+
 def test_query_selects_buried_evidence_with_exact_source_and_keeps_case_label() -> None:
     sources = [f"01M{index:023d}" for index in range(10)]
     records = [f"- {source}: Routine archive {index}. " + "padding " * 350 for index, source in enumerate(sources)]
