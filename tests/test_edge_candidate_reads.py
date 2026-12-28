@@ -281,6 +281,21 @@ def test_grouped_files_preserve_occurrences_sql_values_and_input_order(tmp_path)
         assert [edge.id for edge in ed.derive_edges_for_new_trace(store, note)] == [edge.id for edge in edges]
 
 
+def test_file_owner_does_not_rescan_context_for_each_occurrence(tmp_path):
+    with storage.MemoryStore(tmp_path / "memory.sqlite3") as store:
+        store.append_trace("Peer", {"scope": "project:edges", "files": ["other/a"] * 50})
+        scans = []
+
+        def instr(text, part):
+            scans.append(part)
+            return text.find(part) + 1
+
+        store.connection.create_function("instr", 2, instr, deterministic=True)
+        key = "project:edges\0src/a"
+        assert ed._file_citation_candidates(store, [key]) == {key: []}
+        assert scans == [r"\u0000"]
+
+
 def test_grouped_files_bound_each_file_before_selected_json(tmp_path, monkeypatch):
     with storage.MemoryStore(tmp_path / "memory.sqlite3") as store:
         hub = store.create_node(level="trace", node_id="a-hub", content="Hub", context={"scope": "project:edges", "files": ["hot"] * 21})
@@ -586,40 +601,16 @@ def test_r4a_r4b_ordinary_query_plans_stay_indexed_without_body_hydration(tmp_pa
         assert any("idx_nodes_context_nul" in step for step in r4a_plan), r4a_plan
         assert not any(step == "SCAN nodes" for step in r4a_plan), r4a_plan
 
+        statements = []
+        store.connection.set_trace_callback(statements.append)
+        try:
+            ed._file_citation_candidates(store, dict(file_citations(note.scope, note.context)))
+        finally:
+            store.connection.set_trace_callback(None)
+        query, = (sql for sql in statements if "_lm_file_citation_admit" in sql)
         store.connection.create_function("_lm_file_citation_admit", 3, lambda *_a: True)
         try:
-            r4b_plan = [
-                row[3] for row in store.connection.execute(
-                    f"""
-                    EXPLAIN QUERY PLAN
-                    SELECT n.id, n.decayed, entry.value, n.scope,
-                           {ed._FILE_OWNER_PROJECTION_SQL} AS owner_fields,
-                           {ed._FILE_REJECTED_PROJECTION_SQL} AS is_rejected_alternative
-                    FROM nodes AS n, json_each(n.context, '$.files') AS entry
-                    WHERE json_extract(n.context, '$.files') IS NOT NULL
-                      AND n.decayed = 0 AND instr(n.context, '\\u0000') = 0
-                      AND json_type(n.context, '$.files') = 'array'
-                      AND entry.type = 'text'
-                      AND _lm_file_citation_admit(entry.value, n.scope, {ed._FILE_OWNER_PROJECTION_SQL})
-                    UNION ALL
-                    SELECT n.id, n.decayed, entry.value, n.scope,
-                           {ed._FILE_OWNER_PROJECTION_SQL} AS owner_fields,
-                           {ed._FILE_REJECTED_PROJECTION_SQL} AS is_rejected_alternative
-                    FROM nodes AS n,
-                         json_each(
-                             (SELECT CASE WHEN f.type = 'array' THEN f.value END
-                              FROM json_each(n.context) AS f
-                              WHERE f.key = 'files' LIMIT 1)
-                         ) AS entry
-                    WHERE instr(n.context, '\\u0000') > 0 AND n.decayed = 0
-                      AND json_type(n.context) = 'object'
-                      AND entry.type = 'text'
-                      AND _lm_file_citation_admit(entry.value, n.scope, {ed._FILE_OWNER_PROJECTION_SQL})
-                    LIMIT ?
-                    """,
-                    (ed.MAX_FILE_FANOUT + 1,),
-                ).fetchall()
-            ]
+            r4b_plan = [row[3] for row in store.connection.execute("EXPLAIN QUERY PLAN " + query)]
         finally:
             store.connection.create_function("_lm_file_citation_admit", 3, None)
         assert any("idx_nodes_files_present" in step for step in r4b_plan), r4b_plan

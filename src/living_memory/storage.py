@@ -1662,7 +1662,9 @@ def _json_path_sql_literal(key: str) -> str:
     return "'" + _json_member_path(key).replace("'", "''") + "'"
 
 
-def _json_object_projection_sql(column: str, keys: tuple[str, ...]) -> str:
+def _json_object_projection_sql(
+    column: str, keys: tuple[str, ...], *, has_nul: bool | None = None,
+) -> str:
     if not keys:
         raise ValueError("JSON object projection requires at least one key")
     if any("\x00" in key for key in keys):
@@ -1677,10 +1679,12 @@ def _json_object_projection_sql(column: str, keys: tuple[str, ...]) -> str:
     # SQLite JSON path matching truncates keys at NUL (\u0000), aliasing a
     # NUL-containing key to its prefix; fall back to full Python decoding only
     # when a row contains \u0000, non-strict/invalid JSON, or raw BLOB bytes.
+    # A query split on this same test can supply the result for each branch.
+    nul = rf"instr({column}, '\u0000')" if has_nul is None else int(has_nul)
     return (
         f"CASE WHEN {column} IS NULL OR {column} = '' OR {column} = '{{}}' THEN NULL"
         f" WHEN typeof({column}) = 'text' THEN CASE"
-        rf" WHEN instr({column}, '\u0000') OR NOT json_valid({column}) THEN 'R' || {column}"
+        f" WHEN {nul} OR NOT json_valid({column}) THEN 'R' || {column}"
         f" ELSE {projected} END"
         f" WHEN typeof({column}) = 'blob' THEN {column}"
         " ELSE NULL END"

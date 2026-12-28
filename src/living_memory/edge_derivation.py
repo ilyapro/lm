@@ -88,7 +88,8 @@ _COMMIT_CONTEXT_KEYS: tuple[str, ...] = ("commit", "is_rejected_alternative")
 _FILE_CANDIDATE_CONTEXT_KEYS: tuple[str, ...] = ("is_rejected_alternative",)
 _COMMIT_PROJECTION_SQL = _json_object_projection_sql("context", _COMMIT_CONTEXT_KEYS)
 _EXACT_COMMIT_SQL = _json_exact_value_sql("context", "commit")
-_FILE_OWNER_PROJECTION_SQL = _json_object_projection_sql("n.context", FILE_OWNER_CONTEXT_KEYS)
+_FILE_OWNER_NO_NUL_SQL = _json_object_projection_sql("n.context", FILE_OWNER_CONTEXT_KEYS, has_nul=False)
+_FILE_OWNER_NUL_SQL = _json_object_projection_sql("n.context", FILE_OWNER_CONTEXT_KEYS, has_nul=True)
 _FILE_REJECTED_PROJECTION_SQL = _json_object_projection_sql("n.context", _FILE_CANDIDATE_CONTEXT_KEYS)
 
 
@@ -413,7 +414,7 @@ def _file_citation_candidates(
         batch = keys[start:start + _FILE_CITATION_BATCH_SIZE]
         remaining = dict.fromkeys(batch, MAX_FILE_FANOUT + 1)
 
-        tails = {key.rsplit("\0", 1)[-1].rsplit("/", 1)[-1] for key in batch}
+        tails = {key.rpartition("\0")[-1].rpartition("/")[-1] for key in batch}
 
         @lru_cache(maxsize=128)
         def owner(scope, fields):
@@ -423,7 +424,7 @@ def _file_citation_candidates(
             return file_owner_for_context(scope, context)
 
         def admit(name, scope, fields):
-            if name.rsplit("/", 1)[-1] not in tails:
+            if name.rpartition("/")[-1] not in tails:
                 return False
             key = file_key(owner(scope, fields), name)
             if remaining.get(key, 0):
@@ -436,7 +437,7 @@ def _file_citation_candidates(
             rows = store.connection.execute(
                 f"""
                 SELECT n.id, n.decayed, entry.value, n.scope,
-                       {_FILE_OWNER_PROJECTION_SQL} AS owner_fields,
+                       {_FILE_OWNER_NO_NUL_SQL} AS owner_fields,
                        {_FILE_REJECTED_PROJECTION_SQL} AS is_rejected_alternative
                 FROM nodes AS n, json_each(n.context, '$.files') AS entry
                 WHERE json_extract(n.context, '$.files') IS NOT NULL
@@ -444,10 +445,10 @@ def _file_citation_candidates(
                   AND instr(n.context, '\\u0000') = 0
                   AND json_type(n.context, '$.files') = 'array'
                   AND entry.type = 'text'
-                  AND _lm_file_citation_admit(entry.value, n.scope, {_FILE_OWNER_PROJECTION_SQL})
+                  AND _lm_file_citation_admit(entry.value, n.scope, {_FILE_OWNER_NO_NUL_SQL})
                 UNION ALL
                 SELECT n.id, n.decayed, entry.value, n.scope,
-                       {_FILE_OWNER_PROJECTION_SQL} AS owner_fields,
+                       {_FILE_OWNER_NUL_SQL} AS owner_fields,
                        {_FILE_REJECTED_PROJECTION_SQL} AS is_rejected_alternative
                 FROM nodes AS n,
                      json_each(
@@ -459,7 +460,7 @@ def _file_citation_candidates(
                   AND n.decayed = 0
                   AND json_type(n.context) = 'object'
                   AND entry.type = 'text'
-                  AND _lm_file_citation_admit(entry.value, n.scope, {_FILE_OWNER_PROJECTION_SQL})
+                  AND _lm_file_citation_admit(entry.value, n.scope, {_FILE_OWNER_NUL_SQL})
                 LIMIT ?
                 """,
                 (len(batch) * (MAX_FILE_FANOUT + 1),),
