@@ -76,22 +76,25 @@ def _seed_procedural_traces(
     return traces
 
 
-def _count_writes(store: MemoryStore, monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
-    counts = {"update_node": 0, "create_connection": 0}
+@contextmanager
+def _count_writes(store: MemoryStore, monkeypatch: pytest.MonkeyPatch):
+    def revision():
+        return int(store.connection.execute(
+            "SELECT value FROM metadata WHERE key = 'connections_revision'"
+        ).fetchone()[0])
+
+    counts = {"update_node": 0}
     orig_update = store.update_node
-    orig_connect = store.create_connection
 
     def wrapped_update(*args: Any, **kwargs: Any):
         counts["update_node"] += 1
         return orig_update(*args, **kwargs)
 
-    def wrapped_connect(*args: Any, **kwargs: Any):
-        counts["create_connection"] += 1
-        return orig_connect(*args, **kwargs)
-
-    monkeypatch.setattr(store, "update_node", wrapped_update)
-    monkeypatch.setattr(store, "create_connection", wrapped_connect)
-    return counts
+    before = revision()
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "update_node", wrapped_update)
+        yield counts
+    counts["edges"] = revision() - before
 
 
 def test_repeat_consolidation_is_true_noop_for_clusters_and_procedural(
@@ -120,16 +123,15 @@ def test_repeat_consolidation_is_true_noop_for_clusters_and_procedural(
 
         # Advance the wall clock so any spurious rewrite would stamp new timestamps.
         clock[0] = "2026-11-02T12:34:56Z"
-        counts = _count_writes(store, monkeypatch)
         changes_before = store.connection.total_changes
-
-        second = c.memory_consolidate(store, scope=SCOPE, min_cluster_size=5)
+        with _count_writes(store, monkeypatch) as counts:
+            second = c.memory_consolidate(store, scope=SCOPE, min_cluster_size=5)
 
         assert second.concepts_created == []
         assert second.concepts_updated == []
         assert second.schemas_created == []
         assert second.schemas_updated == []
-        assert counts == {"update_node": 0, "create_connection": 0}
+        assert counts == {"update_node": 0, "edges": 0}
         assert store.connection.total_changes == changes_before
 
         for before_node in (cluster_concept, *proc_nodes):
@@ -162,13 +164,13 @@ def test_repeat_consolidation_is_true_noop_without_legacy_embedding_column(
         first = c.memory_consolidate(store, scope=SCOPE, min_cluster_size=5)
         concept, = first.concepts_created
 
-        counts = _count_writes(store, monkeypatch)
         changes_before = store.connection.total_changes
-        second = c.memory_consolidate(store, scope=SCOPE, min_cluster_size=5)
+        with _count_writes(store, monkeypatch) as counts:
+            second = c.memory_consolidate(store, scope=SCOPE, min_cluster_size=5)
 
         assert second.concepts_created == []
         assert second.concepts_updated == []
-        assert counts == {"update_node": 0, "create_connection": 0}
+        assert counts == {"update_node": 0, "edges": 0}
         assert store.connection.total_changes == changes_before
         assert store.get_node(concept.id) == concept
 
@@ -194,11 +196,11 @@ def test_real_changes_trigger_updates_diff_edges_and_chunk_repair(
             stats={"confidence": 0.6, "usefulness_score": 0.4},
             representative_embedding=vec,
         )
-        counts = _count_writes(store, monkeypatch)
-        res_add = c.memory_consolidate(store, scope=SCOPE, min_cluster_size=5)
+        with _count_writes(store, monkeypatch) as counts:
+            res_add = c.memory_consolidate(store, scope=SCOPE, min_cluster_size=5)
         assert [n.id for n in res_add.concepts_updated] == [concept.id]
         assert counts["update_node"] == 1
-        assert counts["create_connection"] == 1
+        assert counts["edges"] == 1
         updated = store.get_node(concept.id)
         assert updated is not None
         assert added.id in updated.source_traces
@@ -218,12 +220,12 @@ def test_real_changes_trigger_updates_diff_edges_and_chunk_repair(
         c.memory_consolidate(store, scope=SCOPE, min_cluster_size=5)
         # Now bump `other` access_count from 3 -> 4 (smaller than best's 20).
         store.update_node(other.id, stats={"access_count": 4})
-        counts = _count_writes(store, monkeypatch)
-        res_access = c.memory_consolidate(store, scope=SCOPE, min_cluster_size=5)
+        with _count_writes(store, monkeypatch) as counts:
+            res_access = c.memory_consolidate(store, scope=SCOPE, min_cluster_size=5)
         assert res_access.concepts_updated == []
         assert counts["update_node"] == 0
         # Only the changed cluster edge (concept->other) and co_access pair (best<->other) are written.
-        assert 1 <= counts["create_connection"] <= 2
+        assert 1 <= counts["edges"] <= 2
         edge, = store.list_connections(source_id=concept.id, target_id=other.id, relation_type="related")
         assert edge.metadata["co_access"] == 4
 
@@ -297,13 +299,12 @@ def test_overlapping_clusters_do_not_rematerialize_same_owner_and_invalidate_on_
             return orig_write(*args, **kwargs)
 
         monkeypatch.setattr(c, "_write_cluster_concept", spy_write)
-        counts = _count_writes(store, monkeypatch)
-
-        res = c.memory_consolidate(store, scope=SCOPE, min_cluster_size=5)
+        with _count_writes(store, monkeypatch) as counts:
+            res = c.memory_consolidate(store, scope=SCOPE, min_cluster_size=5)
         assert res.clusters_considered == 2
         assert res.concepts_created == []
         assert res.concepts_updated == []
-        assert counts == {"update_node": 0, "create_connection": 0}
+        assert counts == {"update_node": 0, "edges": 0}
         # Owner is verified ONCE across both overlapping clusters, not twice!
         assert write_calls == [owner.id]
 
