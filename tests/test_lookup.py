@@ -333,11 +333,33 @@ def test_memory_lookup_by_ids_preserves_order_and_lists_missing(tmp_path: Path) 
     assert fetched["count"] == 2
     assert [entry["id"] for entry in fetched["results"]] == [second_id, first_id]
     assert fetched["missing"] == ["01NOPEnotarealnodeid000000"]
+    first_events = _lookup_events(mcp.memory_store)
+    assert [row["node_id"] for row in first_events] == sorted(
+        [second_id, "01NOPEnotarealnodeid000000", first_id]
+    )
 
-    # node_id combines with node_ids, deduplicated in request order.
-    combined = mcp.tools["memory_lookup"](node_id=first_id, node_ids=[second_id, first_id])
+    # node_id combines with node_ids, deduplicated in first-occurrence order;
+    # empty strings are dropped, whitespace-only strings stay in missing, and
+    # non-blank padding preserves exact bytes.
+    combined = mcp.tools["memory_lookup"](
+        node_id=first_id,
+        node_ids=["", " ", "q ", second_id, "q", "q", " ", " q", first_id],
+    )
     assert [entry["id"] for entry in combined["results"]] == [first_id, second_id]
-    assert combined["missing"] == []
+    assert combined["missing"] == [" ", "q ", "q", " q"]
+    second_events = [
+        row for row in _lookup_events(mcp.memory_store)
+        if row["lookup_event_id"] != first_events[0]["lookup_event_id"]
+    ]
+    assert [row["node_id"] for row in second_events] == sorted(
+        [first_id, "q ", second_id, "q", " q"]
+    )
+
+    blank_only = mcp.tools["memory_lookup"](node_id=" ", node_ids=["", " "])
+    assert blank_only["count"] == 0
+    assert blank_only["results"] == []
+    assert blank_only["missing"] == [" "]
+    assert len(_lookup_events(mcp.memory_store)) == len(first_events) + len(second_events)
 
 
 def test_memory_lookup_id_with_scope_verifies_instead_of_filtering(tmp_path: Path) -> None:

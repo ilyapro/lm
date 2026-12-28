@@ -1908,10 +1908,9 @@ def _register_tools(
             }.items()
             if value is not None
         }
-        requested_ids: list[str] = []
-        for candidate in [node_id, *(node_ids or [])]:
-            if candidate and candidate not in requested_ids:
-                requested_ids.append(candidate)
+        requested_ids = list(dict.fromkeys(
+            candidate for candidate in (node_id, *(node_ids or ())) if candidate
+        ))
 
         identity = _with_transport_identity(None) or {}
         transport_session_id = identity.get(_TRANSPORT_SESSION_KEY)

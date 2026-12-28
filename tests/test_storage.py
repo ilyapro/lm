@@ -902,14 +902,42 @@ def test_record_lookup_event_stores_exactly_what_was_requested(
         }
         assert {row["transport_session_id"] for row in rows} == {"agent-transport"}
 
-        # Nothing to record is not an event.
+        # Lazy iterators preserve first-occurrence order and exact non-blank bytes,
+        # while dropping blank-after-strip and None inputs.
+        seen_order: list[str] = []
+        apply_consumer = store._apply_recall_lookup_consumer
+
+        def record_order(*, occurred_at: str, node_ids) -> None:
+            seen_order.extend(node_ids)
+            apply_consumer(occurred_at=occurred_at, node_ids=node_ids)
+
+        store._apply_recall_lookup_consumer = record_order  # type: ignore[method-assign]
+        lazy_event_id = store.record_lookup_event(
+            (item for item in ("q ", "  ", None, "q", "q ", 42, "42", " q")),  # type: ignore[arg-type]
+            transport_session_id="agent-transport",
+            occurred_at="2026-08-01T00:00:01Z",
+        )
+        assert lazy_event_id
+        assert seen_order == ["q ", "q", "42", " q"]
+        lazy_rows = [
+            row["node_id"]
+            for row in store.connection.execute(
+                f"SELECT node_id FROM {RECALL_LOOKUP_EVENT_TABLE} "
+                "WHERE lookup_event_id = ? ORDER BY node_id",
+                (lazy_event_id,),
+            )
+        ]
+        assert lazy_rows == sorted(["q ", "q", "42", " q"])
+
+        # Nothing to record is not an event (including lazy blank-only inputs).
         assert store.record_lookup_event([]) is None
         assert store.record_lookup_event(["", None]) is None  # type: ignore[list-item]
+        assert store.record_lookup_event(item for item in ("", " \t ", None)) is None  # type: ignore[arg-type]
         assert (
             store.connection.execute(
                 f"SELECT COUNT(*) FROM {RECALL_LOOKUP_EVENT_TABLE}"
             ).fetchone()[0]
-            == 2
+            == 6
         )
 
         with pytest.raises(ValueError):

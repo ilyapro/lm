@@ -5557,14 +5557,12 @@ class MemoryStore:
         replaces.
         """
 
-        requested: list[str] = []
-        for candidate in node_ids:
-            text = _optional_str(candidate)
-            # Blank-after-strip is dropped as garbage; anything else is stored
-            # exactly as asked for, so the event stays a record of the request.
-            if text is None or not text.strip() or text in requested:
-                continue
-            requested.append(text)
+        # Blank-after-strip is dropped as garbage; anything else is stored
+        # exactly as asked for, so the event stays a record of the request.
+        requested = list(dict.fromkeys(
+            text for candidate in node_ids
+            if (text := _optional_str(candidate)) is not None and text.strip()
+        ))
         if not requested:
             return None
         instant = _normalize_recall_history_instant(
