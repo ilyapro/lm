@@ -568,11 +568,14 @@ results carry that minimal reference when complete content was delivered
 but context or provenance was compacted.
 
 Session dedup scans up to 200 prior recall events for the transport-derived
-`transport_session_id`, newest first. It stops once every eligible candidate
-in the cut and bounded replacement pool has proof of complete delivery of
-its current content. Older unread events cannot invalidate that proof.
-Any error while reading, reducing or closing the stream discards all session
-evidence for this selection. Each selected result retains its ranking/access/feedback history.
+`transport_session_id`, newest first. It keeps evidence for the initial cut
+and its bounded replacements until every non-withheld result in the initial
+cut has proof of complete delivery of its current content. At that point
+no slot can be released and reading stops, even if a replacement has never
+been delivered. An empty or entirely withheld cut needs no history.
+Errors while reading, reducing or closing the stream discard all session
+evidence for this selection. Unread events are never checked.
+Each selected result retains its ranking/access/feedback history.
 In both views each selected result's `delivery` record includes `kind` and
 `content_sha256` for the complete source, even for duplicate stubs and
 below-threshold references. Unselected candidates have no ranked receipt.

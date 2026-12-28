@@ -179,8 +179,9 @@ def test_candidate_proofs_keep_current_versions_and_complete_body_dominates(even
                  evidence(a, excerpt="First"), evidence(a), evidence(a, excerpt="Later"),
                  evidence(b, excerpt="Later")])
     insert(event_store, json.dumps(rows))
+    pool = [RecallResult(node, 1) for node in (a, b)]
     with event_store.stream_recall_delivery_history("reader") as results:
-        history = DeliveryHistory(results, candidates={a.id: a, b.id: b})
+        history = DeliveryHistory(results, pool=pool)
     source = digest(a.content)
     assert history._versions == {(a.id, source): {source}, (b.id, source): {digest("First"), digest("Later")}}
     assert event_store.recall_delivery_history("reader") == rows
@@ -193,8 +194,8 @@ def test_stop_at_last_current_full_body_even_within_one_event():
     stub["delivery"]["kind"] = "session_duplicate"
     rows = iter([evidence(a), evidence(a), evidence(replace(b, content="Old")), stub,
                  evidence(b, "Current"), evidence(b, "fact."), evidence(b), evidence(a)])
-    assert not DeliveryHistory(rows, candidates={})._versions
-    history = DeliveryHistory(rows, candidates={a.id: a, b.id: b})
+    assert not DeliveryHistory(rows, pool=[])._versions
+    history = DeliveryHistory(rows, pool=[RecallResult(node, 1) for node in (a, b)])
     source = digest(a.content)
     assert history._versions == {(a.id, source): {source}, (b.id, source): {source}}
     assert list(rows) == [evidence(a)]
@@ -280,9 +281,9 @@ def test_native_recall_finishes_history_before_response_and_discards_partial_pro
             store.record_recall_event(
                 query=event.query, scope=event.scope,
                 ambient_context={"transport_session_id": event.transport_session_id},
-                results=[*event.results, evidence(replace(node, id="unrelated")),
-                         evidence(replace(node, content="Old version.")),
-                         *([evidence(replacement)] if covered else [])],
+                results=[evidence(node) if covered else evidence(node, "Cobalt release"),
+                         evidence(replace(node, id="unrelated")),
+                         evidence(replace(node, content="Old version."))],
             )
             if failure == "parse":
                 with store.transaction():
@@ -298,8 +299,6 @@ def test_native_recall_finishes_history_before_response_and_discards_partial_pro
                 assert residual[0].node_id == replacement.id
                 if len(watch.cursors) == 1:
                     expected = {(node.id, digest(limited[0].node.content))}
-                    if covered:
-                        expected.add((replacement.id, digest(replacement.content)))
                     assert history._versions.keys() == (set() if failed else expected)
                 return select(*args, **kwargs)
 
