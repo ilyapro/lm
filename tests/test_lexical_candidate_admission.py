@@ -491,7 +491,7 @@ def test_warm_content_limits_follow_sqlite_across_snapshots(tmp_path, monkeypatc
             for i in range(300):
                 # Separate equal ranks across the scan, including the last two winners.
                 writer.create_node(
-                    node_id=f"item-{300-i}", level="trace", content="amber" + " ore" * (i % 5),
+                    node_id=f"item-{300-i}", level="trace", content=f"amber item{i}" + " ore" * (i % 5),
                     context={"scope": (SCOPE, "global", "project:other")[i % 3]},
                     stats={"confidence": (i % 150) / 150},
                 )
@@ -568,7 +568,7 @@ def test_mixed_fts_keys_finish_scan_before_sql_fallback(tmp_path, monkeypatch):
     path = tmp_path / "mixed.sqlite3"
     with MemoryStore(path) as writer, writer.transaction():
         for i in range(200):
-            writer.create_node(node_id=str(i), level="trace", content="amber",
+            writer.create_node(node_id=str(i), level="trace", content=f"amber item{i}",
                                context={"scope": SCOPE if i < 199 else "global"})
         writer.connection.execute("UPDATE nodes SET confidence = 'legacy' WHERE rowid = 1")
 
