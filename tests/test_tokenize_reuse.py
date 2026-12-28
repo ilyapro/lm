@@ -359,6 +359,20 @@ def test_schema_trigger_tokens_live_on_snapshot_owner_and_track_policy_mutations
             )
             assert added.id in candidates
 
+        # Class-level monkeypatch on MemoryStore.schema_triggers must bypass cached triggers.
+        class_hits = []
+        with monkeypatch.context() as patch:
+            def empty_class_triggers(self, scope, **kwargs):
+                class_hits.append(scope)
+                return []
+            patch.setattr(MemoryStore, "schema_triggers", empty_class_triggers)
+            candidates = {}
+            svc._collect_schema_triggers(
+                "fresh quay inspection", ScopePlan("project:foo", ("project:foo",)), candidates
+            )
+        assert class_hits == ["project:foo"]
+        assert candidates == {}
+
         seen_store_calls = []
         orig_triggers = store.schema_triggers
         with monkeypatch.context() as patch:

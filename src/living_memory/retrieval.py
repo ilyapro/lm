@@ -3008,7 +3008,7 @@ class MemoryRecallService:
             and _embeddings.tokenize is _DEFAULT_TOKENIZE
             and _embeddings._canonical_token is _embeddings._DEFAULT_CANONICAL_TOKEN
             and getattr(self.store.schema_triggers, "__func__", None)
-            is MemoryStore.schema_triggers
+            is _DEFAULT_SCHEMA_TRIGGERS
         )
         cached_triggers = (
             self.store._get_schema_triggers_cache() if use_cached_triggers else None
@@ -4311,6 +4311,7 @@ def _traversal(
 _DEFAULT_TRAVERSAL = _traversal
 _DEFAULT_IS_SEMANTIC_RELATION = is_semantic_relation
 _DEFAULT_TOKENIZE = tokenize
+_DEFAULT_SCHEMA_TRIGGERS = MemoryStore.schema_triggers
 
 
 def _traversal_from_graph_edge(
