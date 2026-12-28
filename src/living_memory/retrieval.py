@@ -23,6 +23,7 @@ from collections import ChainMap, Counter, OrderedDict, defaultdict, deque
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
+from functools import cache
 from heapq import heappush, heapreplace, nlargest, nsmallest
 from itertools import groupby, pairwise, zip_longest
 from operator import itemgetter
@@ -1255,14 +1256,21 @@ class _PromptDiscovery:
 
     plan: ScopePlan
     by_limit: dict[int, dict[str, _Candidate]]
-    coverage: dict[str, float]
+    seed_coverage: dict[str, float | None]
     matcher: _LexicalMatcher
+    other_coverage: dict[str, float | None] = field(default_factory=dict)
 
     def lexical_support(self, content: str) -> float:
-        version = _content_fingerprint(content)
-        if version not in self.coverage:
-            self.coverage[version] = self.matcher.support(content)
-        return self.coverage[version]
+        # Only bounded seeds already own their text. Keep compact keys for
+        # additional sources read during trigger collection and graph walks.
+        if content in self.seed_coverage:
+            coverage, key = self.seed_coverage, content
+        else:
+            coverage, key = self.other_coverage, _content_fingerprint(content)
+        score = coverage.get(key)
+        if score is None:
+            score = coverage[key] = self.matcher.support(content)
+        return score
 
 
 _VectorMatch = tuple[float, int, str, str | None, str]
@@ -1743,8 +1751,8 @@ class MemoryRecallService:
     ) -> _PreparedQuery:
         """Prepare bounded seeds for the active selectors within their shared snapshot."""
         groups: dict[int, dict[str, _Candidate]] = {}
-        matched_by_version: dict[str, set[str]] = {}
         matcher = _LexicalMatcher(_lexical_terms(query.text))
+        match_content = cache(matcher.matched_terms)
         scope_limits = {limit: _bm25_scope_limit(limit) for limit in limits}
         shared_nodes: dict[str, Node] | None = {} if len(scope_limits) > 1 else None
         rows = {}
@@ -1755,22 +1763,30 @@ class MemoryRecallService:
         for limit, per_scope in scope_limits.items():
             candidates = groups[limit] = {}
             self._collect_bm25(query.text, plan, candidates, max_results=limit,
-                               matched_by_version=matched_by_version, rows=rows.get(per_scope),
+                               match_content=match_content, rows=rows.get(per_scope),
                                shared_nodes=shared_nodes, matcher=matcher)
-        del rows
+        del rows, match_content
         if query.encoder_id is not None:
             lexical_ids = set().union(*(group.keys() for group in groups.values()))
             discovery, lexical = self._vector_winners(
                 query.embedding, plan, query.encoder_id, _vector_keep_n(plan, max(limits)), lexical_ids,
             )
+            fingerprint = _content_fingerprint
             if len(groups) > 1:
                 discovery.sort(reverse=True)
+                fingerprint = cache(fingerprint)
             for limit, candidates in groups.items():
                 keep = _vector_keep_n(plan, limit)
                 winners = discovery[:keep] if keep < len(discovery) else discovery
-                self._admit_vector(plan, candidates, winners, lexical, shared_nodes=shared_nodes)
-        term_count = matcher.term_count
-        coverage = {version: len(matched) / term_count for version, matched in matched_by_version.items()}
+                self._admit_vector(plan, candidates, winners, lexical, fingerprint, shared_nodes=shared_nodes)
+
+        coverage: dict[str, float | None] = {}
+        for group in groups.values():
+            for seed in group.values():
+                if seed.lexical_score_prepared:
+                    coverage[seed.node.content] = seed.lexical_score
+                else:
+                    coverage.setdefault(seed.node.content, None)
         return replace(query, prompt_discovery=_PromptDiscovery(plan, groups, coverage, matcher))
 
     def _select_recall(
@@ -2637,13 +2653,14 @@ class MemoryRecallService:
         candidates: dict[str, _Candidate],
         *,
         max_results: int,
-        matched_by_version: dict[str, set[str]] | None = None,
+        match_content: Callable[[str], set[str]] | None = None,
         rows: Iterable[tuple[str, float]] | None = None,
         shared_nodes: dict[str, Node] | None = None,
         matcher: _LexicalMatcher | None = None,
     ) -> None:
         if matcher is None:
             matcher = _LexicalMatcher(_lexical_terms(query))
+        match_content = match_content or matcher.matched_terms
         term_count = matcher.term_count
         # FTS order selects the bounded discovery set. Score admitted sources
         # by query coverage, independently of that order or corpus statistics.
@@ -2671,14 +2688,7 @@ class MemoryRecallService:
             score = 0.0
             candidate.lexical_score = 0.0
             if term_count:
-                content = candidate.node.content
-                if matched_by_version is None:
-                    matched = matcher.matched_terms(content)
-                else:
-                    version = _content_fingerprint(content)
-                    if version not in matched_by_version:
-                        matched_by_version[version] = matcher.matched_terms(content)
-                    matched = matched_by_version[version]
+                matched = match_content(candidate.node.content)
                 candidate.lexical_score = len(matched) / term_count
                 if candidate.node.task:
                     matched = matched.union(matcher.matched_terms(candidate.node.task))
@@ -2707,7 +2717,7 @@ class MemoryRecallService:
         discovery, lexical = self._vector_winners(
             query_embedding, plan, encoder_id, _vector_keep_n(plan, max_results), candidates,
         )
-        self._admit_vector(plan, candidates, discovery, lexical)
+        self._admit_vector(plan, candidates, discovery, lexical, _content_fingerprint)
 
     def _vector_winners(
         self, query_embedding: Sequence[float], plan: ScopePlan, encoder_id: str,
@@ -2725,7 +2735,7 @@ class MemoryRecallService:
     def _admit_vector(
         self, plan: ScopePlan, candidates: dict[str, _Candidate],
         discovery: list[_VectorMatch], lexical: list[_VectorMatch],
-        *, shared_nodes: dict[str, Node] | None = None,
+        fingerprint: Callable[[str], str], *, shared_nodes: dict[str, Node] | None = None,
     ) -> None:
         # Keep vector evidence for this selector's lexical tail, including
         # winners below its discovery cutoff, before current-source admission.
@@ -2745,7 +2755,7 @@ class MemoryRecallService:
             # Hydration can span a concurrent edit. Historical source rows can
             # also retain a fingerprint predating their text. Check only the
             # bounded winners, using the version from the scored block.
-            if node is None or _content_fingerprint(node.content) != version:
+            if node is None or fingerprint(node.content) != version:
                 continue
             if existing is None:
                 existing = candidates[node_id] = _Candidate(node=node)

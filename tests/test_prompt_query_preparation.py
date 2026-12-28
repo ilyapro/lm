@@ -578,9 +578,14 @@ def test_prompt_shares_chunk_and_anchor_preparation(runtime, monkeypatch, native
 def test_native_prompt_discovery_passes(runtime, monkeypatch, concepts, schemas, fts_limits):
     r = runtime
     expected = standalone_context(r.store, max_concepts=concepts, max_schemas=schemas).encode()
-    blocks, searches = [], []
+    blocks, searches, fingerprints = [], [], []
     pool = retrieval._pooled_chunk_similarities
     search = r.store.search_content_ids
+    fingerprint = retrieval._content_fingerprint
+
+    def count_fingerprint(content):
+        fingerprints.append(content)
+        return fingerprint(content)
 
     def count_pool(block, *args):
         blocks.append(block.node_ids)
@@ -590,6 +595,7 @@ def test_native_prompt_discovery_passes(runtime, monkeypatch, concepts, schemas,
         searches.append((kwargs["scope"], kwargs["limit"]))
         return search(query, **kwargs)
 
+    monkeypatch.setattr(retrieval, "_content_fingerprint", count_fingerprint)
     monkeypatch.setattr(retrieval, "_pooled_chunk_similarities", count_pool)
     monkeypatch.setattr(r.store, "search_content_ids", count_search)
 
@@ -604,6 +610,8 @@ def test_native_prompt_discovery_passes(runtime, monkeypatch, concepts, schemas,
                 project_reads = [(SCOPE, limit) for limit in sorted(fts_limits, reverse=True)]
                 global_reads = [("global", max(fts_limits))] if fts_limits else []
                 assert searches == project_reads + global_reads
+                assert len(fingerprints) == len(set(fingerprints)) == (6 if fts_limits else 0)
+                fingerprints.clear()
                 blocks.clear()
                 searches.clear()
 
