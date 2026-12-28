@@ -5838,7 +5838,7 @@ class MemoryStore:
 
     def _recent_delivery_events(
         self, transport_session_id: str, context: Mapping[str, Any] | None, limit: int,
-    ) -> list[sqlite3.Row]:
+    ) -> AbstractContextManager[sqlite3.Cursor]:
         params = {
             **_recall_identity(context),
             "transport_session_id": str(transport_session_id),
@@ -5865,7 +5865,7 @@ class MemoryStore:
             ])
             # Bound the caller probe before merging it with the ordered transport scan.
             query += f" UNION ALL SELECT * FROM ({select} WHERE {caller_match} {order})"
-        return self._conn.execute(f"{query} {order}", params).fetchall()
+        return closing(self._conn.execute(f"{query} {order}", params))
 
     def record_map_reads(
         self, event_id: str, lookup_id: str, entries: Sequence[Mapping[str, Any]],
@@ -5873,10 +5873,10 @@ class MemoryStore:
     ) -> dict[str, str]:
         """Bind formed exact reads to the map explicitly named on this transport."""
         with self.transaction():
-            events = self._recent_delivery_events(transport, None, limit)
-            if not any(row["id"] == event_id and _in_delivery_window(row, earliest, latest)
-                       for row in events):
-                return {}
+            with self._recent_delivery_events(transport, None, limit) as events:
+                if not any(row["id"] == event_id and _in_delivery_window(row, earliest, latest)
+                           for row in events):
+                    return {}
             event = self._conn.execute(
                 "SELECT recall_map, resolved_scopes FROM recall_events WHERE id = ?", (event_id,)
             ).fetchone()
@@ -5902,8 +5902,8 @@ class MemoryStore:
     ) -> dict[str, dict[str, Any]]:
         """Resolve returned references against eligible events and the exact read version."""
         with self.transaction():
-            eligible = {row["id"] for row in self._recent_delivery_events(transport, context, limit)
-                        if _in_delivery_window(row, earliest, latest)}
+            with self._recent_delivery_events(transport, context, limit) as events:
+                eligible = {row["id"] for row in events if _in_delivery_window(row, earliest, latest)}
             return {
                 row["node_id"]: {**dict(row), "rank": None, "result": {}}
                 for row in self.current_map_reads(reads)
@@ -5982,8 +5982,10 @@ class MemoryStore:
                             AND credit.node_id = json_extract(result.value, '$.node_id'))
                 AS credited"""
         # Candidate identity and membership must come from the same read snapshot.
-        with self.transaction():
-            events = self._recent_delivery_events(transport_session_id, context, limit)
+        with (
+            self.transaction(),
+            self._recent_delivery_events(transport_session_id, context, limit) as events,
+        ):
             hits: dict[str, dict[str, Any]] = {}
             for event in events:
                 if not _in_delivery_window(event, earliest, latest):
