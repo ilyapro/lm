@@ -3598,16 +3598,25 @@ class MemoryStore:
         if not include_decayed:
             clauses.append("decayed = 0")
 
+        # json_each preserves complete decoded names (including NUL) and
+        # numbers members in document order. The last matching string must
+        # also be the last occurrence of its key, regardless of type.
+        matches = []
         for field, value in context_filters.items():
             if field not in _CONTEXT_LOOKUP_FIELDS:
                 raise ValueError(f"unsupported context lookup field: {field}")
-            # Compare decoded member names directly: a JSON path can alias a
-            # NUL-suffixed key. Only JSON strings can satisfy a string filter.
-            clauses.append(
-                "EXISTS (SELECT 1 FROM json_each(nodes.context) "
-                "WHERE key = ? AND type = 'text' AND atom = ?)"
+            matches.append(
+                "max(rowid) FILTER (WHERE key = ?) = "
+                "max(rowid) FILTER (WHERE key = ? AND type = 'text' AND atom = ?)"
             )
-            params.extend((field, value))
+            params.extend((field, field, value))
+        if matches:
+            keys = ", ".join("?" for _ in matches)
+            clauses.append(
+                f"(SELECT {' AND '.join(matches)} FROM json_each(nodes.context) "
+                f"WHERE key IN ({keys}))"
+            )
+            params.extend(context_filters)
 
         params.append(int(limit))
         with closing(self._conn.execute(
