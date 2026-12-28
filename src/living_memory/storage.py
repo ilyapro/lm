@@ -1632,10 +1632,17 @@ def _json_path_sql_literal(key: str) -> str:
 
 
 def _json_object_projection_sql(column: str, keys: tuple[str, ...]) -> str:
-    if len(keys) < 2:
-        raise ValueError("JSON object projection requires at least two keys")
-    paths = ", ".join(_json_path_sql_literal(key) for key in keys)
-    empty_array = "[" + ",".join(["null"] * len(keys)) + "]"
+    if not keys:
+        raise ValueError("JSON object projection requires at least one key")
+    if any("\x00" in key for key in keys):
+        raise ValueError("JSON object projection keys must not contain NUL")
+    if len(keys) == 1:
+        path = _json_path_sql_literal(keys[0])
+        projected = f"NULLIF('[' || ({column} -> {path}) || ']', '[null]')"
+    else:
+        paths = ", ".join(_json_path_sql_literal(key) for key in keys)
+        empty_array = "[" + ",".join(["null"] * len(keys)) + "]"
+        projected = f"NULLIF(json_extract({column}, {paths}), '{empty_array}')"
     # SQLite JSON path matching truncates keys at NUL (\u0000), aliasing a
     # NUL-containing key to its prefix; fall back to full Python decoding only
     # when a row contains \u0000, non-strict/invalid JSON, or raw BLOB bytes.
@@ -1643,7 +1650,7 @@ def _json_object_projection_sql(column: str, keys: tuple[str, ...]) -> str:
         f"CASE WHEN {column} IS NULL OR {column} = '' OR {column} = '{{}}' THEN NULL"
         f" WHEN typeof({column}) = 'text' THEN CASE"
         rf" WHEN instr({column}, '\u0000') OR NOT json_valid({column}) THEN 'R' || {column}"
-        f" ELSE NULLIF(json_extract({column}, {paths}), '{empty_array}') END"
+        f" ELSE {projected} END"
         f" WHEN typeof({column}) = 'blob' THEN {column}"
         " ELSE NULL END"
     )
@@ -1755,8 +1762,10 @@ def _collect_recall_candidate_rows(
 
 
 def _decode_projected_json_object(
-    raw: Any, keys: tuple[str, ...],
+    raw: Any, keys: tuple[str, ...], *, strict: bool = False,
 ) -> dict[str, Any]:
+    if raw is None:
+        return {}
     if isinstance(raw, str) and raw.startswith("["):
         return {
             key: value
@@ -1764,10 +1773,13 @@ def _decode_projected_json_object(
             if value is not None
         }
     payload = raw[1:] if isinstance(raw, str) and raw.startswith("R") else raw
-    try:
+    if strict:
         parsed = _json_loads(payload, {})
-    except (TypeError, ValueError):
-        return {}
+    else:
+        try:
+            parsed = _json_loads(payload, {})
+        except (TypeError, ValueError):
+            return {}
     if not isinstance(parsed, dict):
         return {}
     return {
@@ -11941,6 +11953,10 @@ class MemoryStore:
                 CREATE INDEX IF NOT EXISTS idx_nodes_files_present
                     ON nodes(id)
                     WHERE json_extract(context, '$.files') IS NOT NULL AND decayed = 0;
+
+                CREATE INDEX IF NOT EXISTS idx_nodes_context_nul
+                    ON nodes(id)
+                    WHERE instr(context, '\\u0000') > 0 AND decayed = 0;
 
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_nodes_id_decayed
                     ON nodes(id, decayed);

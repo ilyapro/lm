@@ -16,7 +16,6 @@ pairs are skipped for the undirected rules.
 
 from __future__ import annotations
 
-import json
 import re
 import sqlite3
 from dataclasses import dataclass
@@ -24,10 +23,20 @@ from functools import lru_cache
 from itertools import batched
 from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
 
-from living_memory.file_evidence import file_citations, file_key, file_owner
+from living_memory.file_evidence import (
+    FILE_OWNER_CONTEXT_KEYS,
+    file_citations,
+    file_key,
+    file_owner_for_context,
+)
 from living_memory.models import Connection, ConnectionType, Node
 from living_memory.relations import CONTENT_REFERENCE_WEIGHT, shared_files_weight
-from living_memory.storage import NodeEndpoint
+from living_memory.storage import (
+    NodeEndpoint,
+    _decode_projected_json_object,
+    _json_exact_value_sql,
+    _json_object_projection_sql,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from living_memory.storage import MemoryStore
@@ -75,14 +84,29 @@ class _RuleCandidate:
     context: dict[str, Any]
 
 
-def _candidate_from_row(row: sqlite3.Row) -> _RuleCandidate:
-    # Raw JSON preserves Python truthiness and commit normalization, including
-    # false empty containers and the true string "false".
-    context = {
-        key: json.loads(row[key])
-        for key in ("commit", "is_rejected_alternative")
-        if key in row.keys() and row[key] is not None
-    }
+_COMMIT_CONTEXT_KEYS: tuple[str, ...] = ("commit", "is_rejected_alternative")
+_FILE_CANDIDATE_CONTEXT_KEYS: tuple[str, ...] = ("is_rejected_alternative",)
+_COMMIT_PROJECTION_SQL = _json_object_projection_sql("context", _COMMIT_CONTEXT_KEYS)
+_EXACT_COMMIT_SQL = _json_exact_value_sql("context", "commit")
+_FILE_OWNER_PROJECTION_SQL = _json_object_projection_sql("n.context", FILE_OWNER_CONTEXT_KEYS)
+_FILE_REJECTED_PROJECTION_SQL = _json_object_projection_sql("n.context", _FILE_CANDIDATE_CONTEXT_KEYS)
+
+
+def _candidate_from_row(row: sqlite3.Row | Mapping[str, Any]) -> _RuleCandidate:
+    # Projected JSON preserves Python truthiness and commit normalization,
+    # including false empty containers, the true string "false", and big ints.
+    keys = row.keys()
+    if "context_fields" in keys:
+        context = _decode_projected_json_object(
+            row["context_fields"], _COMMIT_CONTEXT_KEYS, strict=True,
+        )
+    else:
+        context = {}
+        for key in _COMMIT_CONTEXT_KEYS:
+            if key in keys and row[key] is not None:
+                context.update(
+                    _decode_projected_json_object(row[key], (key,), strict=True)
+                )
     return _RuleCandidate(str(row["id"]), bool(row["decayed"]), context)
 
 
@@ -348,24 +372,33 @@ def _commit_group_candidates(
 ) -> list[_RuleCandidate]:
     """Other active nodes sharing the commit prefix, capped at the group limit.
 
-    The substr/lower/trim expression matches ``idx_nodes_commit_prefix``
-    verbatim so the probe is index-served. Fetching ``MAX_COMMIT_GROUP``
-    others is enough to detect an oversized group (node itself included makes
-    it ``MAX_COMMIT_GROUP + 1``), which the rule then rejects.
+    The ordinary branch matches ``idx_nodes_commit_prefix`` verbatim for rows
+    without JSON ``\\u0000`` escapes; the disjoint second branch scans
+    ``idx_nodes_context_nul`` with exact key lookup before ``LIMIT``. Fetching
+    ``MAX_COMMIT_GROUP`` others is enough to detect an oversized group (node
+    itself included makes it ``MAX_COMMIT_GROUP + 1``), which the rule rejects.
     """
 
     rows = store.connection.execute(
-        """
-        SELECT id, decayed, context -> '$.commit' AS "commit",
-               context -> '$.is_rejected_alternative' AS is_rejected_alternative
+        f"""
+        SELECT id, decayed, {_COMMIT_PROJECTION_SQL} AS context_fields
         FROM nodes
         WHERE substr(lower(trim(json_extract(context, '$.commit'))), 1, 7) = ?
           AND json_extract(context, '$.commit') IS NOT NULL
           AND decayed = 0
           AND id != ?
+          AND instr(context, '\\u0000') = 0
+        UNION ALL
+        SELECT id, decayed, {_COMMIT_PROJECTION_SQL} AS context_fields
+        FROM nodes
+        WHERE instr(context, '\\u0000') > 0
+          AND decayed = 0
+          AND id != ?
+          AND ({_EXACT_COMMIT_SQL}) IS NOT NULL
+          AND substr(lower(trim({_EXACT_COMMIT_SQL})), 1, 7) = ?
         LIMIT ?
         """,
-        (prefix, node.id, MAX_COMMIT_GROUP),
+        (prefix, node.id, node.id, prefix, MAX_COMMIT_GROUP),
     ).fetchall()
     return [_candidate_from_row(row) for row in rows]
 
@@ -384,7 +417,10 @@ def _file_citation_candidates(
 
         @lru_cache(maxsize=128)
         def owner(scope, fields):
-            return file_owner(scope, *json.loads(fields))
+            context = _decode_projected_json_object(
+                fields, FILE_OWNER_CONTEXT_KEYS, strict=True,
+            )
+            return file_owner_for_context(scope, context)
 
         def admit(name, scope, fields):
             if name.rsplit("/", 1)[-1] not in tails:
@@ -395,25 +431,42 @@ def _file_citation_candidates(
                 return True
             return False
 
-        facts = """entry.value, n.scope,
-                   json_extract(n.context, '$.repo', '$.worktree', '$.project')"""
         store.connection.create_function("_lm_file_citation_admit", 3, admit)
         try:
             rows = store.connection.execute(
                 f"""
-                SELECT n.id, n.decayed, {facts},
-                       n.context -> '$.is_rejected_alternative' AS is_rejected_alternative
+                SELECT n.id, n.decayed, entry.value, n.scope,
+                       {_FILE_OWNER_PROJECTION_SQL} AS owner_fields,
+                       {_FILE_REJECTED_PROJECTION_SQL} AS is_rejected_alternative
                 FROM nodes AS n, json_each(n.context, '$.files') AS entry
                 WHERE json_extract(n.context, '$.files') IS NOT NULL
-                  AND n.decayed = 0 AND json_type(n.context, '$.files') = 'array'
-                  AND entry.type = 'text' AND _lm_file_citation_admit({facts})
+                  AND n.decayed = 0
+                  AND instr(n.context, '\\u0000') = 0
+                  AND json_type(n.context, '$.files') = 'array'
+                  AND entry.type = 'text'
+                  AND _lm_file_citation_admit(entry.value, n.scope, {_FILE_OWNER_PROJECTION_SQL})
+                UNION ALL
+                SELECT n.id, n.decayed, entry.value, n.scope,
+                       {_FILE_OWNER_PROJECTION_SQL} AS owner_fields,
+                       {_FILE_REJECTED_PROJECTION_SQL} AS is_rejected_alternative
+                FROM nodes AS n,
+                     json_each(
+                         (SELECT CASE WHEN f.type = 'array' THEN f.value END
+                          FROM json_each(n.context) AS f
+                          WHERE f.key = 'files' LIMIT 1)
+                     ) AS entry
+                WHERE instr(n.context, '\\u0000') > 0
+                  AND n.decayed = 0
+                  AND json_type(n.context) = 'object'
+                  AND entry.type = 'text'
+                  AND _lm_file_citation_admit(entry.value, n.scope, {_FILE_OWNER_PROJECTION_SQL})
                 LIMIT ?
                 """,
                 (len(batch) * (MAX_FILE_FANOUT + 1),),
             )
             try:
                 for row in rows:
-                    key = file_key(owner(row["scope"], row[4]), row["value"])
+                    key = file_key(owner(row["scope"], row["owner_fields"]), row["value"])
                     citing[key].append(_candidate_from_row(row))
             finally:
                 rows.close()

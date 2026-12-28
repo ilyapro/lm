@@ -13,7 +13,7 @@ import json
 import sqlite3
 from typing import Any
 
-from living_memory.file_evidence import citations_for_owner, file_owner
+from living_memory.file_evidence import FILE_EVIDENCE_CONTEXT_KEYS, file_citations
 
 
 _NON_CORRECTION_KINDS = ("drain_near_duplicate", "duplicate_content", "content_correction")
@@ -265,9 +265,21 @@ def source_only_nonzero_hint_sql(alias: str = "connections") -> str:
     )
 
 
-def _endpoint_citations(scope: str, fields: str) -> set[tuple[str, str]]:
-    repo, worktree, project, paths = json.loads(fields)
-    return set(citations_for_owner(file_owner(scope, repo, worktree, project), paths))
+_DECODE_PROJECTED_JSON_OBJECT: Any = None
+
+
+def _decode_endpoint_context(raw: Any) -> dict[str, Any]:
+    global _DECODE_PROJECTED_JSON_OBJECT
+    decode = _DECODE_PROJECTED_JSON_OBJECT
+    if decode is None:
+        from living_memory.storage import _decode_projected_json_object
+
+        _DECODE_PROJECTED_JSON_OBJECT = decode = _decode_projected_json_object
+    return decode(raw, FILE_EVIDENCE_CONTEXT_KEYS, strict=True)
+
+
+def _endpoint_citations(scope: str, fields: Any) -> set[tuple[str, str]]:
+    return set(file_citations(scope, _decode_endpoint_context(fields)))
 
 
 def _checked_file_weight(
@@ -362,25 +374,37 @@ def checked_weight_sql(
     alias: str = "connections", *, source_only: bool = False, assume_semantic: bool = False,
 ) -> str:
     """Only file-derived edges fetch endpoint contexts, by primary key."""
+    from living_memory.storage import _json_object_projection_sql
+
     meta = f"{alias}.metadata"
     weight = f"{alias}.weight"
     bs = "\\"
+    nul = r"'\u0000'"
+    normalized_meta = rf"replace({meta}, {nul}, '\u0001')"
     other = (
         source_relation_weight_sql(alias, assume_semantic=assume_semantic)
         if source_only
         else weight
     )
-    fields = "'$.repo', '$.worktree', '$.project', '$.files'"
+
+    def matches_file_evidence(m: str) -> str:
+        return (
+            f"(json_extract({m}, '$.rule') = 'R4b'"
+            f" OR json_extract({m}, '$.basis') = 'shared_files'"
+            f" OR json_extract({m}, '$.rule_basis') = 'shared_files'"
+            f" OR (json_type({m}, '$.files') = 'array'"
+            f" AND json_extract({m}, '$.rule') IN ('R4a', 'R5a', 'R6')))"
+        )
+
+    left_fields = _json_object_projection_sql("a.context", FILE_EVIDENCE_CONTEXT_KEYS)
+    right_fields = _json_object_projection_sql("b.context", FILE_EVIDENCE_CONTEXT_KEYS)
     return (
         f"CASE WHEN {alias}.type = 'related'"
         f" AND (instr({meta}, 'files') OR instr({meta}, 'R4b') OR instr({meta}, '{bs}'))"
-        f" AND (json_extract({meta}, '$.rule') = 'R4b'"
-        f" OR json_extract({meta}, '$.basis') = 'shared_files'"
-        f" OR json_extract({meta}, '$.rule_basis') = 'shared_files'"
-        f" OR (json_type({meta}, '$.files') = 'array'"
-        f" AND json_extract({meta}, '$.rule') IN ('R4a', 'R5a', 'R6'))) THEN ("
-        f"SELECT lm_checked_file_weight({meta}, {weight}, a.scope, json_extract(a.context, {fields}),"
-        f" b.scope, json_extract(b.context, {fields}), {int(source_only)}) FROM nodes a JOIN nodes b"
+        f" AND CASE WHEN instr({meta}, {nul}) THEN {matches_file_evidence(normalized_meta)}"
+        f" ELSE {matches_file_evidence(meta)} END THEN ("
+        f"SELECT lm_checked_file_weight({meta}, {weight}, a.scope, {left_fields},"
+        f" b.scope, {right_fields}, {int(source_only)}) FROM nodes a JOIN nodes b"
         f" ON b.id = {alias}.target_id WHERE a.id = {alias}.source_id)"
         f" ELSE {other} END"
     )
