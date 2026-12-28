@@ -393,13 +393,12 @@ def test_warm_partitions_send_only_tied_limits_to_sqlite(
         # Equal BM25 throughout. In the mixed case only project and whole-store
         # ranks 3 and 4 tie on both secondary keys.
         for scope, scores in (
-            (SCOPE, ((.9, .7), (.8, .7), (.8, .6), (.8, .6))),
-            ("global", ((.4, .7), (.3, .7), (.2, .7), (.1, .7))),
+            (SCOPE, ((0.9, 0.7), (0.8, 0.7), (0.8, 0.6), (0.8, 0.6))),
+            ("global", ((0.4, 0.7), (0.3, 0.7), (0.2, 0.7), (0.1, 0.7))),
         ):
             for index, (confidence, usefulness) in enumerate(scores):
-                put(store, f"{scope[0]}{4-index}", scope=scope, stats={} if all_tied else {
-                    "confidence": confidence, "usefulness_score": usefulness,
-                })
+                stats = {} if all_tied else {"confidence": confidence, "usefulness_score": usefulness}
+                put(store, f"{scope[0]}{4-index}", scope=scope, stats=stats)
         if analyzed:
             store.connection.execute("ANALYZE")
         plan = resolve_scope(scope=SCOPE if restricted else None, ambient_context={"project": "lexical"})

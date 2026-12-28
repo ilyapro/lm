@@ -1640,6 +1640,9 @@ class RecallCandidateNode:
 
 RecallGraphEdge = tuple[str, str, str, float, str, int, bool, bool, float | None]
 
+# Per scope, the largest unambiguous limit and its ordered (id, score) rows.
+_ContentPrefixes = dict[str | None, tuple[int, list[tuple[str, float]]]]
+
 _ACTIVE_NODE_META_MIN_NODES = 1000
 _ACTIVE_SCOPE_SET_CACHE_LIMIT = 4
 _GRAPH_EDGE_CACHE_MAX_EDGES = 32768
@@ -7062,7 +7065,7 @@ class MemoryStore:
         limit = max(limits)
         named = plan.named_scopes
         scopes = plan.search_scopes if plan.restricted else (*named, None)
-        winners: dict[str | None, tuple[int, list[tuple[str, float]]]] = {}
+        winners: _ContentPrefixes = {}
         if isinstance(limit, int) and 0 < limit <= sys.maxsize:
             if not plan.restricted and named:
                 match = _fts_query(query)
@@ -7139,9 +7142,7 @@ class MemoryStore:
             for size in limits:
                 if size == limit:
                     yield size, rows
-                elif any(
-                    left[1] == right[1] for left, right in pairwise(rows[:size + 1])
-                ):
+                elif any(left[1] == right[1] for left, right in pairwise(rows[:size + 1])):
                     # Include the first excluded row. Without the heap's full
                     # ordering keys, let SQLite resolve every equal BM25 score.
                     yield size, self.search_content_ids(query, scope=scope, limit=size)
@@ -7156,7 +7157,7 @@ class MemoryStore:
         *,
         include_unnamed: bool,
         active_meta: _ActiveNodeMeta | None = None,
-    ) -> dict[str | None, tuple[int, list[tuple[str, float]]]]:
+    ) -> _ContentPrefixes:
         groups: dict[str | None, list[tuple[float, float, float, str]]] = {
             scope: [] for scope in scopes
         }
@@ -7301,7 +7302,7 @@ class MemoryStore:
         if include_unnamed:
             # Every whole-store winner is also a winner in its partition.
             groups[None] = nlargest(limit + 1, chain.from_iterable(groups.values()))
-        winners: dict[str | None, tuple[int, list[tuple[str, float]]]] = {}
+        winners: _ContentPrefixes = {}
         for scope, group in groups.items():
             group.sort(reverse=True)
             # SQLite's original plan decides complete ties. Include one extra
