@@ -1600,6 +1600,7 @@ class MemoryRecallService:
         repeatable_selection: bool = False,
         resolve_passages: Callable[[list[RecallResult]], Mapping[str, SourcePassage]] | None = None,
         select_results: _ResultSelector | None = None,
+        hydrate_selector_prefix: bool = True,
         event_results: list[dict[str, Any]] | None = None,
     ) -> Iterator[list[RecallResult]]:
         """Form a response within the short consumption rollback boundary.
@@ -1641,6 +1642,7 @@ class MemoryRecallService:
             plan, limited = self._select_recall(
                 prepared, scope=scope, ambient_context=ambient_context, depth=depth,
                 max_results=max_results, select_results=select_results,
+                hydrate_selector_prefix=hydrate_selector_prefix,
                 repeatable_selection=repeatable_selection, include_passages=include_passages,
             )
             if include_passages:
@@ -1729,6 +1731,7 @@ class MemoryRecallService:
         self, prepared: _PreparedQuery, *, scope: str | None,
         ambient_context: dict[str, Any] | None, depth: int | str | None, max_results: int,
         select_results: _ResultSelector | None, repeatable_selection: bool, include_passages: bool,
+        hydrate_selector_prefix: bool = True,
     ) -> tuple[ScopePlan, list[RecallResult]]:
         query, query_embedding = prepared.text, prepared.embedding
         plan = self.scope_resolver.resolve(
@@ -1836,10 +1839,13 @@ class MemoryRecallService:
             # the gate's evidence so replacements obey the same qualification,
             # including relevance inherited by present corrections.
             if select_results is not None:
-                prefix_len = min(len(residual), max_results)
-                hydrated = self._hydrate_results([*limited, *residual[:prefix_len]], plan)
-                limited = hydrated[:len(limited)]
-                residual = hydrated[len(limited):] + residual[prefix_len:]
+                if hydrate_selector_prefix:
+                    prefix_len = min(len(residual), max_results)
+                    hydrated = self._hydrate_results([*limited, *residual[:prefix_len]], plan)
+                    limited = hydrated[:len(limited)]
+                    residual = hydrated[len(limited):] + residual[prefix_len:]
+                else:
+                    limited = self._hydrate_results(limited, plan)
                 limited, residual = select_results(
                     limited, residual, max_results, self.last_query_relevance
                 )
@@ -2452,22 +2458,15 @@ class MemoryRecallService:
         shared_nodes.update(fetched)
         return shared_nodes
 
-    def _hydrate_results(
-        self,
-        results: list[RecallResult],
-        plan: ScopePlan,
-        *,
-        predicate: Callable[[RecallResult], bool] | None = None,
-    ) -> list[RecallResult]:
-        """Materialize full ``Node`` bodies for lightweight results in one batch."""
+    def _hydrate_nodes(
+        self, nodes: Sequence[Any], plan: ScopePlan,
+    ) -> dict[str, Node]:
+        """Materialize full ``Node`` bodies for lightweight candidate nodes in one batch."""
         needed_ids = list(dict.fromkeys(
-            result.node_id
-            for result in results
-            if isinstance(result.node, RecallCandidateNode)
-            and (predicate is None or predicate(result))
+            node.id for node in nodes if isinstance(node, RecallCandidateNode)
         ))
         if not needed_ids:
-            return results
+            return {}
         hydrated = self.store.get_recall_nodes(
             needed_ids, plan, include_embedding=self.include_candidate_embeddings,
         )
@@ -2476,29 +2475,47 @@ class MemoryRecallService:
             hydrated.update(
                 self.store.get_nodes(missing, include_embedding=self.include_candidate_embeddings)
             )
-        resolved: list[RecallResult] = []
-        for result in results:
-            node = result.node
-            if isinstance(node, RecallCandidateNode) and (predicate is None or predicate(result)):
-                full_node = hydrated.get(node.id)
-                if full_node is None:
-                    full_node = Node(
-                        id=node.id,
-                        level=node.level,
-                        content=node.content,
-                        scope=node.scope,
-                        task=node.task,
-                        decayed=node.decayed,
-                        access_count=node.access_count,
-                        usefulness_score=node.usefulness_score,
-                        confidence=node.confidence,
-                        context=dict(node.context),
-                        provenance=dict(node.provenance),
-                        source_traces=list(node.source_traces),
-                    )
-                result = result._with_node(full_node)
-            resolved.append(result)
-        return resolved
+        for node in nodes:
+            if isinstance(node, RecallCandidateNode) and node.id not in hydrated:
+                hydrated[node.id] = Node(
+                    id=node.id,
+                    level=node.level,
+                    content=node.content,
+                    scope=node.scope,
+                    task=node.task,
+                    decayed=node.decayed,
+                    access_count=node.access_count,
+                    usefulness_score=node.usefulness_score,
+                    confidence=node.confidence,
+                    context=dict(node.context),
+                    provenance=dict(node.provenance),
+                    source_traces=list(node.source_traces),
+                )
+        return hydrated
+
+    def _hydrate_results(
+        self,
+        results: list[RecallResult],
+        plan: ScopePlan,
+        *,
+        predicate: Callable[[RecallResult], bool] | None = None,
+    ) -> list[RecallResult]:
+        """Materialize full ``Node`` bodies for lightweight results in one batch."""
+        targets = [
+            result.node
+            for result in results
+            if isinstance(result.node, RecallCandidateNode)
+            and (predicate is None or predicate(result))
+        ]
+        if not targets:
+            return results
+        hydrated = self._hydrate_nodes(targets, plan)
+        return [
+            result._with_node(hydrated[result.node.id])
+            if isinstance(result.node, RecallCandidateNode) and result.node.id in hydrated
+            else result
+            for result in results
+        ]
 
     def _prepare_residual_for_map(self, results: list[RecallResult]) -> list[RecallResult]:
         """Populate only the structural, path, and journal-classification keys needed by RecallMapBuilder."""

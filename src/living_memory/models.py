@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 import re
@@ -48,29 +48,46 @@ def content_identity(node: Node) -> tuple[Any, ...] | None:
     return node.scope, node.content, source
 
 
-def duplicate_bearers(nodes: Sequence[Node]) -> Iterator[str | None]:
+def duplicate_bearers(
+    nodes: Iterable[Any],
+    *,
+    resolve: Callable[[Sequence[Any]], Sequence[Node]] | None = None,
+) -> Iterator[str | None]:
     """Yield the first prior bearer only for exact scope/content/source twins.
 
-    Compare source identities only within colliding scope/content groups in
-    this bounded sequence. Empty content and unknown derivations never share
-    a bearer. Identity evaluation follows consumption order, so callers can
-    stop at their selected cut without serializing the remaining sources.
+    Compare source identities only when a second node with the same non-empty
+    scope and content is actually consumed. Empty content and unknown
+    derivations never share a bearer. Identity evaluation follows consumption
+    order, so callers can stop at their selected cut without loading or
+    serializing unused sources.
     """
-    seen: set[tuple[str, str]] = set()
-    collisions: set[tuple[str, str]] = set()
+    first_by_key: dict[tuple[str, str], Any] = {}
+    bearers: dict[tuple[str, str], dict[tuple[Any, ...], str]] = {}
     for node in nodes:
-        if node.content:
-            key = (node.scope, node.content)
-            if key in seen:
-                collisions.add(key)
-            seen.add(key)
-
-    bearers: dict[tuple[Any, ...], str] = {}
-    for node in nodes:
-        identity = content_identity(node) if (node.scope, node.content) in collisions else None
-        bearer = bearers.get(identity) if identity is not None else None
+        if not node.content:
+            yield None
+            continue
+        key = (node.scope, node.content)
+        first = first_by_key.get(key)
+        if first is None:
+            first_by_key[key] = node
+            yield None
+            continue
+        group_bearers = bearers.get(key)
+        if group_bearers is None:
+            group_bearers = {}
+            bearers[key] = group_bearers
+            if resolve is not None:
+                first, node = resolve((first, node))
+            first_identity = content_identity(first)
+            if first_identity is not None:
+                group_bearers[first_identity] = first.id
+        elif resolve is not None:
+            (node,) = resolve((node,))
+        identity = content_identity(node)
+        bearer = group_bearers.get(identity) if identity is not None else None
         if identity is not None and bearer is None:
-            bearers[identity] = node.id
+            group_bearers[identity] = node.id
         yield bearer
 
 
