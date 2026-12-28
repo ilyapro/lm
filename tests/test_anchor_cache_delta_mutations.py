@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
+import sqlite3
 
 import pytest
 
@@ -325,6 +327,124 @@ def test_heterogeneous_mutation_chain_zero_reloads_and_exact_parity(
             "foreign_queries": 0,
             "live_scopes": 0,
         }
+
+
+@contextmanager
+def _deny_transaction(store, action, operation):
+    def authorize(code, op, *_):
+        if (code, op) == (action, operation):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    def deny():
+        store.connection.set_authorizer(authorize)
+
+    try:
+        with pytest.raises(sqlite3.DatabaseError) as error:
+            yield deny
+        assert error.value.sqlite_errorcode == sqlite3.SQLITE_AUTH
+    finally:
+        store.connection.set_authorizer(None)
+
+
+@pytest.mark.parametrize("failure", ["busy", "savepoint", "nested", "deep"])
+def test_failed_open_preserves_committed_cache_updates(tmp_path, monkeypatch, failure):
+    monkeypatch.setenv("LM_RECALL_MIN_SCORE", "off")
+    monkeypatch.setattr("living_memory.storage._ACTIVE_NODE_META_MIN_NODES", 0)
+    model = LocalEmbeddingModel(backend="hash")
+    path = tmp_path / "cache.db"
+    with MemoryStore(path) as store, MemoryStore(path) as peer:
+        ids = _seed_corpus(store, model, include_foreign=False)
+        warm = MemoryRecallService(store, embedder=model)
+        warm.memory_recall(
+            "seed operation query 0", depth=1, repair_pending=False, log_access=False, log_event=False,
+        )
+        meta = store._get_active_node_meta()
+        assert meta is not None and warm._anchor_vectors is not None
+        counts = _count_reloads(monkeypatch, store)
+        before = store.query_anchor_revision()
+
+        def write(query):
+            node = store.append_trace(f"target for {query}")
+            anchor = store.insert_query_anchor(
+                scope="global", query=query, fingerprint=recall_fingerprint(query, "global"),
+                embedding=model.embed(query),
+            )
+            store.upsert_query_anchor_edge(anchor.id, node.id, weight=0.95)
+            return node.id
+
+        nested = failure in ("nested", "deep")
+        with ExitStack() as stack:
+            if nested:
+                stack.enter_context(store.transaction(immediate=failure == "deep"))
+                if failure == "deep":
+                    stack.enter_context(store.transaction())
+                first = write("first pending anchor")
+            if failure == "busy":
+                store.connection.execute("PRAGMA busy_timeout=0")
+                with peer.transaction(immediate=True), pytest.raises(sqlite3.OperationalError) as error:
+                    store.create_connection(ids[0], ids[1], "related")
+                assert error.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+            else:
+                with _deny_transaction(store, sqlite3.SQLITE_SAVEPOINT, "BEGIN") as deny:
+                    deny()
+                    with store.transaction(immediate=nested):
+                        pytest.fail("denied savepoint entered")
+            assert store.connection.in_transaction == nested
+            last = write("last accepted anchor")
+            if nested:
+                assert peer.query_anchor_revision() == before
+                assert store.anchor_deltas_since(before, before + 2) is None
+                assert first not in meta.rowid_by_id and last not in meta.rowid_by_id
+
+        assert not store.connection.in_transaction
+        queries = ["first pending anchor", "last accepted anchor"] if nested else ["last accepted anchor"]
+        assert peer.query_anchor_revision() == before + len(queries)
+        deltas = store.anchor_deltas_since(before, peer.query_anchor_revision())
+        assert deltas and [row.query for d in deltas for row in d.rows] == queries
+        assert store._get_active_node_meta() is meta
+        assert last in meta.rowid_by_id and meta.by_rowid == peer._get_active_node_meta().by_rowid
+        _assert_full_parity(store, warm, model, [(q, None) for q in queries], cold_store=peer)
+        assert not any(counts.values())
+
+
+@pytest.mark.parametrize("end", ["commit", "release", "external_commit", "external_rollback"])
+def test_only_confirmed_store_commit_publishes_deltas(tmp_path, monkeypatch, end):
+    monkeypatch.setattr("living_memory.storage._ACTIVE_NODE_META_MIN_NODES", 0)
+    path = tmp_path / "commit.db"
+    with MemoryStore(path) as store, MemoryStore(path) as peer:
+        meta = store._get_active_node_meta()
+        before = store.query_anchor_revision()
+        external = end.startswith("external")
+        if external:
+            store.connection.execute("BEGIN")
+
+        def write():
+            store.append_trace("pending node", node_id="pending")
+            store.insert_query_anchor(
+                scope="global", query="pending", fingerprint="pending", embedding=[0.1],
+            )
+
+        if external:
+            with store.transaction(immediate=True):
+                write()
+        else:
+            action = sqlite3.SQLITE_TRANSACTION if end == "commit" else sqlite3.SQLITE_SAVEPOINT
+            with _deny_transaction(store, action, end.upper()) as deny:
+                with store.transaction(immediate=end == "commit"):
+                    write()
+                    deny()
+        assert store.connection.in_transaction == external
+        if external:
+            assert peer.query_anchor_revision() == before
+            if end == "external_commit":
+                store.connection.commit()
+            else:
+                store.connection.rollback()
+        assert "pending" not in meta.rowid_by_id
+        assert store.anchor_deltas_since(before, before + 1) is None
+        assert peer.query_anchor_revision() == before + int(end == "external_commit")
+        assert store._get_active_node_meta().by_rowid == peer._get_active_node_meta().by_rowid
 
 
 def test_transaction_rollback_and_nested_savepoint_rollback_never_leak_deltas(
