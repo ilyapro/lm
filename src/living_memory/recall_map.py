@@ -82,7 +82,7 @@ MAX_CLUSTERS = 6
 #: punctuation: :data:`MAX_CLUSTERS` is the ceiling for short labels, and for
 #: anything richer *this* is the binding constraint. Examples narrow to their
 #: informative floor, then tail clusters give way down to the breadth floor,
-#: then journal names yield before gist does (:meth:`RecallMapBuilder._fit`). A
+#: then journal names yield before gist does (:meth:`RecallMapBuilder._finish`). A
 #: dropped cluster is counted in the payload's ``more`` field rather than
 #: vanishing, because a map that silently truncates reads as "this is
 #: everything memory holds", which is the one thing it must never say.
@@ -2608,25 +2608,27 @@ class RecallMapBuilder:
         ]
         slots = FILTER_JOURNAL_NAMES - len(names)
 
-        def add_dropped(start: int, stop: int) -> None:
-            # Newly dropped groups precede the old tail, after all gate refusals.
-            names[withheld:withheld] = [
-                FilteredCluster(FILTER_TAG_DROPPED, _journal_label(group), len(group.members))
-                for group in deliverable[start : min(stop, start + slots)]
-            ]
-            del names[FILTER_JOURNAL_NAMES:]
-
         # Resolve medoids once. Each change of breadth or names gets a fresh
         # width search against the full examples and mandatory selection core.
         full = [
             self._cluster_of(group, example_chars=MEDOID_EXAMPLE_CHARS)
             for group in deliverable[: self.max_clusters]
         ]
-        add_dropped(len(full), len(deliverable))
+        previous = len(deliverable)
         limit = FILTER_JOURNAL_NAMES
         while True:
-            dropped = len(deliverable) - len(full)
-            visible = tuple(names[:limit])
+            breadth = len(full)
+            dropped = len(deliverable) - breadth
+            if breadth < previous and slots:
+                # Only the newly exposed part of the tail needs labels.
+                end = min(previous, breadth + slots)
+                names[withheld:withheld] = [
+                    FilteredCluster(FILTER_TAG_DROPPED, _journal_label(group), len(group.members))
+                    for group in deliverable[breadth:end]
+                ]
+                del names[FILTER_JOURNAL_NAMES:]
+            previous = breadth
+            visible = names[:limit]
             omitted = withheld + dropped - len(visible)
             filtered = _filter_block(withheld, dropped, visible, omitted)
             if not full:
@@ -2646,14 +2648,12 @@ class RecallMapBuilder:
             ):
                 break
 
-            if len(full) > MIN_CLUSTERS:
+            if breadth > MIN_CLUSTERS:
                 full.pop()
-                add_dropped(len(full), len(full) + 1)
             elif visible:
                 limit = len(visible) - 1
             else:
                 # No informative gist fits. Restore the full name allowance.
-                add_dropped(0, len(full))
                 full.clear()
                 limit = FILTER_JOURNAL_NAMES
 
@@ -2665,7 +2665,7 @@ class RecallMapBuilder:
             covered=sum(cluster.count for cluster in clusters),
             dropped=dropped,
             withheld=withheld,
-            filtered=visible,
+            filtered=tuple(visible),
             filtered_omitted=omitted,
             selection=selection,
             selection_sample_limit=_selection_sample_limit(
