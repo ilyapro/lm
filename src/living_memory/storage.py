@@ -1549,6 +1549,20 @@ class RecallAttestation:
     created_at: str
 
 
+@dataclass(slots=True)
+class RecallSelection:
+    """One response's selection, shared by its event, map and delivery receipt."""
+
+    summaries: list[dict[str, Any]] = field(default_factory=list)
+    encoded: str = "[]"
+    node_ids: list[str] = field(default_factory=list)
+
+    def clear(self) -> None:
+        self.summaries.clear()
+        self.encoded = "[]"
+        self.node_ids.clear()
+
+
 @dataclass(frozen=True)
 class RecallWork:
     """Current map consumer, derived from existing recall-event fields.
@@ -5398,6 +5412,7 @@ class MemoryStore:
         results: Iterable[Mapping[str, Any]] | None = None,
         recall_map: Mapping[str, Any] | None = None,
         event_id_only: bool = False,
+        selection: RecallSelection | None = None,
     ) -> tuple[list[Node], RecallEvent | str | None]:
         """Persist selected-node access and its recall event in one savepoint.
 
@@ -5477,6 +5492,8 @@ class MemoryStore:
             if not log_event:
                 event: RecallEvent | str | None = None
             else:
+                encoded_results = _json_dumps(normalized_results)
+                result_ids = _recall_result_node_ids(normalized_results)
                 self._conn.execute(
                     """
                     INSERT INTO recall_events (
@@ -5497,7 +5514,7 @@ class MemoryStore:
                         _json_dumps(ambient),
                         None if depth is None else str(depth),
                         int(max_results),
-                        _json_dumps(normalized_results),
+                        encoded_results,
                         agent,
                         task,
                         session_id,
@@ -5519,9 +5536,13 @@ class MemoryStore:
                     transport_session_id=transport_session_id,
                     scope=scope,
                     task=task,
-                    results=normalized_results,
+                    result_ids=result_ids,
                     recall_map=recall_map,
                 )
+                if selection is not None:
+                    selection.summaries = normalized_results
+                    selection.encoded = encoded_results
+                    selection.node_ids = result_ids
                 event = event_id if event_id_only else self.get_recall_event(event_id)
         return selected, event
 
@@ -5538,7 +5559,8 @@ class MemoryStore:
         )
 
     def attach_recall_map(
-        self, event_id: str, recall_map: Mapping[str, Any] | None
+        self, event_id: str, recall_map: Mapping[str, Any] | None,
+        *, selection: RecallSelection | None = None,
     ) -> None:
         """Record the map served with an already-recorded recall event.
 
@@ -5550,8 +5572,8 @@ class MemoryStore:
         with self.transaction():
             row = self._conn.execute(
                 """UPDATE recall_events SET recall_map = ? WHERE id = ? AND recall_map IS NOT ?
-                   RETURNING results, scope, task, task_pattern, transport_session_id""",
-                (encoded, event_id, encoded),
+                   RETURNING NULLIF(results, ?) AS results, scope, task, task_pattern, transport_session_id""",
+                (encoded, event_id, encoded, selection.encoded if selection else None),
             ).fetchone()
             if row is None:
                 # Retrying the same attachment keeps its original offer boundary.
@@ -5568,8 +5590,29 @@ class MemoryStore:
             else:
                 self._record_map_offer(event_id, _utc_now(), row["scope"], row["task"],
                                        row["task_pattern"], row["transport_session_id"])
+            history = self._conn.execute(
+                f"""SELECT h.occurred_at, h.transport_session_id, h.scope, h.task,
+                           d.node_id, d.lookup_consumed
+                    FROM {RECALL_HISTORY_EVENT_TABLE} h
+                    LEFT JOIN {RECALL_DELIVERY_HISTORY_TABLE} d ON d.delivery_event_id = h.recall_event_id
+                    WHERE h.recall_event_id = ?""",
+                (event_id,),
+            ).fetchall()
+            if not history:
+                self._mark_recall_history_unavailable("history_event_missing")
+                return
+            # Reuse only the exact selection still on disk under the writer lock.
+            if selection is not None and row["results"] is None:
+                result_ids = selection.node_ids
+            else:
+                parsed = _decode_recall_results(row["results"])
+                if parsed is None:
+                    self._mark_recall_history_unavailable("malformed_legacy_results")
+                    return
+                result_ids = _recall_result_node_ids(parsed)
             self._replace_recall_history_deliveries(
-                event_id, recall_map, stored_results=row["results"]
+                event_id, recall_map, result_ids=result_ids, event=history[0][:4],
+                existing=history if history[0]["node_id"] is not None else [],
             )
 
     def record_lookup_event(
@@ -6042,7 +6085,7 @@ class MemoryStore:
         transport_session_id: str | None,
         scope: str,
         task: str | None,
-        results: Sequence[Mapping[str, Any]],
+        result_ids: Sequence[str],
         recall_map: Mapping[str, Any] | None,
     ) -> None:
         """Normalize one new event, its result ids, and its deliveries."""
@@ -6051,7 +6094,6 @@ class MemoryStore:
         if normalized_at is None:  # pragma: no cover - _utc_now is canonical
             self._mark_recall_history_unavailable("malformed_event_timestamp")
             return
-        result_ids = _recall_result_node_ids(results)
         inserted = self._conn.execute(
             f"""
             INSERT INTO {RECALL_HISTORY_EVENT_TABLE} (
@@ -6101,40 +6143,14 @@ class MemoryStore:
         event_id: str,
         recall_map: Mapping[str, Any] | None,
         *,
-        result_ids: Sequence[str] | None = None,
-        stored_results: str | None = None,
-        event: tuple[str, str | None, str, str | None] | None = None,
+        result_ids: Sequence[str],
+        event: tuple[str, str | None, str, str | None],
+        existing: list[sqlite3.Row] | None = None,
         delete_existing: bool = True,
     ) -> None:
         """Replace one event's organic/map union and resolve later outcomes."""
 
-        if event is None:
-            row = self._conn.execute(
-                f"""
-                SELECT occurred_at, transport_session_id, scope, task
-                FROM {RECALL_HISTORY_EVENT_TABLE}
-                WHERE recall_event_id = ?
-                """,
-                (event_id,),
-            ).fetchone()
-            if row is None:
-                self._mark_recall_history_unavailable("history_event_missing")
-                return
-            delivered_at = str(row["occurred_at"])
-            transport_session_id = row["transport_session_id"]
-            scope = row["scope"]
-            task = row["task"]
-        else:
-            delivered_at, transport_session_id, scope, task = event
-
-        attaching_map = result_ids is None
-        if result_ids is None:
-            parsed = _decode_recall_results(stored_results)
-            if parsed is None:
-                self._mark_recall_history_unavailable("malformed_legacy_results")
-                return
-            result_ids = _recall_result_node_ids(parsed)
-
+        delivered_at, transport_session_id, scope, task = event
         delivered_ids = _organic_tail_node_ids(result_ids)
         delivered_ids.extend(_recall_map_medoid_ids(recall_map))
         delivered_ids = list(dict.fromkeys(delivered_ids))
@@ -6144,14 +6160,7 @@ class MemoryStore:
         if outcome_end is None:  # pragma: no cover - normalized table invariant
             self._mark_recall_history_unavailable("malformed_event_timestamp")
             return
-        if attaching_map:
-            existing = self._conn.execute(
-                f"""
-                SELECT node_id, lookup_consumed
-                FROM {RECALL_DELIVERY_HISTORY_TABLE} WHERE delivery_event_id = ?
-                """,
-                (event_id,),
-            ).fetchall()
+        if existing is not None:
             if {row["node_id"] for row in existing} == set(delivered_ids):
                 # Lookups eagerly mark hits. An unrelated first lookup can also
                 # make a previously unknown absence observable at late attach.
@@ -12604,7 +12613,7 @@ class MemoryStore:
                 transport_session_id=_optional_str(row["transport_session_id"] or None),
                 scope=str(row["scope"]),
                 task=_optional_str(row["task"] or None),
-                results=results,
+                result_ids=_recall_result_node_ids(results),
                 recall_map=recall_map,
             )
 

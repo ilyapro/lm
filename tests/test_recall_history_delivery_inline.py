@@ -28,7 +28,7 @@ def _trace_history_sql(store: MemoryStore) -> Counter[str]:
         upper = norm.upper()
         if (
             upper.startswith("SELECT ")
-            and f"FROM {RECALL_HISTORY_EVENT_TABLE} WHERE recall_event_id =" in norm
+            and f"FROM {RECALL_HISTORY_EVENT_TABLE} h " in norm and "WHERE h.recall_event_id =" in norm
         ):
             counts["select_history_event_by_id"] += 1
         elif (

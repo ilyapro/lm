@@ -1757,7 +1757,7 @@ def _register_tools(
                             map_prepare_error = exc
                 return passages
 
-            event_results: list[dict[str, Any]] = []
+            selection = storage_module.RecallSelection()
             with recall_service.recall_response(
                 prepared_query,
                 repair_pending=False,
@@ -1770,7 +1770,7 @@ def _register_tools(
                 hydrate_selector_prefix=False,
                 project_results=project_knowledge if view == "knowledge" else None,
                 resolve_passages=resolve_passages,
-                event_results=event_results,
+                selection=selection,
             ) as results:
                 shaped = shape_recall_results(
                     results,
@@ -1831,6 +1831,7 @@ def _register_tools(
                         store.attach_recall_map(
                             recall_service.last_recall_event_id,
                             payload,
+                            selection=selection,
                         )
                         response["recall_map"] = (
                             payload if view == "full"
@@ -1842,12 +1843,12 @@ def _register_tools(
                         recall_service.last_recall_event_id,
                         exc_info=True,
                     )
-            if event_results and recall_service.last_recall_event_id is not None:
+            if selection.summaries and recall_service.last_recall_event_id is not None:
                 try:
                     store.record_recall_delivery(
                         recall_service.last_recall_event_id,
                         recall_delivery_records(results, shaped, digest=delivery_history.digest),
-                        event_results=event_results,
+                        event_results=selection.summaries,
                     )
                 except Exception:
                     logging.getLogger(__name__).warning(

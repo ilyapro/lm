@@ -103,6 +103,7 @@ from living_memory.storage import (
     MemoryStore,
     RecallCandidateNode,
     RecallGraphEdge,
+    RecallSelection,
     _content_fingerprint,
     unpack_chunk_embedding,
 )
@@ -1602,7 +1603,7 @@ class MemoryRecallService:
         select_results: _ResultSelector | None = None,
         hydrate_selector_prefix: bool = True,
         project_results: Callable[[list[RecallResult]], list[RecallResult]] | None = None,
-        event_results: list[dict[str, Any]] | None = None,
+        selection: RecallSelection | None = None,
     ) -> Iterator[list[RecallResult]]:
         """Form a response within the short consumption rollback boundary.
 
@@ -1616,13 +1617,13 @@ class MemoryRecallService:
         materializing lightweight results after selection and passage resolution.
         Direct retrieval resolves every scored row and returns full nodes.
         Logging flags independently control the consumption transaction. An
-        optional caller-owned list retains this event's selection for its receipt.
+        optional caller-owned selection serves both the map and delivery receipt.
         """
         self.last_recall_event_id = None
         self.last_residual = []
         self.last_query_relevance = None
-        if event_results is not None:
-            event_results.clear()
+        if selection is not None:
+            selection.clear()
         if max_results <= 0:
             yield []
             return
@@ -1666,8 +1667,6 @@ class MemoryRecallService:
         try:
             with self.store.transaction() if log_access or log_event else nullcontext():
                 if log_access or log_event:
-                    summaries = event_results if event_results is not None and log_event else []
-                    summaries.extend(_recall_result_summary(i, result) for i, result in enumerate(limited))
                     nodes, event_id = self.store.record_recall(
                         nodes=[result.node for result in limited if not result.withheld],
                         log_access=log_access,
@@ -1679,7 +1678,8 @@ class MemoryRecallService:
                         ambient_context=ambient_context,
                         depth=depth,
                         max_results=max_results,
-                        results=summaries,
+                        results=(_recall_result_summary(i, result) for i, result in enumerate(limited)),
+                        selection=selection,
                         event_id_only=True,
                     )
                     assert event_id is None or isinstance(event_id, str)
@@ -1692,8 +1692,8 @@ class MemoryRecallService:
                     ]
                 yield limited
         except BaseException:
-            if event_results is not None:
-                event_results.clear()
+            if selection is not None:
+                selection.clear()
             self.last_recall_event_id = None
             raise
 
