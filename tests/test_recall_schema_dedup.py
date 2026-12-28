@@ -3,13 +3,19 @@ from pathlib import Path
 import pytest
 
 from living_memory.models import Node
-from living_memory.retrieval import MemoryRecallService, RecallResult
+from living_memory.recall_map import RecallMapBuilder
+from living_memory.retrieval import MemoryRecallService, RecallCandidateNode, RecallResult
 from living_memory.schema_dedup import (
     SCHEMA_DEDUP_ENV,
     collapse_schema_duplicates,
     schema_title,
 )
-from living_memory.storage import MemoryStore
+from living_memory.scope import resolve_scope
+from living_memory.storage import (
+    MemoryStore,
+    SCHEMA_DEDUP_CONTEXT_KEYS,
+    SCHEMA_DEDUP_PROVENANCE_KEYS,
+)
 
 ON = {SCHEMA_DEDUP_ENV: "1"}
 
@@ -175,3 +181,405 @@ def test_recorded_procedures_need_the_same_scope_group_inputs_and_content(differ
     kept, collapsed = collapse_schema_duplicates(ranked, env=ON)
     assert [r.node_id for r in kept] == [first.id, independent.id]
     assert [r.node_id for r in collapsed] == [duplicate.id]
+
+
+def _seed_schema_row(
+    store: MemoryStore,
+    *,
+    content: str,
+    context: dict,
+    provenance: dict,
+    level: str = "schema",
+    raw_update: tuple[object, object] | None = None,
+    confidence: float = 0.8,
+) -> str:
+    node = store.create_node(
+        level=level,
+        content=f"{content}\n__seed_{confidence}_{len(context)}_{len(provenance)}",
+        context={"scope": "project:alpha", **context},
+        provenance=provenance,
+        stats={"confidence": confidence},
+    )
+    store.update_node(node.id, content=content)
+    if raw_update is not None:
+        raw_ctx, raw_prov = raw_update
+        with store.transaction():
+            store.connection.execute(
+                "UPDATE nodes SET context = ?, provenance = ? WHERE id = ?",
+                (raw_ctx, raw_prov, node.id),
+            )
+    return node.id
+
+
+def test_schema_dedup_projection_matches_full_node_on_nul_strategy_and_group_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = MemoryStore(":memory:")
+    try:
+        src = store.append_trace("Shared derivation source", {"scope": "project:alpha"})
+        big_proc = {"steps": [f"Шаг {i}: проверить артефакты #{i}" for i in range(40)]}
+
+        # Exact reproduction: two schemas with identical content, shared source_traces,
+        # provenance.strategy='procedural', context.task_pattern='second', one with
+        # procedure_key='common' and one with only 'procedure_key\u0000else'='common',
+        # plus a true duplicate of the first.
+        repro_common = _seed_schema_row(
+            store,
+            content="Procedure: release gate\n1. verify checksum",
+            context={
+                "task_pattern": "second",
+                "procedure_key": "common",
+                "procedure": big_proc,
+                "unrelated": "drop me",
+            },
+            provenance={"strategy": "procedural", "source_traces": [src.id], "extra_prov": "drop"},
+            confidence=0.95,
+        )
+        repro_dup = _seed_schema_row(
+            store,
+            content="Procedure: release gate\n1. verify checksum",
+            context={"task_pattern": "second", "procedure_key": "common", "procedure": big_proc},
+            provenance={"strategy": "procedural", "source_traces": [src.id]},
+            confidence=0.90,
+        )
+        repro_nul = _seed_schema_row(
+            store,
+            content="Procedure: release gate\n1. verify checksum",
+            context={
+                "task_pattern": "second",
+                "procedure_key\u0000else": "common",
+                "procedure": big_proc,
+            },
+            provenance={"strategy": "procedural", "source_traces": [src.id]},
+            confidence=0.85,
+        )
+
+        # Provenance strategy NUL aliasing + key ordering.
+        strat_nul_a = _seed_schema_row(
+            store,
+            content="Procedure: fake strategy\n1. step",
+            context={"task_pattern": "grp"},
+            provenance={"strategy\u0000else": "procedural", "source_traces": [src.id]},
+            confidence=0.84,
+        )
+        strat_nul_b = _seed_schema_row(
+            store,
+            content="Procedure: fake strategy\n1. step",
+            context={"task_pattern": "grp"},
+            provenance={"strategy\u0000else": "procedural", "source_traces": [src.id]},
+            confidence=0.83,
+        )
+        strat_orders = [
+            _seed_schema_row(
+                store,
+                content="Procedure: strategy order\n1. step",
+                context={"task_pattern": "ord"},
+                provenance={"strategy": "procedural", "source_traces": [src.id]},
+                raw_update=('{"task_pattern":"ord"}', raw_prov),
+                confidence=0.82 - idx * 0.01,
+            )
+            for idx, raw_prov in enumerate((
+                '{"strategy\\u0000else":"procedural","strategy":"other"}',
+                '{"strategy":"other","strategy\\u0000else":"procedural"}',
+                '{"strategy\\u0000else":"other","strategy":"procedural"}',
+                '{"strategy":"procedural","strategy\\u0000else":"other"}',
+            ))
+        ]
+
+        # Provenance procedure_key, context task_pattern, and context procedure_id NUL aliasing.
+        prov_pk_exact = _seed_schema_row(
+            store,
+            content="Procedure: prov pk\n1. step",
+            context={"task_pattern": "fallback-tp"},
+            provenance={"strategy": "procedural", "procedure_key": "common", "source_traces": [src.id]},
+            confidence=0.77,
+        )
+        prov_pk_nul = _seed_schema_row(
+            store,
+            content="Procedure: prov pk\n1. step",
+            context={"task_pattern": "fallback-tp"},
+            provenance={"strategy": "procedural", "procedure_key\u0000else": "common", "source_traces": [src.id]},
+            confidence=0.76,
+        )
+        tp_exact = _seed_schema_row(
+            store,
+            content="Procedure: tp group\n1. step",
+            context={"procedure_id": "fallback-pid", "task_pattern": "common"},
+            provenance={"strategy": "procedural", "source_traces": [src.id]},
+            confidence=0.75,
+        )
+        tp_nul = _seed_schema_row(
+            store,
+            content="Procedure: tp group\n1. step",
+            context={"procedure_id": "fallback-pid", "task_pattern\u0000else": "common"},
+            provenance={"strategy": "procedural", "source_traces": [src.id]},
+            confidence=0.74,
+        )
+        pid_exact = _seed_schema_row(
+            store,
+            content="Procedure: pid group\n1. step",
+            context={"procedure_id": "common"},
+            provenance={"strategy": "procedural", "source_traces": [src.id]},
+            confidence=0.73,
+        )
+        pid_nul = _seed_schema_row(
+            store,
+            content="Procedure: pid group\n1. step",
+            context={"procedure_id\u0000else": "common"},
+            provenance={"strategy": "procedural", "source_traces": [src.id]},
+            confidence=0.72,
+        )
+
+        # Escaped keys, BLOB JSON, and deep-nested JSON (>1000 levels where SQLite json_valid=0).
+        esc_a = _seed_schema_row(
+            store,
+            content="Procedure: escaped keys\n1. step",
+            context={"procedure_key": "esc-grp"},
+            provenance={"strategy": "procedural", "source_traces": [src.id]},
+            raw_update=(
+                r'{"\u0070rocedure_key":"esc-grp","extra":"drop"}',
+                r'{"\u0073trategy":"\u0070rocedural","extra":"drop"}',
+            ),
+            confidence=0.71,
+        )
+        esc_b = _seed_schema_row(
+            store,
+            content="Procedure: escaped keys\n1. step",
+            context={"procedure_key": "esc-grp"},
+            provenance={"strategy": "procedural", "source_traces": [src.id]},
+            confidence=0.70,
+        )
+
+        with store.transaction():
+            store.connection.execute("DROP INDEX IF EXISTS idx_nodes_commit_prefix")
+            store.connection.execute("DROP INDEX IF EXISTS idx_nodes_files_present")
+
+        blob_a = _seed_schema_row(
+            store,
+            content="Procedure: blob payload\n1. step",
+            context={"task_pattern": "blob-grp"},
+            provenance={"strategy": "procedural", "source_traces": [src.id]},
+            raw_update=(
+                b'{"task_pattern":"blob-grp","unrelated":"drop"}',
+                b'{"strategy":"procedural","unrelated":"drop"}',
+            ),
+            confidence=0.69,
+        )
+        blob_b = _seed_schema_row(
+            store,
+            content="Procedure: blob payload\n1. step",
+            context={"task_pattern": "blob-grp"},
+            provenance={"strategy": "procedural", "source_traces": [src.id]},
+            confidence=0.68,
+        )
+        deep_a = _seed_schema_row(
+            store,
+            content="Procedure: deep nesting\n1. step",
+            context={"procedure_key": "deep-grp"},
+            provenance={"strategy": "procedural", "source_traces": [src.id]},
+            raw_update=(
+                '{"procedure_key":"deep-grp","deep":' + "[" * 1100 + "0" + "]" * 1100 + "}",
+                '{"strategy":"procedural","deep":' + "[" * 1100 + "0" + "]" * 1100 + "}",
+            ),
+            confidence=0.67,
+        )
+        deep_b = _seed_schema_row(
+            store,
+            content="Procedure: deep nesting\n1. step",
+            context={"procedure_key": "deep-grp"},
+            provenance={"strategy": "procedural", "source_traces": [src.id]},
+            confidence=0.66,
+        )
+
+        all_ids = [
+            repro_common, repro_dup, repro_nul,
+            strat_nul_a, strat_nul_b, *strat_orders,
+            prov_pk_exact, prov_pk_nul,
+            tp_exact, tp_nul,
+            pid_exact, pid_nul,
+            esc_a, esc_b,
+            blob_a, blob_b,
+            deep_a, deep_b,
+        ]
+
+        # Full-node oracle via store.get_node.
+        oracle_ranked = [
+            RecallResult(node=store.get_node(nid), score=1.0 - idx * 0.001)
+            for idx, nid in enumerate(all_ids)
+        ]
+        oracle_kept, oracle_collapsed = collapse_schema_duplicates(oracle_ranked, env=ON)
+        oracle_identities = {
+            r.node_id: (r.node.materializer, r.node.derivation_identity)
+            for r in oracle_ranked
+        }
+
+        # Confirm the exact reproduction has two distinct groups ('common', 'second') and
+        # only the true duplicate collapses.
+        assert oracle_identities[repro_common][1][1] == "common"
+        assert oracle_identities[repro_nul][1][1] == "second"
+        assert repro_common in {r.node_id for r in oracle_kept}
+        assert repro_nul in {r.node_id for r in oracle_kept}
+        assert repro_dup in {r.node_id for r in oracle_collapsed}
+        assert {strat_nul_a, strat_nul_b} <= {r.node_id for r in oracle_kept}
+        assert {prov_pk_exact, prov_pk_nul, tp_exact, tp_nul, pid_exact, pid_nul} <= {
+            r.node_id for r in oracle_kept
+        }
+        assert {esc_b, blob_b, deep_b} <= {r.node_id for r in oracle_collapsed}
+
+        plan = resolve_scope(scope="project:alpha", store=store)
+        svc = MemoryRecallService(store, anchor_seeding=False)
+
+        for use_cache in (True, False):
+            with monkeypatch.context() as patch:
+                store._clear_read_caches()
+                if not use_cache:
+                    patch.setattr(store, "_get_schema_dedup_cache", lambda: None)
+                cands = store.get_recall_candidates(all_ids, plan)
+                ranked = [
+                    RecallResult(node=cands[nid], score=1.0 - idx * 0.001)
+                    for idx, nid in enumerate(all_ids)
+                ]
+                prepped = svc._prepare_results_for_schema_dedup(ranked, plan)
+                assert (store._schema_dedup_cache is not None) is use_cache
+
+                for item in prepped:
+                    assert isinstance(item.node, RecallCandidateNode)
+                    assert set(item.node.context) <= set(SCHEMA_DEDUP_CONTEXT_KEYS)
+                    assert set(item.node.provenance) <= set(SCHEMA_DEDUP_PROVENANCE_KEYS)
+                    assert "procedure" not in item.node.context
+                    assert "unrelated" not in item.node.context
+
+                kept, collapsed = collapse_schema_duplicates(prepped, env=ON)
+                assert [r.node_id for r in kept] == [r.node_id for r in oracle_kept]
+                assert [r.node_id for r in collapsed] == [r.node_id for r in oracle_collapsed]
+                assert {
+                    r.node_id: (r.node.materializer, r.node.derivation_identity)
+                    for r in prepped
+                } == oracle_identities
+
+        # Full storage read remains complete and untouched.
+        assert store.get_node(repro_common).context["procedure"] == big_proc
+    finally:
+        store.close()
+
+
+def test_schema_dedup_malformed_and_non_object_rows_do_not_crash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = MemoryStore(":memory:")
+    try:
+        with store.transaction():
+            store.connection.execute("DROP INDEX IF EXISTS idx_nodes_commit_prefix")
+            store.connection.execute("DROP INDEX IF EXISTS idx_nodes_files_present")
+        src = store.append_trace("source", {"scope": "project:alpha"})
+        bad_rows = [
+            ("{bad procedural", "{bad"),
+            ('["procedural"]', '["common"]'),
+            ('{"strategy":"procedural"}', "{bad"),
+            (b'{"strategy":"procedural","x":"\xff"}', b'{"procedure_key":"\xff"}'),
+        ]
+        ids = []
+        for idx, (raw_prov, raw_ctx) in enumerate(bad_rows):
+            n = store.create_node(
+                level="schema",
+                content=f"Procedure: bad row {idx}\n1. step",
+                context={"scope": "project:alpha"},
+                provenance={"strategy": "procedural", "source_traces": [src.id]},
+            )
+            with store.transaction():
+                store.connection.execute(
+                    "UPDATE nodes SET provenance = ?, context = ? WHERE id = ?",
+                    (raw_prov, raw_ctx, n.id),
+                )
+            ids.append(n.id)
+
+        for use_cache in (True, False):
+            with monkeypatch.context() as patch:
+                store._clear_read_caches()
+                if not use_cache:
+                    patch.setattr(store, "_get_schema_dedup_cache", lambda: None)
+                meta = store.get_recall_schema_dedup_metadata(ids)
+                assert ids[0] not in meta
+                assert ids[1] not in meta
+                assert meta[ids[2]] == ({}, {"strategy": "procedural"}, [src.id])
+                assert ids[3] not in meta
+    finally:
+        store.close()
+
+
+def test_live_recall_preserves_nul_independent_schema_and_collapses_true_duplicate_with_map(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LIVING_MEMORY_EMBEDDING_BACKEND", "hash")
+    monkeypatch.setenv("LM_RECALL_MIN_SCORE", "0")
+    monkeypatch.setenv(SCHEMA_DEDUP_ENV, "1")
+    with MemoryStore(tmp_path / "memory.sqlite3") as store:
+        src = store.append_trace("Shared release evidence", {"scope": "project:alpha"})
+        common_a = _seed_schema_row(
+            store,
+            content="Procedure: canary rollback\n1. revert release",
+            context={"task_pattern": "second", "procedure_key": "common"},
+            provenance={"strategy": "procedural", "source_traces": [src.id]},
+            confidence=0.95,
+        )
+        common_dup = _seed_schema_row(
+            store,
+            content="Procedure: canary rollback\n1. revert release",
+            context={"task_pattern": "second", "procedure_key": "common"},
+            provenance={"strategy": "procedural", "source_traces": [src.id]},
+            confidence=0.90,
+        )
+        second_nul = _seed_schema_row(
+            store,
+            content="Procedure: canary rollback\n1. revert release",
+            context={"task_pattern": "second", "procedure_key\u0000else": "common"},
+            provenance={"strategy": "procedural", "source_traces": [src.id]},
+            confidence=0.85,
+        )
+        traces = [
+            store.append_trace(
+                f"Canary rollback checklist note {i}: verify release manifest before revert.",
+                {"scope": "project:alpha", "topic": "rollback-notes"},
+            ).id
+            for i in range(6)
+        ]
+
+        svc = MemoryRecallService(store, anchor_seeding=False)
+        for use_cache in (True, False):
+            with monkeypatch.context() as patch:
+                store._clear_read_caches()
+                if not use_cache:
+                    patch.setattr(store, "_get_schema_dedup_cache", lambda: None)
+                delivered = svc.memory_recall(
+                    "canary rollback revert release",
+                    scope="project:alpha",
+                    max_results=3,
+                    log_access=False,
+                    log_event=False,
+                    repair_pending=False,
+                )
+                delivered_ids = [r.node_id for r in delivered]
+                # Both independent groups survive; true duplicate collapses and frees slot #3.
+                assert common_a in delivered_ids
+                assert second_nul in delivered_ids
+                assert common_dup not in delivered_ids
+                assert len(delivered_ids) == 3
+                assert any(nid in traces for nid in delivered_ids)
+
+                # Recall map on the residual still builds cleanly with full parity.
+                builder = RecallMapBuilder(store)
+                built = builder.build(
+                    svc.last_residual,
+                    scope="project:alpha",
+                    relevance=svc.last_query_relevance,
+                )
+                full_residual = [r._with_node(store.get_node(r.node_id)) for r in list(svc.last_residual)]
+                oracle_built = builder.build(
+                    full_residual,
+                    scope="project:alpha",
+                    relevance=svc.last_query_relevance,
+                )
+                assert (built.to_dict() if built else None) == (
+                    oracle_built.to_dict() if oracle_built else None
+                )

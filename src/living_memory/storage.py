@@ -237,6 +237,15 @@ RECALL_MAP_CONTEXT_KEYS: tuple[str, ...] = tuple(
     ))
 )
 RECALL_MAP_PROVENANCE_KEYS: tuple[str, ...] = RECALL_MAP_JOURNAL_KEYS
+SCHEMA_DEDUP_PROVENANCE_KEYS: tuple[str, ...] = (
+    "strategy",
+    "procedure_key",
+)
+SCHEMA_DEDUP_CONTEXT_KEYS: tuple[str, ...] = (
+    "procedure_key",
+    "task_pattern",
+    "procedure_id",
+)
 _SESSION_SCOPE_PREFIX = "session:"
 _SESSION_SCOPE_UPPER = "session;"
 
@@ -1622,7 +1631,9 @@ def _json_path_sql_literal(key: str) -> str:
     return f"""'$."{encoded}"'"""
 
 
-def _recall_map_json_projection_sql(column: str, keys: tuple[str, ...]) -> str:
+def _json_object_projection_sql(column: str, keys: tuple[str, ...]) -> str:
+    if len(keys) < 2:
+        raise ValueError("JSON object projection requires at least two keys")
     paths = ", ".join(_json_path_sql_literal(key) for key in keys)
     empty_array = "[" + ",".join(["null"] * len(keys)) + "]"
     # SQLite JSON path matching truncates keys at NUL (\u0000), aliasing a
@@ -1640,18 +1651,14 @@ def _recall_map_json_projection_sql(column: str, keys: tuple[str, ...]) -> str:
 
 _RECALL_MAP_META_SELECT_SQL = (
     "SELECT id, "
-    f"{_recall_map_json_projection_sql('context', RECALL_MAP_CONTEXT_KEYS)}, "
-    f"{_recall_map_json_projection_sql('provenance', RECALL_MAP_PROVENANCE_KEYS)}"
+    f"{_json_object_projection_sql('context', RECALL_MAP_CONTEXT_KEYS)}, "
+    f"{_json_object_projection_sql('provenance', RECALL_MAP_PROVENANCE_KEYS)}"
 )
 _SCHEMA_DEDUP_SELECT_SQL = (
-    "SELECT id,"
-    " CASE WHEN json_valid(provenance)"
-    " THEN json_extract(provenance, '$.strategy', '$.procedure_key')"
-    " ELSE NULL END,"
-    " CASE WHEN json_valid(context)"
-    " THEN json_extract(context, '$.procedure_key', '$.task_pattern', '$.procedure_id')"
-    " ELSE NULL END,"
-    " source_traces"
+    "SELECT id, "
+    f"{_json_object_projection_sql('provenance', SCHEMA_DEDUP_PROVENANCE_KEYS)}, "
+    f"{_json_object_projection_sql('context', SCHEMA_DEDUP_CONTEXT_KEYS)}, "
+    "source_traces"
 )
 
 
@@ -1689,7 +1696,7 @@ def _collect_recall_candidate_rows(
     return prev_nid, is_sorted
 
 
-def _decode_recall_map_metadata_field(
+def _decode_projected_json_object(
     raw: Any, keys: tuple[str, ...],
 ) -> dict[str, Any]:
     if isinstance(raw, str) and raw.startswith("["):
@@ -1719,11 +1726,11 @@ def _collect_recall_map_meta_rows(
     for node_id, raw_context, raw_prov in cursor:
         ctx = (
             {} if raw_context is None
-            else _decode_recall_map_metadata_field(raw_context, RECALL_MAP_CONTEXT_KEYS)
+            else _decode_projected_json_object(raw_context, RECALL_MAP_CONTEXT_KEYS)
         )
         prov = (
             {} if raw_prov is None
-            else _decode_recall_map_metadata_field(raw_prov, RECALL_MAP_PROVENANCE_KEYS)
+            else _decode_projected_json_object(raw_prov, RECALL_MAP_PROVENANCE_KEYS)
         )
         out[node_id if type(node_id) is str else str(node_id)] = (ctx, prov)
 
@@ -1733,23 +1740,15 @@ def _collect_schema_dedup_rows(
     out: dict[str, tuple[dict[str, Any], dict[str, Any], list[str]]],
 ) -> None:
     for node_id, raw_prov, raw_ctx, raw_sources in cursor:
-        if not raw_prov:
+        if raw_prov is None:
             continue
-        prov_vals = json.loads(raw_prov)
-        if prov_vals[0] != "procedural":
+        prov = _decode_projected_json_object(raw_prov, SCHEMA_DEDUP_PROVENANCE_KEYS)
+        if prov.get("strategy") != "procedural":
             continue
-        prov: dict[str, Any] = {"strategy": "procedural"}
-        if prov_vals[1] is not None:
-            prov["procedure_key"] = prov_vals[1]
-        ctx: dict[str, Any] = {}
-        if raw_ctx and raw_ctx != "[null,null,null]":
-            ctx_vals = json.loads(raw_ctx)
-            if ctx_vals[0] is not None:
-                ctx["procedure_key"] = ctx_vals[0]
-            if ctx_vals[1] is not None:
-                ctx["task_pattern"] = ctx_vals[1]
-            if ctx_vals[2] is not None:
-                ctx["procedure_id"] = ctx_vals[2]
+        ctx = (
+            {} if raw_ctx is None
+            else _decode_projected_json_object(raw_ctx, SCHEMA_DEDUP_CONTEXT_KEYS)
+        )
         sources = _json_loads(raw_sources, []) if raw_sources and raw_sources != "[]" else []
         if not isinstance(sources, list):
             sources = []
