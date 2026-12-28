@@ -6301,26 +6301,23 @@ class MemoryStore:
     def mark_recall_event_feedback(
         self, event_id: str, trace_id: str, *, trace_id_only: bool = False,
     ) -> RecallEvent | str | None:
-        """Close an event, returning the row its UPDATE persisted.
+        """Close an event and return the saved event or just its feedback trace ID.
 
-        Feedback consumers can request only the saved attribution; both modes
-        reuse the UPDATE's ``RETURNING`` row instead of reading the event back
-        or decoding the payload a second time. An AFTER trigger can replace the
-        row after that row is formed, so a trigger that changes additional rows
-        keeps the independent readback for the final saved state.
+        RETURNING precedes AFTER triggers, so read back the final state only
+        when a trigger made additional changes.
         """
         if not self.get_node_endpoints([trace_id]):
             raise KeyError(trace_id)
         with self.transaction():
             changes_before = self._conn.total_changes
             row = self._conn.execute(
-                """
+                f"""
                 UPDATE recall_events
                 SET feedback_applied = 1,
                     feedback_trace_id = ?,
                     feedback_applied_at = ?
                 WHERE id = ?
-                RETURNING *
+                RETURNING {"feedback_trace_id" if trace_id_only else "*"}
                 """,
                 (trace_id, _utc_now(), event_id),
             ).fetchone()
