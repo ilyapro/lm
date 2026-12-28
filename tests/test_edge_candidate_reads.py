@@ -385,6 +385,22 @@ def test_nul_alias_peers_do_not_match_or_consume_limit(kind, key, value, counts)
             assert store.list_connections() == edges
 
 
+@pytest.mark.parametrize("field", ['"commit":"abc1234"', '"files":["shared"]'])
+def test_repeated_rejection_marker_matches_full_peers(field):
+    with storage.MemoryStore(":memory:") as store:
+        context = {"scope": "project:edges", **json.loads("{" + field + "}")}
+        for first, last in [("true", "false"), ("false", "true")]:
+            peer = store.append_trace(first, context)
+            _set_raw_context(
+                store, peer.id,
+                f'{{{field},"is_rejected_alternative":{first},"is_rejected_alternative":{last}}}',
+            )
+        source = store.append_trace("Source", {**context, "is_rejected_alternative": True})
+        expected_ids = {n.id for n in store.list_nodes() if not ed.is_rejected_alternative(n)}
+        edges = ed.derive_edges_for_new_trace(store, source)
+        assert {e.source_id if e.target_id == source.id else e.target_id for e in edges} == expected_ids
+
+
 def test_r4a_nul_coexistence_both_orders_ra_decay_and_pure_rule_parity():
     with storage.MemoryStore(":memory:") as store:
         real_first = store.append_trace("Real first", {"scope": "project:edges", "commit": "abc1234"})

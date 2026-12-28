@@ -79,7 +79,7 @@ def test_recall_map_key_sets_have_single_source_of_truth() -> None:
     assert RECALL_MAP_CONTEXT_KEYS == expected_context_keys
 
 
-def test_nul_key_provenance_and_context_match_full_node_on_both_paths(
+def test_ambiguous_provenance_and_context_keys_match_full_node_on_both_paths(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = MemoryStore(":memory:")
@@ -119,8 +119,11 @@ def test_nul_key_provenance_and_context_match_full_node_on_both_paths(
                 "procedure": {"steps": ["do not keep"]},
             },
         )
-        # Both stored orders of NUL-extended key and exact key, plus NUL-first with null.
         order_cases = [
+            r'{"kind":"supervision_journal","ki\u006ed":"evidence"}',
+            r'{"ki\u006ed":"evidence","kind":"supervision_journal"}',
+            '{"kind":"supervision_journal","kind":null}',
+            '{"kind":null,"kind":"supervision_journal"}',
             '{"kind\\u0000other":"monitoring_journal","kind":"normal"}',
             '{"kind":"normal","kind\\u0000other":"monitoring_journal"}',
             '{"kind\\u0000other":null,"kind":"monitoring_journal"}',
@@ -155,8 +158,11 @@ def test_nul_key_provenance_and_context_match_full_node_on_both_paths(
 
         for node in all_nodes:
             proj_ctx, proj_prov = meta[node.id]
-            assert set(proj_ctx) <= set(RECALL_MAP_CONTEXT_KEYS)
-            assert set(proj_prov) <= set(RECALL_MAP_PROVENANCE_KEYS)
+            for projected, full, keys in (
+                (proj_ctx, node.context, RECALL_MAP_CONTEXT_KEYS),
+                (proj_prov, node.provenance, RECALL_MAP_PROVENANCE_KEYS),
+            ):
+                assert list(projected.items()) == [(k, full[k]) for k in keys if full.get(k) is not None]
             assert _ballast_reason(node.content, proj_ctx, proj_prov) == _ballast_reason(
                 node.content, node.context, node.provenance,
             )

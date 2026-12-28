@@ -130,6 +130,16 @@ def test_broad_recall_only_follows_shared_source_and_observes_changes(tmp_path):
 
 @pytest.mark.parametrize("left_raw,right_raw,shared", [
     (
+        r'{"scope":"project:a","repo":"x","files":["README.md"]}',
+        r'{"scope":"project:b","repo":"y","rep\u006f":"x","files":["README.md"]}',
+        True,
+    ),
+    (
+        r'{"scope":"project:a","repo":"x","files":["README.md"]}',
+        r'{"scope":"project:b","repo":"x","repo":"y","files":["README.md"]}',
+        False,
+    ),
+    (
         r'{"scope":"project:a","files\u0000else":["README.md"]}',
         r'{"scope":"project:a","files":["README.md"]}',
         False,
@@ -170,7 +180,7 @@ def test_broad_recall_only_follows_shared_source_and_observes_changes(tmp_path):
         True,
     ),
 ])
-def test_nul_keys_agree_across_derivation_backfill_and_checked_weight(
+def test_ambiguous_keys_agree_across_derivation_backfill_and_checked_weight(
     tmp_path, left_raw, right_raw, shared,
 ):
     with MemoryStore(tmp_path / "isolated.db") as store:
