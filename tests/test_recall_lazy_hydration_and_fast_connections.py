@@ -338,7 +338,7 @@ def test_is_rejected_alternative_and_unicode_escape_and_procedural_trigger_parit
 def test_direct_selection_reads_the_ranked_source(tmp_path, monkeypatch, change):
     path = tmp_path / "selection.db"
     with MemoryStore(path) as store, MemoryStore(path) as writer:
-        original = _seed_node(store, "source", content="harbor alpha", provenance={"source": "initial"})
+        original = _seed_node(store, "source", level="concept", content="harbor alpha", provenance={"source": "initial"})
         service = MemoryRecallService(store, embedder=_StaticEncoder(), anchor_seeding=False)
         read = store.get_recall_nodes
 

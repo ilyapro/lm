@@ -402,3 +402,31 @@ def test_native_hidden_contradiction_cannot_break_decision_prompt(runtime, hidde
                 assert await prompt() == expected
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("combined", [False, True])
+def test_decision_reasons_follow_the_selected_primary(tmp_path, monkeypatch, combined):
+    path = tmp_path / "decisions.db"
+    with MemoryStore(path) as store, MemoryStore(path) as writer:
+        primary, (alternative,) = store.append_trace_with_rejected_alternatives(
+            TASK, {"scope": SCOPE}, alternatives_considered=[{"approach": "Another way", "reason": "Initial reason"}],
+        )
+        edge, = store.list_connections(source_id=alternative.id)
+        recall = MemoryRecallService.memory_recall
+
+        def move_after_selection(self, *args, **kwargs):
+            results = recall(self, *args, **kwargs)
+            if kwargs.get("depth") == "decision":
+                assert primary.id in {r.node_id for r in results}
+                with writer.transaction():
+                    writer.update_node(primary.id, context={"scope": "project:other"})
+                    writer.update_connection(edge.id, metadata={**edge.metadata, "reason": "Foreign reason"})
+            return results
+
+        monkeypatch.setattr(MemoryRecallService, "memory_recall", move_after_selection)
+        if combined:
+            prompt = prompts.retrieval_context_prompt(store, task=TASK, scope=SCOPE)
+            assert "Initial reason" in prompt and "Foreign reason" not in prompt
+        else:
+            assert prompts.select_decision_history(store, task=TASK, plan=resolve_scope(scope=SCOPE)) == []
+        assert not store.connection.in_transaction
