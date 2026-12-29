@@ -186,3 +186,29 @@ def test_promotion_stops_at_direct_concept_and_respects_both_scopes(mcp):
             assert not (await lookup(client, **ref(promoted)))["results"]
 
     asyncio.run(scenario())
+
+
+def test_lookup_from_recall_excerpt_after_consolidation(mcp, monkeypatch):
+    monkeypatch.setenv("LM_DELIVERY_SNIPPET_LADDER", "120")
+    common = "The harbor inspection team files a routine written report every morning before leaving the office. "
+    notes = [mcp.memory_store.append_trace(
+        common * 3 + "\n\n" + detail, {"scope": SCOPE},
+    ) for detail in (CLAIM, "Record the weather.", "Record the water level.")]
+
+    async def scenario():
+        async with Client(mcp) as client:
+            built = (await client.call_tool("memory_consolidate", {"scope": SCOPE, "force": True})).data
+            digest, = built["concepts_created"]
+            assert "digest_spans" not in digest["provenance"]
+            recall = (await client.call_tool("memory_recall", {
+                "scope": SCOPE, "query": "cobalt lamp pier gate", "max_results": 5,
+            })).data
+            hit = next(item for item in recall["results"] if item["id"] == digest["id"])
+            assert hit["delivery"] == "snippet" and CLAIM in hit["content"]
+            result = await lookup(client, node_id=hit["id"], scope=SCOPE, passage=CLAIM,
+                                  digest_version=hit["provenance"]["digest_version"])
+            source, = result["results"]
+            assert source["id"] == notes[0].id and source["content"] == notes[0].content
+            assert result["source_start"] == notes[0].content.index(CLAIM)
+
+    asyncio.run(scenario())

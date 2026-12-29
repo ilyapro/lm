@@ -448,7 +448,9 @@ The default `view="knowledge"` returns each result directly:
 }
 ```
 
-`provenance` retains corrections and `supersedes` when present. Correction
+`provenance` retains corrections and `supersedes` when present. Extractive
+digests with recorded selections also carry `digest_version` for
+[passage lookup](#memory_lookup). Correction
 identity and links survive; oversized correction text may be shortened, with
 original details available through `memory_lookup(..., view="full")`.
 `content_ref` is present on every knowledge result, including complete
@@ -549,8 +551,7 @@ compacted on the wire:
   to 6 decimals, so score consumers keep a predictable schema.
 
 Every removal is wire-only: `memory_lookup(node_id=...)` returns full content
-and validity; `memory_lookup(..., view="full")` returns the complete stored
-node. Non-full content deliveries in either view carry a `content_ref` with the
+and validity. `memory_lookup(..., view="full")` restores diagnostic metadata. Non-full content deliveries in either view carry a `content_ref` with the
 `node_id` to pass to that lookup (plus `full_content_chars`, and
 `duplicate_of` on twin stubs; diagnostic results with
 `LM_DELIVERY_SPARSE=0` also include the literal `fetch` call string):
