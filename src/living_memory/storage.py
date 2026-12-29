@@ -5854,60 +5854,70 @@ class MemoryStore:
                   IN (SELECT value FROM json_each(:requested))
             ORDER BY result.key
         """
-        # Candidate identity and membership must come from the same read snapshot.
-        with (
-            self.read_snapshot(),
-            self._recent_delivery_events(transport_session_id, context, limit) as events,
-        ):
+        with self.read_snapshot():
+            # Receipts name unique events in the same bounded stream as ranked
+            # results. Keep receipt order independent of the order events arrive.
+            receipts = [
+                row for row in self.current_map_reads(map_reads, include_query=False)
+                if _in_delivery_window(row, earliest, latest)
+            ] if map_reads else ()
+            pending = {row["event_id"] for row in receipts}
+            if not remaining and not pending:
+                return {}
+
             hits: dict[str, dict[str, Any]] = {}
             by_event: dict[int, list[dict[str, Any]]] = {}
-            eligible: dict[str, int] = {}
+            matched: dict[str, int] = {}
             remaining_json = None
-            for event in events:
-                if not _in_delivery_window(event, earliest, latest):
+            with self._recent_delivery_events(transport_session_id, context, limit) as events:
+                for event in events:
+                    wanted = pending and event["id"] in pending
+                    if not remaining and not wanted:
+                        continue
+                    current = _in_delivery_window(event, earliest, latest)
+                    if wanted:
+                        pending.remove(event["id"])
+                        if current:
+                            matched[event["id"]] = event["event_rowid"]
+                    if remaining and current:
+                        if remaining_json is None:
+                            remaining_json = _json_dumps(sorted(remaining))
+                        rows = self._conn.execute(
+                            membership_sql, {"event_rowid": event["event_rowid"], "requested": remaining_json},
+                        )
+                        try:
+                            for row in rows:
+                                result = _json_loads(row["result"], {})
+                                node_id = str(result.get("node_id") or "")
+                                if node_id not in remaining:
+                                    continue
+                                remaining.remove(node_id)
+                                remaining_json = None
+                                hit = {}
+                                if ranked:
+                                    hit.update(event_id=event["id"], rank=row["rank"], result=result)
+                                if public:
+                                    hit.update(created_at=event["created_at"], node_id=row["node_id"])
+                                if include_credit:
+                                    hit["credited"] = row["credited"]
+                                hits[node_id] = hit
+                                if public or (query_inputs_only and not hit.get("credited")):
+                                    by_event.setdefault(event["event_rowid"], []).append(hit)
+                        finally:
+                            rows.close()
+                    if not remaining and not pending:
+                        break
+
+            for row in receipts:
+                rowid = matched.get(row["event_id"])
+                if rowid is None:
                     continue
-                if map_reads:
-                    eligible[event["id"]] = event["event_rowid"]
-                    if not remaining:
-                        continue
-                if remaining_json is None:
-                    remaining_json = _json_dumps(sorted(remaining))
-                rows = self._conn.execute(
-                    membership_sql, {"event_rowid": event["event_rowid"], "requested": remaining_json},
-                )
-                try:
-                    for row in rows:
-                        result = _json_loads(row["result"], {})
-                        node_id = str(result.get("node_id") or "")
-                        if node_id not in remaining:
-                            continue
-                        remaining.remove(node_id)
-                        remaining_json = None
-                        hit = {}
-                        if ranked:
-                            hit.update(event_id=event["id"], rank=row["rank"], result=result)
-                        if public:
-                            hit.update(created_at=event["created_at"], node_id=row["node_id"])
-                        if include_credit:
-                            hit["credited"] = row["credited"]
-                        hits[node_id] = hit
-                        if public or (query_inputs_only and not hit.get("credited")):
-                            by_event.setdefault(event["event_rowid"], []).append(hit)
-                finally:
-                    rows.close()
-                if not remaining and not map_reads:
-                    break
-            if map_reads:
-                for row in self.current_map_reads(map_reads, include_query=False):
-                    rowid = eligible.get(row["event_id"])
-                    if rowid is None or not _in_delivery_window(row, earliest, latest):
-                        continue
-                    hit = dict(row) if public else {}
-                    if ranked:
-                        hit.update(event_id=row["event_id"], rank=None, result={})
-                    if public or query_inputs_only:
-                        by_event.setdefault(rowid, []).append(hit)
-                    hits[row["node_id"]] = hit
+                hit = dict(row) if public else {}
+                if ranked:
+                    hit.update(event_id=row["event_id"], rank=None, result={})
+                if public or query_inputs_only:
+                    by_event.setdefault(rowid, []).append(hit)
+                hits[row["node_id"]] = hit
             # One query per selection, one text per winning event in this snapshot.
             if by_event:
                 for row in self._conn.execute(
