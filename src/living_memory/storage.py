@@ -1638,21 +1638,33 @@ def _json_each_after_parse_sql(column: str, *, text_only: bool) -> str:
     return f"json_each({source})"
 
 
-def _python_json_fallback_sql(column: str) -> str:
-    """Check valid JSON text for differences from a full Python read.
+def _needs_python_json(text: str) -> bool:
+    """Receiving SQLite TEXT checks UTF-8 even in unselected members.
 
-    The writer emits printable ASCII. SQLite also accepts invalid UTF-8,
-    stops at raw NUL and can read deeper trees and larger integers. Every
-    level adds at least two characters to a JSON path.
+    SQLite can stop at a raw NUL and accepts integers beyond Python's
+    digit limit. Let json.loads decide on possible overflows and deep trees.
+    """
+    limit = sys.get_int_max_str_digits()
+    return "\x00" in text or text.count("[") + text.count("{") >= sys.getrecursionlimit() // 2 or (
+        0 < limit < len(text)
+        and "0" * (limit + 1) in text.translate(str.maketrans("0123456789", "0000000000"))
+    )
+
+
+def _python_json_fallback_sql(column: str) -> str:
+    """Keep ordinary printable ASCII JSON out of Python, including validation.
+
+    A JSON path grows by at least two characters per level. SQLite reports
+    integers outside its signed range as real atoms, even within Python's limit.
     """
     depth = sys.getrecursionlimit()
-    limit = sys.get_int_max_str_digits()
-    minimum = min(depth, limit or depth)
+    minimum = min(depth, sys.get_int_max_str_digits() or depth)
     return (
-        f" WHEN instr({column}, char(0)) OR {column} GLOB '*[^ -~]*' THEN {column}"
-        f" WHEN length(CAST({column} AS BLOB)) >= {minimum} AND EXISTS ("
+        f" WHEN (instr({column}, char(0)) OR {column} GLOB '*[^ -~]*'"
+        f" OR length(CAST({column} AS BLOB)) >= {minimum} AND EXISTS ("
         f"SELECT 1 FROM json_tree({column}) WHERE type = 'integer' AND typeof(atom) != 'integer'"
-        f" OR type IN ('object','array') AND length(fullkey) >= {depth}) THEN {column}"
+        f" OR type IN ('object','array') AND length(fullkey) >= {depth}))"
+        f" AND _lm_needs_python_json({column}) THEN {column}"
     )
 
 
@@ -2233,6 +2245,7 @@ class MemoryStore:
 
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         register_file_evidence(self._conn)
+        self._conn.create_function("_lm_needs_python_json", 1, _needs_python_json)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
         # Must precede journal_mode = WAL on a brand-new database: WAL setup
