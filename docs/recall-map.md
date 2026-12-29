@@ -8,8 +8,15 @@ corrections and scope resolution. The map is an optional addition to that answer
 ## 1. Recall and delivery
 
 `MemoryRecallService.last_residual` holds the current call's ranked remainder
-after result selection. It is reset on every call. `RecallMapBuilder` selects
-and groups members of that residual without changing the main results.
+after result selection. Each call replaces it, leaving earlier references
+independent. Treat it as a read-only sequence. Length and truth tests use the
+ranked count until the first successful element read, comparison or copy.
+That read checks deferred sources against the original scope plan and loads
+matching full nodes in one snapshot. Subsequent reads keep that result.
+Use `list(service.last_residual)` for a mutable list.
+
+`RecallMapBuilder` can read a separate metadata projection without forcing
+a full read or changing the main results.
 
 The server constructs the map after shaping the required response. It records
 the complete map with `attach_recall_map` on the same recall event before adding

@@ -23,7 +23,7 @@ from collections import ChainMap, Counter, OrderedDict, defaultdict
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
-from functools import cache
+from functools import cache, total_ordering
 from heapq import heappush, heapreplace, nlargest, nsmallest
 from itertools import groupby, pairwise, zip_longest
 from operator import itemgetter
@@ -372,73 +372,88 @@ class _Candidate:
         return tuple(names)
 
 
-class _ResidualList(list["RecallResult"]):
-    """Ranked tail that defers full Node hydration until full elements are read.
+@total_ordering
+class _ResidualList(Sequence[RecallResult]):
+    """Read-only ranked tail. Only length and map projection may skip full reads.
 
-    ``bool()`` and ``len()`` inspect the underlying list without SQL.
-    Delayed reads omit candidates that left the plan or changed source
-    since ranking. Each projection checks and reads in one short snapshot.
-    :meth:`for_recall_map` fetches only the structural, path, and
-    journal-classification metadata that
-    :class:`living_memory.recall_map.RecallMapBuilder` consumes, leaving
-    unrelated ``context`` (such as ``procedure``), ``provenance``,
-    ``source_traces``, ``corrections``, and ``embedding`` payloads unread
-    unless a caller iterates, indexes, or compares the list.
+    List operations can access a list subclass's storage directly. Keep the
+    ranked candidates private and expose elements through one full snapshot.
     """
 
-    __slots__ = ("_service", "_plan", "_full_hydrated", "_map_cache")
+    __slots__ = ("_items", "_pending", "_map_cache")
 
     def __init__(
         self,
         raw: list[RecallResult],
-        service: "MemoryRecallService",
+        service: MemoryRecallService,
         plan: ScopePlan,
     ) -> None:
-        super().__init__(raw)
-        self._service = service
-        self._plan = plan
-        self._full_hydrated = False
+        self._items = raw.copy()
+        self._pending: tuple[MemoryRecallService, ScopePlan] | None = (service, plan)
         self._map_cache: list[RecallResult] | None = None
 
-    def _ensure_full(self) -> None:
-        if self._full_hydrated:
-            return
-        raw = list(super().__iter__())
-        hydrated = self._service._hydrate_results(raw, self._plan, delayed=True)
-        super().__setitem__(slice(None), hydrated)
-        self._full_hydrated = True
-        self._map_cache = None
+    @property
+    def _full(self) -> list[RecallResult]:
+        if self._pending is not None:
+            service, plan = self._pending
+            self._items = service._hydrate_results(self._items, plan, delayed=True)
+            self._pending = None
+            self._map_cache = None
+        return self._items
 
     def for_recall_map(self, *, in_selection: bool = False) -> list[RecallResult]:
-        if self._full_hydrated:
-            return self
+        if self._pending is None:
+            return self._items
         if self._map_cache is None:
-            raw = list(super().__iter__())
-            with self._service.store.read_snapshot():
+            service, plan = self._pending
+            raw = self._items
+            with service.store.read_snapshot():
                 if not in_selection:
-                    raw = self._service._current_sources(raw, self._plan, deferred_only=True)
-                self._map_cache = self._service._prepare_residual_for_map(raw)
+                    raw = service._current_sources(raw, plan, deferred_only=True)
+                projected = service._prepare_residual_for_map(raw)
+            self._map_cache = projected
         return self._map_cache
 
+    def __len__(self) -> int:
+        return len(self._items)
+
     def __iter__(self) -> Iterator[RecallResult]:
-        self._ensure_full()
-        return super().__iter__()
+        return iter(self._full)
 
     def __getitem__(self, index: Any) -> Any:
-        self._ensure_full()
-        return super().__getitem__(index)
+        return self._full[index]
+
+    # Normalize positions against the filtered length, including negative bounds.
+    def __reversed__(self) -> Iterator[RecallResult]:
+        return reversed(self._full)
+
+    def index(self, value: RecallResult, *bounds: int) -> int:
+        return self._full.index(value, *bounds)
+
+    def copy(self) -> list[RecallResult]:
+        return self._full.copy()
+
+    __copy__ = copy
+
+    def __add__(self, other: list[RecallResult] | _ResidualList) -> list[RecallResult]:
+        return self._full + other
+
+    def __radd__(self, other: list[RecallResult]) -> list[RecallResult]:
+        return other + self._full
+
+    def __mul__(self, count: int) -> list[RecallResult]:
+        return self._full * count
+
+    __rmul__ = __mul__
 
     def __eq__(self, other: object) -> bool:
-        self._ensure_full()
-        return super().__eq__(other)
+        return self._full == (other._full if isinstance(other, _ResidualList) else other)
 
-    def __ne__(self, other: object) -> bool:
-        self._ensure_full()
-        return super().__ne__(other)
+    def __lt__(self, other: list[RecallResult] | _ResidualList) -> bool:
+        return self._full < (other._full if isinstance(other, _ResidualList) else other)
 
     def __repr__(self) -> str:
-        self._ensure_full()
-        return super().__repr__()
+        return repr(self._full)
 
 
 @dataclass(slots=True)
@@ -1354,7 +1369,7 @@ class MemoryRecallService:
         # memory_recall call. Downstream consumers (recall-map construction)
         # read it the same way server.py reads ``last_recall_event_id``; it
         # never feeds back into ranking, access logging, or recall events.
-        self.last_residual: list[RecallResult] = []
+        self.last_residual: list[RecallResult] | _ResidualList = []
         self.last_query_relevance: QueryRelevance | None = None
         # Ablation switch, not a feature gate: anchors are on by default and
         # this only turns them *off*, so the leak-free with/without evaluation
