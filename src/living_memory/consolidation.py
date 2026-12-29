@@ -3505,7 +3505,7 @@ def _refresh_promoted_global_concepts(
                             break
                         updated = _refresh_derived_node(
                             store, node, source_inputs=preparation.source_inputs,
-                            prepared_digest=preparation.digests.get(node.id),
+                            preparation=preparation,
                         )
                 result.append(updated)
                 break
