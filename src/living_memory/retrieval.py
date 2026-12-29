@@ -4111,22 +4111,19 @@ def _expanded_query(query: str) -> str:
     prefix term per Russian content word ("миграц*") so that every inflection
     of the word in the index matches, not just the one spelled in the query.
     A Cyrillic stem that already has a prefix term is not repeated as an
-    exact term -- the index never holds a bare stem. With
-    ``LM_TOKENIZE_CYRILLIC_STEM=off`` there are no prefix terms and the query
-    is exactly what it was before Cyrillic stemming existed.
+    exact term. Disabling Cyrillic stemming also disables prefix terms.
     """
 
     expanded_tokens = tokenize(query)
+    prefix_terms = cyrillic_prefix_terms(query)
     # A single term has no second cue to find an alternate surface form
     # in the unstemmed index. Include its equivalents and category members.
-    prefix_terms = cyrillic_prefix_terms(query)
-    if len(expanded_tokens) == 1 or _evidence_text(query) != query:
-        evidence = tokenize(query, evidence=True)
-        if len(evidence) == 1:
-            for term in (evidence[0], *_MEMBERS.get(evidence[0], ())):
-                forms = _SYNONYM_KEYS_BY_CANONICAL.get(term, ())
-                expanded_tokens.extend((term, *forms))
-                prefix_terms.extend(cyrillic_prefix_terms(" ".join(forms)))
+    evidence = tokenize(query, evidence=True)
+    if len(evidence) == 1:
+        for term in (evidence[0], *_MEMBERS.get(evidence[0], ())):
+            forms = _SYNONYM_KEYS_BY_CANONICAL.get(term, ())
+            expanded_tokens.extend((term, *forms))
+            prefix_terms.extend(cyrillic_prefix_terms(" ".join(forms)))
     if not expanded_tokens and not prefix_terms:
         return query
     stems = {term[:-1] for term in prefix_terms}

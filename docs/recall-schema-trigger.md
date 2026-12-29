@@ -13,10 +13,12 @@ it across scopes. Ranking retains the content's vector similarity and the
 existing graph weight as a small discovery floor. There is no unconditional
 trigger multiplier.
 
-Trigger matching and source lexical coverage share evidence normalization:
-word splitting, synonyms and stemming, while retaining numbers and supporting
-conditions/negation. Matching terms alone do not establish the meaning or
-polarity of a condition.
+Trigger matching and source lexical coverage share word splitting, equivalent
+forms and stemming, retaining numbers, conditions and negation. Search
+associations such as `timeout` and `latency` do not count as trigger overlap.
+A category query can find a specific procedure through its content without
+naming its trigger. Other shared terms still count toward partial overlap.
+Matching terms alone cannot establish the polarity of a condition.
 
 The collector also records the fraction of meaningful query terms covered by
 the trigger. A schema recipe or procedural carrier citing source records gets

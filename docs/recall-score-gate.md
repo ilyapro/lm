@@ -106,11 +106,17 @@ gate_score(result, demotions, *, plan=None, causal_mode=False)
 `lexical_score` is the fraction of distinct query terms present in the source's
 current content. Normalized words and exact compound identifier spellings each
 contribute a term, so scattered components do not fully support an identifier.
-Empty query terms give zero support. The shared
-tokenizer retains its splitting, synonyms and stemming; evidence normalization
-also keeps numbers, including identifier components, and conditions/negation.
-The same normalization supplies trigger overlap, query coverage and name matches.
-The default embedding and search-expansion features remain unchanged.
+Empty query terms give zero support. Source and trigger matching retain
+numbers, conditions and negation. Inflections, translations and equivalent
+spellings share a term. For example, `postgres` and `PostgreSQL` agree,
+while `mysql` supplies no lexical evidence for either. A specific source
+also supports a broader category query such as `database`. This relation
+is directional and does not make the category a procedure name.
+
+Search expansion, anchor discovery and hash vectors can group related
+terms such as `latency` and `timeout`. With a single evidence term, FTS
+also searches equivalent forms and members of a requested category.
+Semantic matches retain their independent vector contribution.
 
 FTS order selects a bounded discovery set. Its admitted candidates receive
 `bm25_score` from the same coverage function over current content and recorded
