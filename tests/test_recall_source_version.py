@@ -151,5 +151,14 @@ def test_edit_after_chunk_selection_cannot_lend_a_score_to_the_new_body(tmp_path
             writer.update_node(node.id, content=NEW, embedding=model.embed(NEW))
             return selected
 
-        monkeypatch.setattr(service, "_chunk_blocks", edit_after_selection)
-        assert not service.memory_recall("telemetry", depth=0)
+        with monkeypatch.context() as patch:
+            patch.setattr(service, "_chunk_blocks", edit_after_selection)
+            initial, = service.memory_recall("telemetry", depth=0)
+
+        assert initial.node_id == node.id and initial.node.content == node.content
+        assert initial.vector_score == pytest.approx(1)
+        assert store.get_node(node.id).content == NEW
+        assert service.memory_recall("telemetry", depth=0) == []
+        current, = service.memory_recall(NEW, depth=0)
+        assert current.node_id == node.id and current.node.content == NEW
+        assert current.vector_score == pytest.approx(1)
