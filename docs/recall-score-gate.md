@@ -179,10 +179,10 @@ which roots and paths are available.
 
 **Offline use:** `gate_score`, `trigger_gate_score` and `passes_gate` accept a
 `RecallResult` and recall demotions without a store. Supply the scope plan for
-its boost; without one it is 1.0. Missing `source_root` means no independent seed claim. Missing
-`lexical_score` or `source_graph_score`
-means zero contribution from that source channel; discovery scores cannot
-substitute for either. These transient fields are not added to the wire or
+its boost (1.0 without a plan). Missing `source_root` means no independent
+seed claim. Missing `lexical_score` or `source_graph_score` means zero
+contribution from that source channel. Discovery scores cannot substitute
+for either. These transient fields are not added to the wire or
 recall-event history. Diagnostic
 ranking scores continue to describe discovery, not qualification.
 
