@@ -8050,6 +8050,41 @@ class MemoryStore:
         )
         return len(payload)
 
+    def prepare_content_index(
+        self, content: str, previous: Node | None, chunks: Sequence[NodeChunkEmbedding],
+        *, batch_size: int,
+    ) -> tuple[list[float], list[tuple[TextChunk, Sequence[float]]]]:
+        """Prepare the whole text and its windows from detached inputs.
+
+        A moved window can keep its vector only for identical source bytes
+        and a known matching encoder. Always take spans from the new split.
+        """
+        with self._chunk_embedder_lock:
+            encode = self._resolve_chunk_embedder()
+            whole, = encode([content])
+            if not whole:
+                raise ValueError("empty content vector")
+            cached = {}
+            if previous and isinstance(whole, EncodedVector):
+                fingerprint = _content_fingerprint(previous.content)
+                for row in chunks:
+                    start, end = row.char_start, row.char_end
+                    if (row.content_fingerprint == fingerprint and row.encoder_id == whole.encoder_id
+                            and row.dimensions == len(whole) and start is not None and end is not None
+                            and 0 <= start < end <= len(previous.content)):
+                        cached[previous.content[start:end]] = EncodedVector(row.embedding, row.encoder_id)
+
+            def windows(texts: Sequence[str]) -> list[Sequence[float]]:
+                missing = dict.fromkeys(text for text in texts if text not in cached)
+                for batch in batched(missing, batch_size):
+                    cached.update(zip(batch, encode(list(batch)), strict=True))
+                return [cached[text] for text in texts]
+
+            pairs = self._chunk_embeddings_for(content, whole, require_complete=True, embed_batch=windows)
+            # Match pending repair's legacy whole-node column. Window vectors
+            # carry their own producer identities independently.
+            return list(whole), pairs
+
     def _chunk_embeddings_for(
         self,
         content: str,

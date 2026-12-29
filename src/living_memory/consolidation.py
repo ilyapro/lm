@@ -543,6 +543,9 @@ class _PreparedDigest:
 class _DerivationPreparation:
     source_inputs: dict[str, _DigestSource]
     digests: dict[str | tuple[Any, ...], _PreparedDigest]
+    procedures: dict[str, tuple[list[float] | None, list[tuple[TextChunk, Sequence[float]]] | None]] = field(
+        default_factory=dict, kw_only=True,
+    )
 
 
 def _output_key(kind: str, scope: str, members: Sequence[Node], existing: Node | None) -> str | tuple[Any, ...]:
@@ -566,22 +569,49 @@ class _DerivedOutputRequired(Exception):
     knowledge again; no tentative node, edge or feedback survives the retry.
     """
 
-    def __init__(
-        self, kind: str, scope: str, members: Sequence[Node], best: Node,
-        existing: Node | None, digest: _PreparedDigest | None, chunks: bool,
-        current_content: str | None = None,
-    ) -> None:
+    def __init__(self, key: str | tuple[Any, ...]) -> None:
         super().__init__("derived output changed; prepare outside the write transaction")
-        self.key = _output_key(kind, scope, members, existing)
-        self.scope, self.members, self.best = scope, list(members), best
-        self.identity = _output_identity(scope, members, existing)
-        self.digest, self.chunks = digest, chunks
-        self.current_content = current_content
+        self.key = key
         self.additional: list[_DerivedOutputRequired] = []
 
     def prepare(self, store: MemoryStore, preparation: _DerivationPreparation) -> None:
         for needed in (self, *self.additional):
             needed._prepare(store, preparation)
+
+    def _prepare(self, store: MemoryStore, preparation: _DerivationPreparation) -> None:
+        raise NotImplementedError
+
+
+class _ProcedureIndexRequired(_DerivedOutputRequired):
+    def __init__(self, store: MemoryStore, content: str, existing: Node | None) -> None:
+        super().__init__(existing.id if existing else ("procedural", content))
+        self.content = content
+        self.previous = existing
+        self.chunks = store.list_node_chunks(existing.id) if existing else []
+
+    def _prepare(self, store: MemoryStore, preparation: _DerivationPreparation) -> None:
+        try:
+            preparation.procedures[self.content] = store.prepare_content_index(
+                self.content, self.previous, self.chunks, batch_size=_ENCODE_BATCH,
+            )
+        except Exception as error:
+            # Search is optional. Commit the knowledge without stale windows
+            # and let ordinary recall repair it when the encoder recovers.
+            _LOG.warning("procedural indexing deferred (%s)", type(error).__name__)
+            preparation.procedures[self.content] = (None, None)
+
+
+class _DigestRequired(_DerivedOutputRequired):
+    def __init__(
+        self, kind: str, scope: str, members: Sequence[Node], best: Node,
+        existing: Node | None, digest: _PreparedDigest | None, chunks: bool,
+        current_content: str | None = None,
+    ) -> None:
+        super().__init__(_output_key(kind, scope, members, existing))
+        self.scope, self.members, self.best = scope, list(members), best
+        self.identity = _output_identity(scope, members, existing)
+        self.digest, self.chunks = digest, chunks
+        self.current_content = current_content
 
     def _prepare(self, store: MemoryStore, preparation: _DerivationPreparation) -> None:
         digest = self.digest
@@ -621,7 +651,7 @@ def _derived_digest(
                 kind == "cross-scope-promotion" or store.node_chunks_are_current(existing.id)
             )
         ) else None
-        raise _DerivedOutputRequired(
+        raise _DigestRequired(
             kind, scope, members, best, existing, None, bool(representative), current_content,
         )
     if not check_chunks:
@@ -632,7 +662,7 @@ def _derived_digest(
     if needs_chunks and (
         prepared.chunks is None or prepared.output_identity != _output_identity(scope, members, existing)
     ):
-        raise _DerivedOutputRequired(kind, scope, members, best, existing, prepared, True)
+        raise _DigestRequired(kind, scope, members, best, existing, prepared, True)
     return prepared if needs_chunks else replace(prepared, chunks=None)
 
 
@@ -756,7 +786,7 @@ def _prepare_derivation_digests(
             digest.content != node.content
             or (node.materializer == "cluster" and not snapshot.chunks_current)
         ):
-            _DerivedOutputRequired(
+            _DigestRequired(
                 node.materializer, node.scope, members, best, node, digest, True,
             )._prepare(store, preparation)
     return preparation
@@ -1269,7 +1299,7 @@ def _refresh_derived_from(
             if node is not None and not node.decayed:
                 observation.updated(_refresh_derived_node(
                     store, node, assessment=assessment, source_inputs=source_inputs,
-                    prepared_digest=preparation.digests.get(node.id) if preparation else None,
+                    preparation=preparation,
                     observation=observation,
                 ))
         except _DerivedOutputRequired as needed:
@@ -1296,7 +1326,7 @@ def _refresh_derived_from(
 def _refresh_derived_node(
     store: MemoryStore, node: Node,
     *, source_inputs: dict[str, _DigestSource] | None = None,
-    prepared_digest: _PreparedDigest | None = None,
+    preparation: _DerivationPreparation | None = None,
     observation: _SourceObservation | None = None,
     assessment: _SourceSelection | None = None,
 ) -> Node:
@@ -1306,6 +1336,7 @@ def _refresh_derived_node(
     if not members:
         return store.soft_delete_node(node.id, "derivation: no current sources")
 
+    prepared_digest = preparation.digests.get(node.id) if preparation else None
     materializer = node.materializer
     if materializer == "procedural":
         # Keep the recorded group and its retrieval label. A correction is an
@@ -1318,7 +1349,7 @@ def _refresh_derived_node(
             updated, _ = _create_or_update_schema(
                 store, node.scope, key, members, node,
                 selection=assessment, binding=binding,
-                observation=observation,
+                observation=observation, preparation=preparation,
             )
             _connect_schema_to_traces(store, updated, members)
             return updated
@@ -1341,6 +1372,35 @@ def _refresh_derived_node(
     return store.soft_delete_node(node.id, "derivation: changed source requires rederivation")
 
 
+def _procedural_owners(
+    store: MemoryStore, scope: str | None = None,
+) -> tuple[list[Node], dict[tuple[str, str], list[Node]]]:
+    # A node belongs to its scope and recorded group key, never to a label:
+    # groups share labels, and matching on one let a group take over another's
+    # node (recall's dedup reads the title instead). The oldest node of
+    # a group is its node, a later one a duplicate. A taught or superseded node
+    # is historical; updating it would resurrect corrected content.
+    triggered = store.get_nodes([
+        node_id for node_id, _trigger in store.schema_triggers(scope, strategy="procedural")
+    ])
+    trigger_observation = _SourceObservation(store, ())
+    if _can_prime(trigger_observation):
+        trigger_observation.prime_connections(
+            (node.id for node in triggered.values()
+             if node.provenance.get("strategy") == "procedural" and not node.corrections),
+            by="target", relation_type="supersedes",
+        )
+    owners = [
+        node for node in triggered.values()
+        if node.provenance.get("strategy") == "procedural"
+        and not node.corrections and not _is_superseded(trigger_observation, node.id)
+    ]
+    nodes: dict[tuple[str, str], list[Node]] = {}
+    for node in sorted(owners, key=lambda node: (node.created_at, node.id)):
+        nodes.setdefault((node.scope, _schema_group_id(node)), []).append(node)
+    return owners, nodes
+
+
 def _materialize_procedural_schemas(
     store: MemoryStore,
     traces: Iterable[Node],
@@ -1361,30 +1421,9 @@ def _materialize_procedural_schemas(
     that carrier in place.
     """
 
-    # A node belongs to its scope and recorded group key, never to a label:
-    # groups share labels, and matching on one let a group take over another's
-    # node (recall's dedup reads the title instead). The oldest node of
-    # a group is its node, a later one a duplicate. A taught or superseded node
-    # is historical; updating it would resurrect corrected content.
     with step():
-        triggered = store.get_nodes([
-            node_id for node_id, _trigger in store.schema_triggers(None, strategy="procedural")
-        ])
-        trigger_observation = _SourceObservation(store, ())
-        if _can_prime(trigger_observation):
-            trigger_observation.prime_connections(
-                (node.id for node in triggered.values()
-                 if node.provenance.get("strategy") == "procedural" and not node.corrections),
-                by="target", relation_type="supersedes",
-            )
-        owners = [
-            node for node in triggered.values()
-            if node.provenance.get("strategy") == "procedural"
-            and not node.corrections and not _is_superseded(trigger_observation, node.id)
-        ]
-        nodes: dict[tuple[str, str], list[Node]] = {}
-        for node in sorted(owners, key=lambda node: (node.created_at, node.id)):
-            nodes.setdefault((node.scope, _schema_group_id(node)), []).append(node)
+        owners, nodes = _procedural_owners(store)
+        revision = _store_revision(store)
         # Repair a legacy owner even when no visited trace reaches its group.
         legacy = {group: owned[0] for group, owned in nodes.items() if owned[0].level == "schema"}
         legacy_sources = {source for node in legacy.values() for source in node.source_traces}
@@ -1407,7 +1446,8 @@ def _materialize_procedural_schemas(
         existing, *duplicates = nodes.get((group_scope, group_id)) or [None]
         if len(by_id) < min_cluster_size and existing is None:
             continue
-        with step(), store.transaction():
+
+        def write(existing: Node | None, preparation: _DerivationPreparation | None) -> None:
             # The pass can yield between loading its snapshot and writing this
             # group. A committed correction and the group's current sources
             # are authoritative at the write boundary.
@@ -1419,7 +1459,7 @@ def _materialize_procedural_schemas(
                     or (existing.scope, _schema_group_id(existing)) != (group_scope, group_id)
                     or _is_superseded(store, existing.id)
                 ):
-                    continue
+                    return
             observation = _SourceObservation(store, ())
             if existing is not None and _can_prime(observation):
                 observation.nodes[existing.id] = existing
@@ -1441,12 +1481,13 @@ def _materialize_procedural_schemas(
                 # No current input remains to support this group.
                 if existing is not None and existing.level == "schema":
                     store.soft_delete_node(existing.id, "procedural: no current records")
-                continue
+                return
             label = existing.context.get("trigger") if existing else None
             procedure_key = _select_group_procedure_key(inputs, label)
             schema, created = _create_or_update_schema(
                 store, group_scope, procedure_key, inputs, existing,
                 selection=assessment, binding=binding, observation=observation,
+                preparation=preparation,
             )
             _connect_schema_to_traces(store, schema, inputs)
             for duplicate in duplicates:
@@ -1455,8 +1496,26 @@ def _materialize_procedural_schemas(
                 # decision. Supersedes edges can also change independently.
                 if current == duplicate and not _is_superseded(store, duplicate.id):
                     store.soft_delete_node(duplicate.id, "procedural: duplicate group")
-        if created or schema is not existing:
-            schemas.append((schema, created))
+            if created or schema is not existing:
+                schemas.append((schema, created))
+
+        preparation = _DerivationPreparation({}, {})
+        while True:
+            try:
+                with step():
+                    nested = store.connection.in_transaction
+                    with store.transaction():
+                        # A concurrent pass can claim a new group while its
+                        # windows are being encoded. Join the live owner.
+                        if existing is None and _store_revision(store) != revision:
+                            _, current = _procedural_owners(store, group_scope)
+                            existing, *duplicates = current.get((group_scope, group_id)) or [None]
+                        revision = _store_revision(store)
+                        write(existing, None if nested else preparation)
+                    revision = _store_revision(store)
+                break
+            except _ProcedureIndexRequired as needed:
+                needed.prepare(store, preparation)
     return schemas
 
 
@@ -1566,6 +1625,7 @@ def _create_or_update_schema(
     selection: _SourceSelection,
     binding: bool,
     observation: _SourceObservation | None = None,
+    preparation: _DerivationPreparation | None = None,
 ) -> tuple[Node, bool]:
     trigger = procedure_key.trigger
     group_id = procedure_key.group_id
@@ -1629,6 +1689,14 @@ def _create_or_update_schema(
         ):
             return existing, False
 
+    # Re-render from current sources on every retry. Only the exact text
+    # determines the index, never reuse context, provenance or membership.
+    embedding = chunks = None
+    if preparation is not None and (existing is None or existing.content != content):
+        if content not in preparation.procedures:
+            raise _ProcedureIndexRequired(store, content, existing)
+        embedding, chunks = preparation.procedures[content]
+
     now = _utc_now()
     base_provenance = {
         **provenance_fields,
@@ -1649,6 +1717,7 @@ def _create_or_update_schema(
             content=content,
             context=context,
             stats=stats,
+            embedding=embedding, prepared_chunks=chunks,
             provenance=provenance,
         )
         return schema, True
@@ -1657,6 +1726,7 @@ def _create_or_update_schema(
         content=content,
         context=context,
         stats=stats,
+        embedding=embedding, prepared_chunks=chunks,
         provenance=provenance,
         level=level,
     )
