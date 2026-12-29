@@ -124,6 +124,21 @@ def test_transport_fallback_merges_only_compatible_ranges(reader, identity, expe
             assert [event.id for event in events] == expected[:limit]
 
 
+def _selection_steps(store, reader, context):
+    steps = 0
+
+    def progress():
+        nonlocal steps
+        steps += 1
+
+    store.connection.set_progress_handler(progress, 1)
+    try:
+        events = getattr(store, reader)(scope=SCOPE, context=context, limit=5)
+    finally:
+        store.connection.set_progress_handler(None, 0)
+    return [event.id for event in events], steps
+
+
 def test_task_transport_probe_is_bounded_across_distinct_sessions(reader):
     with MemoryStore(":memory:") as store:
         conn = store.connection
@@ -138,18 +153,8 @@ def test_task_transport_probe_is_bounded_across_distinct_sessions(reader):
                 ((str(i), str(i)) for i in range(start, stop)),
             )
             conn.execute("ANALYZE")
-            steps = 0
-
-            def progress():
-                nonlocal steps
-                steps += 1
-
-            conn.set_progress_handler(progress, 1)
-            try:
-                events = getattr(store, reader)(scope=SCOPE, context=context, limit=5)
-            finally:
-                conn.set_progress_handler(None, 0)
-            assert [event.id for event in events] == [str(i) for i in range(stop - 1, stop - 6, -1)]
+            ids, steps = _selection_steps(store, reader, context)
+            assert ids == [str(i) for i in range(stop - 1, stop - 6, -1)]
             return steps
 
         small = select_steps(0, 10)
@@ -241,22 +246,11 @@ def test_pending_selection_reads_current_identity_without_materializing_foreign_
 
         def select_steps():
             decoded.clear()
-            steps = 0
-
-            def progress():
-                nonlocal steps
-                steps += 1
-                return 0
-
-            store.connection.set_progress_handler(progress, 1)
-            try:
-                result = getattr(store, reader)(scope=SCOPE, context=context, limit=5)
-            finally:
-                store.connection.set_progress_handler(None, 0)
+            ids, steps = _selection_steps(store, reader, context)
             expected = [own.id] if any(context.get(key) for key in (
                 "task", "session_id", "transport_session_id",
             )) else []
-            assert [event.id for event in result] == expected
+            assert ids == expected
             assert decoded == (expected if reader == "pending_recall_events" else [])
             return steps
 
