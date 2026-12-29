@@ -124,7 +124,8 @@ class _BackgroundDrainTask:
         self.scheduled_at = None
 
     def schedule(self, target: float) -> None:
-        if not self.needed and (self.scheduled_at is None or target < self.scheduled_at):
+        # A running step may already have read its next deadline.
+        if (not self.needed or self.running) and (self.scheduled_at is None or target < self.scheduled_at):
             self.scheduled_at = target
 
     def try_claim(self, now: float) -> int | None:
@@ -133,12 +134,12 @@ class _BackgroundDrainTask:
         if not self.needed:
             if self.scheduled_at is None or self.scheduled_at > now:
                 return None
-            self.scheduled_at = None
             self.needed = True
             self.stalls = 0
             self.next_at = None
         if self.next_at is not None and self.next_at > now:
             return None
+        self.scheduled_at = None
         self.running = True
         return self.generation
 

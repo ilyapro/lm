@@ -1295,7 +1295,10 @@ def _register_tools(
     _schedule_initial_decayed_embedding_purge(store, runtime_lock, scheduler)
     _schedule_initial_decayed_connection_purge(store, runtime_lock, scheduler)
     _schedule_initial_consolidation_embedding_compaction(store, runtime_lock, scheduler)
-    _schedule_initial_recall_telemetry_prune(store, runtime_lock, scheduler)
+    store.on_feedback_marks_committed = lambda: _schedule_recall_telemetry_prune(
+        store, runtime_lock, scheduler, marks_only=True,
+    )
+    _schedule_recall_telemetry_prune(store, runtime_lock, scheduler)
     _schedule_initial_incremental_vacuum(store, runtime_lock, scheduler)
     # Read once per server, like every description: the experiment switches
     # arms by restarting a sandbox server with LM_EXPLICIT_FEEDBACK_PROMPT.
@@ -2739,20 +2742,24 @@ def _recall_telemetry_prune_due_after_sweep(
     return delay is not None and delay <= 0.0
 
 
-def _schedule_initial_recall_telemetry_prune(
+def _schedule_recall_telemetry_prune(
     store: MemoryStore,
     runtime_lock: Any,
     scheduler: AutoConsolidationScheduler,
+    *,
+    marks_only: bool = False,
 ) -> None:
     ttl_days = _recall_telemetry_retention_days(store)
     if ttl_days <= 0.0:
         return
     try:
         with runtime_lock:
-            delay = store.next_recall_telemetry_prune_delay(max_age_days=ttl_days)
+            delay = store.next_recall_telemetry_prune_delay(
+                max_age_days=ttl_days, marks_only=marks_only,
+            )
     except Exception:
         logging.getLogger(__name__).warning(
-            "could not inspect initial recall telemetry retention", exc_info=True,
+            "could not inspect recall telemetry retention", exc_info=True,
         )
         return
     if delay is None:
