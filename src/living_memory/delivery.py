@@ -104,16 +104,14 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
 from itertools import pairwise
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-from .embeddings import _EVIDENCE_STOP_WORDS, distinct_evidence_tokens, lexical_identifiers, surface_words
-from .resources import node_to_dict
+from .embeddings import _EVIDENCE_STOP_WORDS, surface_words
 from .models import Node, SourcePassage, duplicate_bearers
+from .resources import node_to_dict
+from .retrieval import RecallResult, _LexicalMatcher, _lexical_terms
 from .source_text import evidence_spans, passage_spans
 from .validity import validity_fields
-
-if TYPE_CHECKING:
-    from .retrieval import RecallResult
 
 DELIVERY_FULL = "full"
 DELIVERY_SNIPPET = "snippet"
@@ -619,22 +617,22 @@ def _relevant_excerpt(
         if len(units) == 1:
             return [0]
 
+        matcher = _LexicalMatcher(_lexical_terms(query or ""))
         query_words = surface_words(query or "")
         words = set(query_words) - _EVIDENCE_STOP_WORDS
-        identifiers = lexical_identifiers(query or "")
         pairs = set(pairwise(query_words))
-        normalized = distinct_evidence_tokens(query or "")
 
         def score(text: str) -> tuple[int, int, int]:
             terms = surface_words(text)
             literal = len(words.intersection(terms))
-            compounds = len(identifiers & lexical_identifiers(text)) if identifiers else 0
+            matched = matcher.matched_terms(text)
+            compounds = len(matched.intersection(matcher._identifier_terms))
             # Synonyms and stems can locate a passage, but cannot distinguish
             # e.g. postgres from mysql. Prefer the actual words and their order.
             return (
                 literal + compounds,
                 len(pairs.intersection(pairwise(terms))) if pairs and literal else 0,
-                len(normalized & distinct_evidence_tokens(text)) if literal < len(words) else 0,
+                len(matched) if literal < len(words) else 0,
             )
 
         record_scores = []

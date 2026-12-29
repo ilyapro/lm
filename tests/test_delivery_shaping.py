@@ -892,20 +892,24 @@ def test_distinct_query_pairs_break_word_ties_in_source_order(evidence) -> None:
     ("миграция", "archive", "миграции"),
     ("database", "archive", "postgres"),
     ("amber hatch", "amber and hatch", "amber hatch"),
-    ("ae", "field", "aeroplane"),
-    ("v2", "field", "v20"),
-    ("the", "field", "the"),
+    ("modelId", "model id", "modelId"),
+    ("всё", "все", "всё"),
 ])
 def test_lexical_excerpt_evidence(query, other, winner):
     first = other + " example passage"
     second = winner + " constraint passage"
-    if query in {"ae", "v2", "the"}:
-        # Neither passage supplies evidence, so the first keeps the tie.
-        expected = first
-    else:
-        expected = second
-    content = first + "\n\n" + second
-    expected += "\n[Context omitted]"
+    expected = second + "\n[Context omitted]"
+    assert delivery._relevant_excerpt(first + "\n\n" + second, len(expected), query) == expected
+
+
+@pytest.mark.parametrize("query,other", [
+    ("ae", "aeroplane"), ("v2", "v20"), ("the", "the"),
+    ("deploy-42", "old/deploy-42"), ("deploy-42", "deploy-42.json"),
+])
+def test_no_extra_credit_for_partial_matches(query, other):
+    first = "deploy 42 example passage"
+    content = first + "\n\n" + other + " constraint passage"
+    expected = first + "\n[Context omitted]"
     assert delivery._relevant_excerpt(content, len(expected), query) == expected
 
 

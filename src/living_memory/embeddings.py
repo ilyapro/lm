@@ -281,8 +281,6 @@ _SYNONYMS = {
 }
 
 _TOKEN_RE = re.compile(r"\w+", flags=re.UNICODE)
-# Start at a word boundary so a long bare word is tried only once.
-_LEXICAL_IDENTIFIER_RE = re.compile(r"\b\w+(?:[-/._]\w+)+")
 _CAMEL_CASE_RE = re.compile(r"([a-z])([A-Z])")
 
 # ---------------------------------------------------------------------------
@@ -1963,11 +1961,6 @@ def tokenize(text: str, *, evidence: bool = False) -> list[str]:
     """
 
     return list(_canonical_tokens(_raw_tokens(text), evidence=evidence))
-
-
-def lexical_identifiers(text: str) -> set[str]:
-    """Maximal compound spellings, matched before Unicode case folding."""
-    return {identifier.casefold() for identifier in _LEXICAL_IDENTIFIER_RE.findall(text)}
 
 
 def surface_words(text: str) -> list[str]:
