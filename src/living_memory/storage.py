@@ -11536,6 +11536,9 @@ class MemoryStore:
                     ON nodes(level, scope, content_fingerprint)
                     WHERE decayed = 0 AND content_fingerprint IS NOT NULL;
 
+                CREATE INDEX IF NOT EXISTS idx_nodes_missing_fingerprint
+                    ON nodes(content_fingerprint) WHERE content_fingerprint IS NULL;
+
                 CREATE INDEX IF NOT EXISTS idx_connections_source_type
                     ON connections(source_id, type);
 
@@ -12039,29 +12042,24 @@ class MemoryStore:
         )
 
     def _backfill_missing_content_fingerprints(self) -> None:
-        """Compute SHA-256 fingerprints for any rows still missing one.
+        """Drain the partial index one body at a time in the schema transaction."""
 
-        Idempotent: only touches rows where content_fingerprint IS NULL. After
-        the schema-v3 migration runs once, fresh inserts populate the column
-        directly and this loop becomes a no-op.
-        """
-
-        rows = self._conn.execute(
+        # Finish the read before hashing. Another writer can commit before our
+        # first UPDATE, so match both the source bytes and the missing value.
+        while row := self._conn.execute(
             """
-            SELECT id, content
-            FROM nodes
-            WHERE content_fingerprint IS NULL AND content IS NOT NULL
+            SELECT rowid, content FROM nodes INDEXED BY idx_nodes_missing_fingerprint
+            WHERE content_fingerprint IS NULL AND content IS NOT NULL LIMIT 1
             """
-        ).fetchall()
-        if not rows:
-            return
-        updates = [
-            (_content_fingerprint(str(r["content"])), str(r["id"])) for r in rows
-        ]
-        self._conn.executemany(
-            "UPDATE nodes SET content_fingerprint = ? WHERE id = ?",
-            updates,
-        )
+        ).fetchone():
+            rowid, content = row
+            self._conn.execute(
+                """
+                UPDATE nodes SET content_fingerprint = ?
+                WHERE rowid = ? AND content_fingerprint IS NULL AND content = ?
+                """,
+                (_content_fingerprint(str(content)), rowid, content),
+            )
 
     def get_single_chunk_embeddings(
         self, nodes: Sequence[Node], encoder: str
