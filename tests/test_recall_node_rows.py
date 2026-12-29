@@ -116,15 +116,17 @@ def test_required_decode_failure_closes_cursor_with_retained_traceback(tmp_path,
         error = {"json": json.JSONDecodeError, "type": TypeError,
                  "numeric": ValueError, "utf8": sqlite3.OperationalError}[failure]
         cursors = []
+        connection = store.connection
         # Capture even a cursor whose very first SQLite text conversion fails.
         class Connection:
+            getlimit = connection.getlimit
+
             def execute(self, *args):
                 cursor = connection.execute(*args)
                 cursors.append(cursor)
                 return cursor
 
         with store.transaction() if transaction else nullcontext():
-            connection = store.connection
             store._conn = Connection()
             try:
                 result = None
@@ -183,6 +185,8 @@ def test_empty_admission_still_closes_its_cursor(tmp_path, method):
         connection, cursors = store.connection, []
 
         class Connection:
+            getlimit = connection.getlimit
+
             def execute(self, *args):
                 cursor = connection.execute(*args)
                 cursors.append(cursor)
