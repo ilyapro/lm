@@ -29,9 +29,8 @@ from living_memory.embeddings import (
     EncodedVector,
     LocalEmbeddingModel,
     copy_vector,
-    _EVIDENCE_STOP_WORDS,
+    distinct_evidence_tokens,
     fts_prefix_term_allowed,
-    trigger_title,
 )
 from living_memory.models import (
     content_identity,
@@ -1974,7 +1973,7 @@ class _RecallGraphEdgeCache:
             self._total_edges += edge_count
 
 
-_TokenizedTrigger = tuple[str, tuple[str, ...], frozenset[str]]
+_TokenizedTrigger = tuple[str, str, frozenset[str]]
 
 
 class _SchemaTriggersCache:
@@ -2007,15 +2006,15 @@ class _SchemaTriggersCache:
         pairs = self.all_triggers if scope is None else self.by_scope.get(scope, ())
         if not pairs:
             return ()
-        seen: dict[str, tuple[tuple[str, ...], frozenset[str]]] = {}
+        seen: dict[str, frozenset[str]] = {}
         entries: list[_TokenizedTrigger] = []
         for node_id, trigger in pairs:
-            if trigger not in seen:
-                title = trigger_title(trigger, cyrillic=cyrillic)
-                seen[trigger] = title, frozenset(title).difference(_EVIDENCE_STOP_WORDS)
-            title, tokens = seen[trigger]
+            tokens = seen.get(trigger)
+            if tokens is None:
+                tokens = frozenset(distinct_evidence_tokens(trigger, cyrillic=cyrillic))
+                seen[trigger] = tokens
             if tokens:
-                entries.append((node_id, title, tokens))
+                entries.append((node_id, trigger, tokens))
         result = tuple(entries)
         self._tokens_by_scope[scope] = result
         return result

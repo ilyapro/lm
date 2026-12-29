@@ -3089,10 +3089,10 @@ class MemoryRecallService:
                 trigger_entries = cached_triggers.tokenized(scope, cyrillic=cyrillic)
             else:
                 trigger_entries = [
-                    (schema_id, trigger_title(trigger), frozenset(tokenize_fn(trigger, evidence=True)))
+                    (schema_id, trigger, frozenset(tokenize_fn(trigger, evidence=True)))
                     for schema_id, trigger in self.store.schema_triggers(scope)
                 ]
-            for schema_id, title, trigger_tokens in trigger_entries:
+            for schema_id, trigger, trigger_tokens in trigger_entries:
                 if not trigger_tokens or trigger_tokens.isdisjoint(query_tokens):
                     continue
                 matching = query_tokens & trigger_tokens
@@ -3103,17 +3103,11 @@ class MemoryRecallService:
                 if overlap < SCHEMA_TRIGGER_OVERLAP_THRESHOLD:
                     continue
                 scores[schema_id] = SCHEMA_TRIGGER_BASE_SCORE + 0.05 * overlap
-                # Word overlap discovers candidates. Only shared terms in
-                # order support applicability. For equal bags compare the
-                # whole title, including operands and direction words.
-                if trigger_tokens == query_tokens:
-                    aligned = title == query_title
-                else:
-                    aligned = (
-                        [word for word in title if word in matching]
-                        == [word for word in query_title if word in matching]
-                    )
-                coverage = len(matching) / len(query_tokens) if aligned else 0.0
+                # Partial coverage is useful for a clause in a longer query.
+                # A claim to cover the whole query requires its ordered title.
+                coverage = len(matching) / len(query_tokens)
+                if matching == query_tokens and trigger_title(trigger) != query_title:
+                    coverage = 0.0
                 coverages[schema_id] = max(coverages.get(schema_id, 0.0), coverage)
         if not scores:
             return
@@ -4336,7 +4330,7 @@ def _blend_candidate_score(
         base_score = max(base_score, candidate.vector_score)
     coverage = getattr(candidate, "trigger_coverage", 0.0)
     if node.level != "trace" and trigger_score > 0.0 and coverage > 0.0:
-        # Only ordered support earns the trigger floor or coverage bonus.
+        # Discovery alone earns neither the trigger floor nor the coverage bonus.
         base_score = max(
             base_score,
             trigger_score * max(candidate.vector_score, weights.graph),

@@ -2040,11 +2040,10 @@ def surface_words(text: str) -> list[str]:
     return [word.casefold() for word in _TOKEN_RE.findall(text.replace("_", " "))]
 
 
-def trigger_title(text: str, *, cyrillic: bool | None = None) -> tuple[str, ...]:
+def trigger_title(text: str) -> tuple[str, ...]:
     """Keep ordered operands and direction words, even when search skips them."""
     return tuple(
-        word if word in _EVIDENCE_STOP_WORDS else
-        _canonical_token(word) if cyrillic is None else _canonical_token_for_policy(word, cyrillic)
+        word if word in _EVIDENCE_STOP_WORDS else _canonical_token(word)
         for word in _raw_tokens(_evidence_text(text))
     )
 
