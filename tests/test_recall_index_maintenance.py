@@ -1220,6 +1220,8 @@ def test_required_source_and_validity_read_failures_still_raise(mcp, table):
         async with Client(mcp) as client:
             await recall(client)
             blocker = store.append_trace("Violet botanical inventory.", {"scope": SCOPE})
+            # Invalidate the warmed target so its validity requires a fresh read.
+            store.create_connection(blocker.id, target.id, "supersedes")
             deny_index(store, blocker)
             access = store.get_node(target.id).access_count
             events = len(store.list_recall_events())
