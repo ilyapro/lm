@@ -128,8 +128,6 @@ def test_exact_occurrence_versions_and_unverified_history(mcp):
                 result = await lookup(client, **ref(node, "Вход"), passage_start=offset)
                 assert result["source_start"] == expected.content.index("Вход")
                 assert result["results"][0]["id"] == expected.id
-            store.update_node(lead.id, content=lead.content + " Another condition.")
-            assert not (await lookup(client, **args))["results"]
             store.update_node(node.id, content="Changed\n\n" + node.content)
             assert not (await lookup(client, **ref(node, "открыт.")))["results"]
 
@@ -180,8 +178,11 @@ def test_promotion_stops_at_direct_concept_and_respects_both_scopes(mcp):
             origin, = (await lookup(client, node_id=concept["id"], scope=SCOPE, passage=CLAIM,
                                     digest_version=concept["provenance"]["digest_version"]))["results"]
             assert origin["id"] == trace.id
+            store.update_node(local.id, content=CLAIM + " Another condition.")
+            assert not (await lookup(client, **ref(promoted)))["results"]
             copy = store.append_trace(CLAIM, {"scope": SCOPE, "agent": "another"})
-            cluster(store, copy, existing=local)
+            updated = cluster(store, copy, existing=store.get_node(local.id))
+            assert updated.content == local.content
             assert not (await lookup(client, **ref(promoted)))["results"]
 
     asyncio.run(scenario())
