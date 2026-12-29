@@ -2940,7 +2940,7 @@ class MemoryStore:
                 scope,
                 agent,
                 task,
-                _json_dumps(context_data),
+                _context_json(context_data),
                 node_timestamp,
                 int(stats_data.get("access_count", 0)),
                 _optional_str(stats_data.get("last_accessed")),
@@ -3813,7 +3813,7 @@ class MemoryStore:
             if "scope" not in context or "timestamp" not in context:
                 context.setdefault("scope", node.scope)
                 context.setdefault("timestamp", row["timestamp"])
-                values["context"] = _json_dumps(context)
+                values["context"] = _context_json(context)
         columns = _context_columns(context, node.scope, node.agent, node.task)
         values.update({key: value for key, value in columns.items() if value != getattr(node, key)})
         if node.unique_agents <= 1 and node.confidence > 0.5:
@@ -3928,9 +3928,12 @@ class MemoryStore:
             values["content_fingerprint"] = _content_fingerprint(new_content)
         # Omitted JSON families retain their stored bytes. Compare supplied
         # JSON as JSON: Python equality conflates values such as 1 and True.
-        json_values = {}
         if context is not None or context_data != existing.context:
-            json_values["context"] = context_data
+            encoded = _context_json(context_data)
+            # Keep equivalent legacy spellings without firing context triggers.
+            if row is None or (encoded != row["context"] and encoded != _context_json(existing.context)):
+                values["context"] = encoded
+        json_values = {}
         if provenance is not None or vector is not None or (content_changed and "embedding_space" in existing.provenance):
             provenance_data = dict(existing.provenance if provenance is None else provenance)
             source_traces = _as_list(provenance_data.pop("source_traces", existing.source_traces))
@@ -12348,6 +12351,19 @@ def _is_session_instance_scope(scope: str) -> bool:
 
 
 _json_dumps = json.JSONEncoder(ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode
+_utf8_json = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode
+
+
+def _context_json(context: dict[str, Any]) -> str:
+    # SQLite exposes composite triggers and commit prefixes as JSON text.
+    if isinstance(context, dict) and (
+        isinstance(context.get("trigger"), (dict, list, tuple))
+        or isinstance(context.get("commit"), (dict, list, tuple))
+    ):
+        return _json_dumps(context)
+    text = _utf8_json(context)
+    # Lone surrogates need JSON escapes even in UTF-8 documents.
+    return text if text.isascii() else text.encode("utf-8", "backslashreplace").decode()
 
 
 def _in_delivery_window(row: sqlite3.Row, earliest: datetime, latest: datetime) -> bool:
