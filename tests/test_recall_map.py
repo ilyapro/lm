@@ -1183,7 +1183,7 @@ def test_every_delivered_cluster_carries_an_informative_example(
 
 
 @pytest.mark.parametrize("contents", [
-    ("sqlite backup" + (' 雪  "\\\x01 tail…' * 15), "dns authority" + (' 雪  "\\\x01 tail…' * 15)),
+    tuple(topic + (' 雪  "\\\x01 tail…' * 15) for topic in ("sqlite backup", "dns authority")),
     ("short", "x" * (MIN_MEDOID_EXAMPLE_CHARS - 2) + " tail" * 20),
 ])
 def test_example_width_uses_the_serialized_shortened_text(store, monkeypatch, contents):
@@ -1222,13 +1222,18 @@ def test_example_width_uses_the_serialized_shortened_text(store, monkeypatch, co
 
 def test_unaffordable_examples_stop_at_the_informative_floor(store, monkeypatch):
     builder = RecallMapBuilder(store)
+    candidates = pool([
+        make_node(store, "x" * MEDOID_EXAMPLE_CHARS, topic="sqlite backup"),
+        make_node(store, "y" * MEDOID_EXAMPLE_CHARS, topic="dns authority"),
+    ])
     monkeypatch.setattr(recall_map, "MAX_RESPONSE_CHARS", 10_000)
-    full = builder.build(pool(_rich_gist_pool(store)), scope=SCOPE)
+    full = builder.build(candidates, scope=SCOPE)
+    assert len(full.clusters) == 2
     monkeypatch.setattr(recall_map, "MAX_RESPONSE_CHARS", 1)
-    with patch.object(recall_map, "_shorten", wraps=recall_map._shorten) as shorten:
+    with patch.object(recall_map, "_truncate", wraps=recall_map._truncate) as truncate:
         assert not builder._fit(list(full.clusters), payload_chars(full))
-    assert shorten.call_count <= len(full.clusters)
-    assert all(call.args[1] >= MIN_MEDOID_EXAMPLE_CHARS for call in shorten.call_args_list)
+    assert truncate.call_count <= len(full.clusters)
+    assert all(call.args[1] >= MIN_MEDOID_EXAMPLE_CHARS for call in truncate.call_args_list)
 
 
 def test_example_budget_reflows_from_scratch_after_cluster_drops(

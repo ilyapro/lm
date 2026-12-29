@@ -890,7 +890,10 @@ def _collapse(text: str) -> str:
 
 
 def _shorten(text: str, limit: int) -> str:
-    collapsed = _collapse(text)
+    return _truncate(_collapse(text), limit)
+
+
+def _truncate(collapsed: str, limit: int) -> str:
     if limit <= 0:
         return ""
     if len(collapsed) <= limit:
@@ -2689,7 +2692,7 @@ class RecallMapBuilder:
         while low <= high:
             # Price the narrowest informative cut first, then bisect.
             width = (low + high) // 2 if best else low
-            shortened = [_shorten(text, width) for text in examples]
+            shortened = [_truncate(text, width) for text in examples]
             if not best and any(
                 len(text) < min(floor, len(source))
                 for text, source in zip(shortened, examples, strict=True)
