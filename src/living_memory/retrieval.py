@@ -4328,13 +4328,12 @@ def _blend_candidate_score(
     )
     if candidate.vector_score >= STRONG_VECTOR_MATCH:
         base_score = max(base_score, candidate.vector_score)
-    coverage = getattr(candidate, "trigger_coverage", 0.0)
-    if node.level != "trace" and trigger_score > 0.0 and coverage > 0.0:
-        # Discovery alone earns neither the trigger floor nor the coverage bonus.
-        base_score = max(
-            base_score,
-            trigger_score * max(candidate.vector_score, weights.graph),
-        )
+    if node.level != "trace" and trigger_score > 0.0:
+        # Discovery retains the graph-weight floor. Without applicability
+        # evidence a trigger cannot lift the content's vector contribution.
+        coverage = getattr(candidate, "trigger_coverage", 0.0)
+        support = candidate.vector_score if coverage else 0.0
+        base_score = max(base_score, trigger_score * max(support, weights.graph))
         # A saved trigger that covers the whole meaningful query is direct
         # evidence of applicability. Extra query clauses rapidly reduce this
         # contribution unless content/graph evidence supports the carrier.

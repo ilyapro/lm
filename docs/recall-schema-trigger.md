@@ -35,12 +35,12 @@ or a reversal could all claim full support. Failed confirmation gives zero
 coverage. Partial query coverage still uses word overlap, so a clause of a
 longer question can contribute even when other clauses use different wording.
 
-Positive coverage enables the trigger floor based on vector similarity and
-graph weight. Schemas and procedural carriers citing source records also get
-a contribution proportional to squared coverage. At zero coverage neither
-contribution applies. A schema found only by overlap stays available behind
-scored results. Content, graph, scope, feedback and corrections retain their
-ranking roles.
+Discovery retains a floor based on graph weight. Positive coverage lets
+content similarity raise this floor. Schemas and procedural carriers citing
+source records also get a contribution proportional to squared coverage.
+When even the floor is zero, a schema found only by overlap stays available
+behind scored results. Content, graph, scope, feedback and corrections
+retain their ranking roles.
 
 ## Qualification
 
