@@ -166,7 +166,7 @@ SCHEMA_TRIGGER_BASE_SCORE = 0.95
 #: can preserve an instruction with sparse content evidence. ``name``: every node, schema or not, is
 #: ranked on the gate's own score (``score_gate.gate_score``: REFERENCE_WEIGHTS, no
 #: per-scope weights, no 1.2x correction prior), so order and gate agree; a schema's
-#: trigger counts only when the query *is* the procedure's name (same token set):
+#: trigger counts only when the query *is* the procedure's name in order:
 #: then bm25 1.0, first if it passes the gate (:meth:`MemoryRecallService._named_schemas_first`).
 #: The ordinary trigger and gate branches do not run under the valve.
 SCHEMA_TRIGGER_ENV = "LM_RECALL_SCHEMA_TRIGGER"
@@ -3079,16 +3079,16 @@ class MemoryRecallService:
         cyrillic = _embeddings.cyrillic_stem_enabled() if cached_triggers is not None else False
         scores: dict[str, float] = {}
         coverages: dict[str, float] = {}
-        query_len = len(query_tokens)
+        query_title = _trigger_title(query)
         for scope in plan.search_scopes:
             if cached_triggers is not None:
                 trigger_entries = cached_triggers.tokenized(scope, cyrillic=cyrillic)
             else:
                 trigger_entries = [
-                    (schema_id, frozenset(tokenize_fn(trigger, evidence=True)))
+                    (schema_id, trigger, frozenset(tokenize_fn(trigger, evidence=True)))
                     for schema_id, trigger in self.store.schema_triggers(scope)
                 ]
-            for schema_id, trigger_tokens in trigger_entries:
+            for schema_id, trigger, trigger_tokens in trigger_entries:
                 if not trigger_tokens or trigger_tokens.isdisjoint(query_tokens):
                     continue
                 matching = query_tokens & trigger_tokens
@@ -3099,10 +3099,11 @@ class MemoryRecallService:
                 if overlap < SCHEMA_TRIGGER_OVERLAP_THRESHOLD:
                     continue
                 scores[schema_id] = SCHEMA_TRIGGER_BASE_SCORE + 0.05 * overlap
-                # The trigger is evidence about this question only to the
-                # extent that it covers the question's meaningful terms.
-                # tokenize() removes procedural filler such as "how to".
-                coverage = len(matching) / query_len
+                # Word overlap discovers candidates. Full applicability
+                # requires the ordered title, including repeated steps.
+                coverage = len(matching) / len(query_tokens)
+                if matching == query_tokens and _trigger_title(trigger) != query_title:
+                    coverage = 0.0
                 coverages[schema_id] = max(coverages.get(schema_id, 0.0), coverage)
         if not scores:
             return
@@ -3144,8 +3145,8 @@ class MemoryRecallService:
     ) -> list[RecallResult]:
         """``name`` mode: the schemas this query names, if they earned a slot, go first in the base order.
 
-        A schema is named when the query's evidence terms equal its trigger's:
-        the whole query is its title, with complete lexical support and a
+        A schema is named when the whole query matches its normalized
+        trigger in order, giving it complete lexical support and a
         discovery score of 1.0. Only schemas already ranked can be named,
         and a named schema moves to the front only if
         :func:`score_gate.passes_gate` passes it on that score (with the gate
@@ -3153,9 +3154,9 @@ class MemoryRecallService:
         and are marked with ``trigger_score``/``"trigger"`` for the wire.
         """
 
-        query_tokens = frozenset(tokenize(query, evidence=True))
-        if not query_tokens or not ranked:
+        if not ranked or not tokenize(query, evidence=True):
             return ranked
+        query_title = _trigger_title(query)
         # Only a repeatable selection can rule out a level change since ranking.
         ranked_ids = [
             result.node.id for result in ranked
@@ -3167,7 +3168,7 @@ class MemoryRecallService:
             node_id
             for scope in plan.search_scopes
             for node_id, trigger in self.store.schema_triggers(scope, node_ids=ranked_ids)
-            if frozenset(tokenize(trigger, evidence=True)) == query_tokens
+            if _trigger_title(trigger) == query_title
         }
         if not named_ids:
             return ranked
@@ -3850,6 +3851,13 @@ def _invert_synonym_map(mapping: Mapping[str, str]) -> dict[str, tuple[str, ...]
 _SYNONYM_KEYS_BY_CANONICAL = _invert_synonym_map(_TERM_FORMS)
 _CYRILLIC_STEM_KEYS_BY_CANONICAL = _invert_synonym_map(_CYRILLIC_STEM_FORMS)
 _MEMBERS = _invert_synonym_map(_CATEGORIES)
+
+
+def _trigger_title(text: str) -> tuple[str, ...]:
+    """Keep direction words and operands that search can discard as stop words."""
+    words = _embeddings._raw_tokens(_evidence_text(text))
+    return tuple(word if word in _EVIDENCE_STOP_WORDS else _embeddings._canonical_token(word)
+                 for word in words)
 
 
 def _query_terms(text: str) -> set[str]:
