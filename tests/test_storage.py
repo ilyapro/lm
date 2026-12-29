@@ -596,6 +596,63 @@ def test_schema_v3_database_migrates_to_v4_with_transport_column(tmp_path: Path)
         assert mismatched == []
 
 
+@pytest.mark.parametrize("writer_fills_fingerprint", [True, False])
+def test_reopen_fingerprints_current_content_after_concurrent_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writer_fills_fingerprint: bool,
+) -> None:
+    db = tmp_path / "edit.sqlite3"
+    with MemoryStore(db) as writer:
+        node = writer.create_node(level="concept", content="old source")
+        with writer.transaction():
+            writer.connection.execute("UPDATE nodes SET content_fingerprint = NULL")
+
+        def edit_during_hash(content: str) -> str:
+            if content == node.content:
+                if writer_fills_fingerprint:
+                    writer.update_node(node.id, content="new source")
+                else:
+                    with writer.transaction():
+                        writer.connection.execute("UPDATE nodes SET content = 'new source'")
+            return _content_fingerprint(content)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(storage_module, "_content_fingerprint", edit_during_hash)
+            with MemoryStore(db) as reopened:
+                row = reopened.connection.execute(
+                    "SELECT content, content_fingerprint FROM nodes"
+                ).fetchone()
+                assert tuple(row) == ("new source", _content_fingerprint("new source"))
+
+    with MemoryStore(db) as consumer:
+        copy = consumer.create_node(level="concept", content="new source")
+        assert not copy.decayed
+        assert consumer.get_node(node.id).decay_reason == "duplicate_content"
+
+
+def test_reopen_rolls_back_partial_fingerprint_repair(tmp_path: Path) -> None:
+    db = tmp_path / "rollback.sqlite3"
+    with MemoryStore(db) as writer:
+        writer.append_trace("first")
+        writer.soft_delete_node(writer.append_trace("second").id)
+        with writer.transaction():
+            writer.connection.execute("UPDATE nodes SET content_fingerprint = NULL")
+            writer.connection.execute(
+                """CREATE TRIGGER fail_second BEFORE UPDATE OF content_fingerprint ON nodes
+                   WHEN EXISTS (SELECT 1 FROM nodes WHERE content_fingerprint IS NOT NULL)
+                   BEGIN SELECT RAISE(ABORT, 'second fingerprint'); END"""
+            )
+
+        with pytest.raises(sqlite3.IntegrityError, match="second fingerprint"):
+            MemoryStore(db)
+        assert writer.connection.execute("SELECT COUNT(content_fingerprint) FROM nodes").fetchone()[0] == 0
+        writer.connection.execute("DROP TRIGGER fail_second")
+
+    with MemoryStore(db) as reopened:
+        assert dict(reopened.connection.execute("SELECT content, content_fingerprint FROM nodes")) == {
+            text: _content_fingerprint(text) for text in ("first", "second")
+        }
+
+
 def test_repeated_initialize_does_not_rewrite_existing_fingerprints(
     tmp_path: Path,
 ) -> None:
@@ -604,16 +661,24 @@ def test_repeated_initialize_does_not_rewrite_existing_fingerprints(
         trace = store.append_trace(
             "stable content fixture", {"scope": "project:demo"}
         )
-        original_fp = store.connection.execute(
-            "SELECT content_fingerprint FROM nodes WHERE id = ?", (trace.id,)
-        ).fetchone()["content_fingerprint"]
+        store.connection.execute(
+            """CREATE TRIGGER reject_rewrite BEFORE UPDATE OF content_fingerprint ON nodes
+               BEGIN SELECT RAISE(ABORT, 'unexpected rewrite'); END"""
+        )
 
-    # Reopening triggers _initialize_schema again; backfill must be a no-op.
     with MemoryStore(db) as store:
         row = store.connection.execute(
             "SELECT content_fingerprint FROM nodes WHERE id = ?", (trace.id,)
         ).fetchone()
-        assert row["content_fingerprint"] == original_fp
+        assert row["content_fingerprint"] == _content_fingerprint(trace.content)
+
+        statements = []
+        store.connection.set_trace_callback(statements.append)
+        store._backfill_missing_content_fingerprints()
+        store.connection.set_trace_callback(None)
+        query, = statements
+        plan = store.connection.execute("EXPLAIN QUERY PLAN " + query)
+        assert any("idx_nodes_missing_fingerprint" in step["detail"] for step in plan)
 
 
 def _record_event_at(
