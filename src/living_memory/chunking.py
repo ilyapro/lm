@@ -387,7 +387,7 @@ def _break_indices(text: str, tokens: Sequence[TokenSpan]) -> _Breaks:
     starts = [span.start for span in tokens]
     starts[0] = 0
     limit = len(tokens)
-    paragraph: dict[int, int] = {}
+    paragraph: set[int] = set()
     sentence: set[int] = set()
     previous_paragraph = None
     for start, _end, paragraph_id in passage_spans(text):
@@ -396,11 +396,10 @@ def _break_indices(text: str, tokens: Sequence[TokenSpan]) -> _Breaks:
         index = bisect_right(tokens, start, key=lambda span: span.end)
         if 0 < index < limit:
             sentence.add(index)
-            if paragraph_id != previous_paragraph:
-                paragraph.setdefault(index, start)
+            if paragraph_id != previous_paragraph and index not in paragraph:
+                paragraph.add(index)
+                starts[index] = start
         previous_paragraph = paragraph_id
-    for index, start in paragraph.items():
-        starts[index] = start
     word = tuple(
         index
         for index in range(1, limit)
@@ -408,7 +407,7 @@ def _break_indices(text: str, tokens: Sequence[TokenSpan]) -> _Breaks:
     )
     return _Breaks(
         starts=starts,
-        paragraph=tuple(paragraph),
+        paragraph=tuple(sorted(paragraph)),
         sentence=tuple(sorted(sentence)),
         word=word,
     )

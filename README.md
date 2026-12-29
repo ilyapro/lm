@@ -483,8 +483,9 @@ Unchanged slices can reuse matching vectors. The whole-node vector can still
 be truncated for long inputs and serves as a search window only when the
 entire input fits one window.
 
-Semantic retrieval carries the winning chunk's verified source address into delivery. All conservative
-passages overlapping that address are budgeted together before optional enclosing
+Semantic retrieval carries the winning chunk's verified source address into
+delivery. All conservative passages overlapping that address are budgeted
+together before optional enclosing
 paragraphs and adjacent context. Further optional matches retain their whole
 paragraph within the source record or are omitted when that group cannot fit.
 Without a usable address, lexical source-record and passage relevance selects
