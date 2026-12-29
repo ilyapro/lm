@@ -5855,15 +5855,18 @@ class MemoryStore:
             ORDER BY result.key
         """
         with self.read_snapshot():
-            # Receipts name unique events in the same bounded stream as ranked
-            # results. Keep receipt order independent of the order events arrive.
-            receipts = [
-                row for row in self.current_map_reads(map_reads, include_query=False)
-                if _in_delivery_window(row, earliest, latest)
-            ] if map_reads else ()
-            pending = {row["event_id"] for row in receipts}
-            if not remaining and not pending:
-                return {}
+            # Several receipts can name the same event. Resolve it once, then
+            # emit hits in receipt order, independent of the event scan order.
+            receipts = ()
+            pending = None
+            if map_reads:
+                receipts = [
+                    row for row in self.current_map_reads(map_reads, include_query=False)
+                    if _in_delivery_window(row, earliest, latest)
+                ]
+                pending = {row["event_id"] for row in receipts}
+                if not remaining and not pending:
+                    return {}
 
             hits: dict[str, dict[str, Any]] = {}
             by_event: dict[int, list[dict[str, Any]]] = {}
@@ -5882,10 +5885,8 @@ class MemoryStore:
                     if remaining and current:
                         if remaining_json is None:
                             remaining_json = _json_dumps(sorted(remaining))
-                        rows = self._conn.execute(
-                            membership_sql, {"event_rowid": event["event_rowid"], "requested": remaining_json},
-                        )
-                        try:
+                        params = {"event_rowid": event["event_rowid"], "requested": remaining_json}
+                        with closing(self._conn.execute(membership_sql, params)) as rows:
                             for row in rows:
                                 result = _json_loads(row["result"], {})
                                 node_id = str(result.get("node_id") or "")
@@ -5903,8 +5904,6 @@ class MemoryStore:
                                 hits[node_id] = hit
                                 if public or (query_inputs_only and not hit.get("credited")):
                                     by_event.setdefault(event["event_rowid"], []).append(hit)
-                        finally:
-                            rows.close()
                     if not remaining and not pending:
                         break
 
