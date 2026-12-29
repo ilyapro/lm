@@ -50,6 +50,7 @@ from living_memory.embeddings import (
     distinct_evidence_tokens,
     repair_search_terms,
     tokenize,
+    trigger_title,
     trim_process_heap,
 )
 from living_memory.feedback import (
@@ -2439,10 +2440,10 @@ class MemoryRecallService:
                     if anchor_free_score > adjusted:
                         adjusted = anchor_free_score
                         effective_graph = candidate.graph_score
-            # A schema found only by word overlap can have no ranking
-            # evidence (including a zero graph weight). Keep it available
+            # A discovered recipe with no ranking support remains available
             # behind scored results, subject to the same gate.
-            if adjusted <= 0.0 and not (admissible and node.level == "schema" and candidate.trigger_score):
+            recipe = admissible and node.level == "schema" and candidate.trigger_score > 0.0
+            if adjusted <= 0.0 and not recipe:
                 continue
             if demotions:
                 adjusted *= demotions.get(node.id, 1.0)
@@ -3082,16 +3083,16 @@ class MemoryRecallService:
         cyrillic = _embeddings.cyrillic_stem_enabled() if cached_triggers is not None else False
         scores: dict[str, float] = {}
         coverages: dict[str, float] = {}
-        query_title = _trigger_title(query)
+        query_title = trigger_title(query)
         for scope in plan.search_scopes:
             if cached_triggers is not None:
                 trigger_entries = cached_triggers.tokenized(scope, cyrillic=cyrillic)
             else:
                 trigger_entries = [
-                    (schema_id, trigger, frozenset(tokenize_fn(trigger, evidence=True)))
+                    (schema_id, trigger_title(trigger), frozenset(tokenize_fn(trigger, evidence=True)))
                     for schema_id, trigger in self.store.schema_triggers(scope)
                 ]
-            for schema_id, trigger, trigger_tokens in trigger_entries:
+            for schema_id, title, trigger_tokens in trigger_entries:
                 if not trigger_tokens or trigger_tokens.isdisjoint(query_tokens):
                     continue
                 matching = query_tokens & trigger_tokens
@@ -3105,12 +3106,13 @@ class MemoryRecallService:
                 # Word overlap discovers candidates. Only shared terms in
                 # order support applicability. For equal bags compare the
                 # whole title, including operands and direction words.
-                title = _trigger_title(trigger)
                 if trigger_tokens == query_tokens:
                     aligned = title == query_title
                 else:
-                    aligned = ([word for word in title if word in matching]
-                               == [word for word in query_title if word in matching])
+                    aligned = (
+                        [word for word in title if word in matching]
+                        == [word for word in query_title if word in matching]
+                    )
                 coverage = len(matching) / len(query_tokens) if aligned else 0.0
                 coverages[schema_id] = max(coverages.get(schema_id, 0.0), coverage)
         if not scores:
@@ -3164,7 +3166,7 @@ class MemoryRecallService:
 
         if not ranked or not tokenize(query, evidence=True):
             return ranked
-        query_title = _trigger_title(query)
+        query_title = trigger_title(query)
         # Only a repeatable selection can rule out a level change since ranking.
         ranked_ids = [
             result.node.id for result in ranked
@@ -3176,7 +3178,7 @@ class MemoryRecallService:
             node_id
             for scope in plan.search_scopes
             for node_id, trigger in self.store.schema_triggers(scope, node_ids=ranked_ids)
-            if _trigger_title(trigger) == query_title
+            if trigger_title(trigger) == query_title
         }
         if not named_ids:
             return ranked
@@ -3861,13 +3863,6 @@ _CYRILLIC_STEM_KEYS_BY_CANONICAL = _invert_synonym_map(_CYRILLIC_STEM_FORMS)
 _MEMBERS = _invert_synonym_map(_CATEGORIES)
 
 
-def _trigger_title(text: str) -> tuple[str, ...]:
-    """Keep direction words and operands that search can discard as stop words."""
-    words = _embeddings._raw_tokens(_evidence_text(text))
-    return tuple(word if word in _EVIDENCE_STOP_WORDS else _embeddings._canonical_token(word)
-                 for word in words)
-
-
 def _query_terms(text: str) -> set[str]:
     """Normalized terms plus exact compound identifiers as distinct evidence.
 
@@ -4310,8 +4305,8 @@ def _blend_candidate_score(
     scorings have to be the same function of it, floor included, or the
     comparison between them proves nothing.
 
-    Returns 0.0 for a candidate no channel scored, which is the caller's cue
-    to drop it. Qualification reads lexical coverage, source activation and
+    Returns 0.0 for a candidate no channel scored.
+    Qualification reads lexical coverage, source activation and
     source restrictions; ranking uses coverage of FTS-indexed content/task,
     effective activation and feedback rewards. FTS position is not evidence
     on either scale.
@@ -4339,11 +4334,9 @@ def _blend_candidate_score(
     )
     if candidate.vector_score >= STRONG_VECTOR_MATCH:
         base_score = max(base_score, candidate.vector_score)
-    if node.level != "trace" and trigger_score > 0.0:
-        # Keep a trigger-only instruction available, but do not award every
-        # historical carrier a near-perfect score for a common label. Vector
-        # evidence about the content supplies the discovery floor; coverage
-        # of the meaningful query supplies a separate applicability claim.
+    coverage = getattr(candidate, "trigger_coverage", 0.0)
+    if node.level != "trace" and trigger_score > 0.0 and coverage > 0.0:
+        # Only ordered support earns the trigger floor or coverage bonus.
         base_score = max(
             base_score,
             trigger_score * max(candidate.vector_score, weights.graph),
@@ -4361,9 +4354,7 @@ def _blend_candidate_score(
         ):
             base_score = max(
                 base_score,
-                trigger_score
-                * getattr(candidate, "trigger_coverage", 0.0)**2
-                * (bm25_weight + vector_weight / 2),
+                trigger_score * coverage**2 * (bm25_weight + vector_weight / 2),
             )
     if base_score <= 0.0:
         return 0.0

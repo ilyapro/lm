@@ -29,8 +29,9 @@ from living_memory.embeddings import (
     EncodedVector,
     LocalEmbeddingModel,
     copy_vector,
-    distinct_evidence_tokens,
+    _EVIDENCE_STOP_WORDS,
     fts_prefix_term_allowed,
+    trigger_title,
 )
 from living_memory.models import (
     content_identity,
@@ -1594,7 +1595,7 @@ class RecallCandidateNode:
         return node_materializer_sources(self.level, self.provenance, self.source_traces)
 
     @property
-    def derivation_identity(self) -> tuple[str, str, frozenset[str]] | None:
+    def derivation_identity(self) -> _TokenizedTrigger | None:
         return node_derivation_identity(
             self.level, self.provenance, self.context, self.source_traces,
         )
@@ -1973,6 +1974,9 @@ class _RecallGraphEdgeCache:
             self._total_edges += edge_count
 
 
+_TokenizedTrigger = tuple[str, tuple[str, ...], frozenset[str]]
+
+
 class _SchemaTriggersCache:
     """Compact revision-keyed cache of live ``(node_id, trigger)`` pairs."""
 
@@ -1986,14 +1990,14 @@ class _SchemaTriggersCache:
         self.all_triggers = all_triggers
         self.by_scope = by_scope
         self._tokens_policy: bool | None = None
-        self._tokens_by_scope: dict[str | None, tuple[tuple[str, str, frozenset[str]], ...]] = {}
+        self._tokens_by_scope: dict[str | None, tuple[_TokenizedTrigger, ...]] = {}
 
     def tokenized(
         self,
         scope: str | None,
         *,
         cyrillic: bool,
-    ) -> tuple[tuple[str, str, frozenset[str]], ...]:
+    ) -> tuple[_TokenizedTrigger, ...]:
         if self._tokens_policy != cyrillic:
             self._tokens_by_scope.clear()
             self._tokens_policy = cyrillic
@@ -2003,15 +2007,15 @@ class _SchemaTriggersCache:
         pairs = self.all_triggers if scope is None else self.by_scope.get(scope, ())
         if not pairs:
             return ()
-        seen: dict[str, frozenset[str]] = {}
-        entries: list[tuple[str, str, frozenset[str]]] = []
+        seen: dict[str, tuple[tuple[str, ...], frozenset[str]]] = {}
+        entries: list[_TokenizedTrigger] = []
         for node_id, trigger in pairs:
-            tokens = seen.get(trigger)
-            if tokens is None:
-                tokens = frozenset(distinct_evidence_tokens(trigger, cyrillic=cyrillic))
-                seen[trigger] = tokens
+            if trigger not in seen:
+                title = trigger_title(trigger, cyrillic=cyrillic)
+                seen[trigger] = title, frozenset(title).difference(_EVIDENCE_STOP_WORDS)
+            title, tokens = seen[trigger]
             if tokens:
-                entries.append((node_id, trigger, tokens))
+                entries.append((node_id, title, tokens))
         result = tuple(entries)
         self._tokens_by_scope[scope] = result
         return result
