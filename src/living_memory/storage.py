@@ -6,12 +6,11 @@ from array import array
 from collections import OrderedDict, deque
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
-from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from heapq import heappush, heappushpop, heapreplace, nlargest
 from itertools import batched, chain, groupby, pairwise
 from pathlib import Path
-from threading import RLock
+from threading import RLock, local
 from typing import Any, Literal, TypeVar
 import hashlib
 import json
@@ -2207,16 +2206,21 @@ class _ActiveNodeMeta:
 _EMPTY_FROZENSET: frozenset[str] = frozenset()
 
 
-# SQLite cannot replace a function while any statement on the connection is
-# active. Bind membership only for the synchronous cursor doing the filtering.
-_read_filter: ContextVar[tuple[int, Container[Any]]] = ContextVar("read_filter", default=(0, ()))
+class _ReadFilter(local):
+    """SQLite calls back synchronously on the thread stepping the cursor."""
+
+    current: tuple[int, Container[Any]] = (0, ())
+
+
+_read_filter = _ReadFilter()
 
 
 def _configure_reader(connection: sqlite3.Connection) -> None:
+    # Capture only the identity so the SQLite function cannot retain its connection.
     key = id(connection)
 
     def admitted(value: int | str) -> bool:
-        owner, allowed = _read_filter.get()
+        owner, allowed = _read_filter.current
         return owner == key and value in allowed
 
     register_file_evidence(connection)
@@ -4666,12 +4670,15 @@ class MemoryStore:
 
     @contextmanager
     def _filtered_cursor(self, allowed: Container[Any] | None) -> Iterator[sqlite3.Cursor]:
-        token = _read_filter.set((id(self._conn), allowed if allowed is not None else ()))
-        try:
-            with closing(self._conn.cursor()) as cursor:
+        # Replacing a SQLite function would invalidate prepared statements and
+        # fails while any other cursor is active. Scope only its inputs instead.
+        with closing(self._conn.cursor()) as cursor:
+            previous = _read_filter.current
+            _read_filter.current = (id(cursor.connection), allowed if allowed is not None else ())
+            try:
                 yield cursor
-        finally:
-            _read_filter.reset(token)
+            finally:
+                _read_filter.current = previous
 
     def _list_recall_connections_bulk(
         self,
