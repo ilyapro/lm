@@ -1183,7 +1183,7 @@ def test_every_delivered_cluster_carries_an_informative_example(
 
 
 @pytest.mark.parametrize("contents", [
-    tuple(topic + (' 雪  "\\\x01 tail…' * 15) for topic in ("sqlite backup", "dns authority")),
+    tuple(prefix + (' 雪  "\\\x01 tail…' * 15) for prefix in ("one", "two")),
     ("short", "x" * (MIN_MEDOID_EXAMPLE_CHARS - 2) + " tail" * 20),
 ])
 def test_example_width_uses_the_serialized_shortened_text(store, monkeypatch, contents):
@@ -1194,13 +1194,15 @@ def test_example_width_uses_the_serialized_shortened_text(store, monkeypatch, co
     monkeypatch.setattr(recall_map, "MAX_RESPONSE_CHARS", 10_000)
     builder = RecallMapBuilder(store)
     with patch.object(recall_map, "_payload_size", wraps=_payload_size) as measure:
-        full = builder.build(candidates, scope=SCOPE).to_dict()
+        built = builder.build(candidates, scope=SCOPE)
     measure.assert_called_once()
+    full = built.to_dict()
     assert len(full["clusters"]) == 2
     examples = [cluster["medoid"]["example"] for cluster in full["clusters"]]
 
     # Enumerate feasible wire forms independently of the fitter's search.
     forms = {}
+    feasible_widths = []
     for width in range(MIN_MEDOID_EXAMPLE_CHARS, MEDOID_EXAMPLE_CHARS + 1):
         payload = {**full, "clusters": []}
         for row, text in zip(full["clusters"], examples, strict=True):
@@ -1210,30 +1212,21 @@ def test_example_width_uses_the_serialized_shortened_text(store, monkeypatch, co
                for row, text in zip(payload["clusters"], examples, strict=True)):
             size = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
             forms[size] = payload
+            feasible_widths.append(width)
 
     monkeypatch.setattr(recall_map, "MAX_RESPONSE_CHARS", min(forms) - 1)
+    with patch.object(recall_map, "_truncate", wraps=recall_map._truncate) as truncate:
+        assert not builder._fit(list(built.clusters), payload_chars(built))
+    assert all(
+        MIN_MEDOID_EXAMPLE_CHARS <= call.args[1] <= min(feasible_widths)
+        for call in truncate.call_args_list
+    )
     assert not builder.build(candidates, scope=SCOPE).clusters
 
     for budget in range(min(forms), max(forms) + 1):
         monkeypatch.setattr(recall_map, "MAX_RESPONSE_CHARS", budget)
         expected = forms[max(size for size in forms if size <= budget)]
         assert builder.build(candidates, scope=SCOPE).to_dict() == expected
-
-
-def test_unaffordable_examples_stop_at_the_informative_floor(store, monkeypatch):
-    builder = RecallMapBuilder(store)
-    candidates = pool([
-        make_node(store, "x" * MEDOID_EXAMPLE_CHARS, topic="sqlite backup"),
-        make_node(store, "y" * MEDOID_EXAMPLE_CHARS, topic="dns authority"),
-    ])
-    monkeypatch.setattr(recall_map, "MAX_RESPONSE_CHARS", 10_000)
-    full = builder.build(candidates, scope=SCOPE)
-    assert len(full.clusters) == 2
-    monkeypatch.setattr(recall_map, "MAX_RESPONSE_CHARS", 1)
-    with patch.object(recall_map, "_truncate", wraps=recall_map._truncate) as truncate:
-        assert not builder._fit(list(full.clusters), payload_chars(full))
-    assert truncate.call_count <= len(full.clusters)
-    assert all(call.args[1] >= MIN_MEDOID_EXAMPLE_CHARS for call in truncate.call_args_list)
 
 
 def test_example_budget_reflows_from_scratch_after_cluster_drops(
