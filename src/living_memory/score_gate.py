@@ -156,7 +156,7 @@ def gate_score(
     score = blend(graph)
     # The graph weight floor takes weight from direct matches. A weak
     # relation must not invalidate sufficient evidence in the source itself.
-    if graph > 0.0:
+    if graph > 0.0 and getattr(result, "source_root", False):
         score = max(score, blend(0.0))
     return score * _demotion(result, demotions)
 
