@@ -76,6 +76,53 @@ def test_reader_preserves_bulk_order_ties_self_edges_and_batch_boundaries(tmp_pa
         assert store.list_recall_connections([], limit=limit) == {}
 
 
+@pytest.mark.parametrize("indexed", [True, False])
+def test_bulk_projection_preserves_cross_batch_source_edges(tmp_path, monkeypatch, indexed):
+    with MemoryStore(tmp_path / "graph.sqlite3") as store:
+        with store.transaction():
+            for name in ("a", "z", "other"):
+                node(store, name)
+            node(store, "hidden", scope="project:other")
+            store.create_connection("hidden", "a", "requires")
+            store.create_connection("other", "a", "related", metadata={"basis": "co_access"})
+            shared = store.create_connection("a", "z", "related", weight=0.9, metadata={"basis": "cluster"})
+            loop = store.create_connection("z", "z", "requires")
+            if not indexed:
+                store.connection.execute("DROP INDEX idx_connections_source_weight")
+                store.connection.execute("DROP INDEX idx_connections_target_weight")
+
+        ids = ["a", *[f"missing{i}" for i in range(399)], "z"]
+        plan = resolve_scope(scope="project:graph")
+        monkeypatch.setattr(storage, "_ACTIVE_NODE_META_MIN_NODES", 0)
+
+        def authorize(action, table, column, *_):
+            if action == sqlite3.SQLITE_READ and table == "connections" and column == "updated_at":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        store.connection.set_authorizer(authorize)
+        try:
+            edges = store._list_recall_graph_edges(ids, limit=3, plan=plan, source_only=True)
+        finally:
+            store.connection.set_authorizer(None)
+        assert [edge[3] for edge in edges["z"]] == [0.2, 1.0]
+        assert edges["a"] == [edges["z"][0]]
+        assert edges["a"][0] is edges["z"][0]
+
+        full = store.list_recall_connections(ids, limit=3, plan=plan, source_only=True)
+        assert [edge.id for edge in full["z"]] == [shared.id, loop.id]
+        assert full["a"][0] is full["z"][0]
+        decoded = []
+
+        def decode(row):
+            decoded.append((row["weight"], row["checked_weight"], row["updated_at"]))
+            return storage._DEFAULT_CONNECTION_FROM_ROW(row)
+
+        monkeypatch.setattr(storage, "_connection_from_row", decode)
+        assert store.list_recall_connections(ids, limit=3, plan=plan, source_only=True) == full
+        assert decoded == [(0.9, 0.2, shared.updated_at), (1.0, 1.0, loop.updated_at)]
+
+
 def test_read_work_stays_bounded_as_hub_grows(tmp_path):
     with MemoryStore(tmp_path / "hub.sqlite3") as store, store.transaction():
         node(store, "hub")
