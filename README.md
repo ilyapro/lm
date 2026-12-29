@@ -500,8 +500,8 @@ the anchor. Delivery counts distinct literal words and whole compound
 identifiers, then prefers adjacent query pairs. Retrieval's normalized terms
 help resolve remaining ties when literal words are missing. Equal scores keep
 source order. Optional context cannot displace the anchor, and the vector
-window itself is never presented as an
-independent claim. Delivery does not embed or search again.
+window itself is never presented as an independent claim. Delivery does not
+embed or search again.
 
 `[Context omitted]` marks selection that leaves out source passages. If the anchor
 itself exceeds the budget, delivery provides its source prefix with `…` and

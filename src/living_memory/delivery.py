@@ -618,6 +618,7 @@ def _relevant_excerpt(
             return [0]
 
         matcher = _LexicalMatcher(_lexical_terms(query or ""))
+        identifiers = frozenset(matcher._identifier_terms)
         query_words = surface_words(query or "")
         words = set(query_words) - _EVIDENCE_STOP_WORDS
         pairs = set(pairwise(query_words))
@@ -625,8 +626,13 @@ def _relevant_excerpt(
         def score(text: str) -> tuple[int, int, int]:
             terms = surface_words(text)
             literal = len(words.intersection(terms))
-            matched = matcher.matched_terms(text)
-            compounds = len(matched.intersection(matcher._identifier_terms))
+            # For short passages, intersect once instead of scanning the
+            # passage for every term of a potentially much longer query.
+            if matcher.term_count > len(terms):
+                matched = matcher.query_terms.intersection(_lexical_terms(text))
+            else:
+                matched = matcher.matched_terms(text)
+            compounds = len(matched & identifiers)
             # Synonyms and stems can locate a passage, but cannot distinguish
             # e.g. postgres from mysql. Prefer the actual words and their order.
             return (

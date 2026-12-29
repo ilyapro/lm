@@ -883,6 +883,7 @@ def test_distinct_query_pairs_break_word_ties_in_source_order(evidence) -> None:
 @pytest.mark.parametrize("query,other,winner", [
     ("cache/v2.conf", "old/cache/v2.conf", "CACHE/v2.conf"),
     ("deploy-42", "deploy-42.example", "deploy-42"),
+    ("deploy-42 with many additional unrelated query words", "deploy 42", "deploy-42"),
     ("поле_ё-７", "поле ё ７", "ПОЛЕ_Ё-７"),
     ("straße_id", "straße id", "STRASSE_ID"),
     ("id 42", "id 43", "ID 42"),
@@ -911,6 +912,16 @@ def test_no_extra_credit_for_partial_matches(query, other):
     content = first + "\n\n" + other + " constraint passage"
     expected = first + "\n[Context omitted]"
     assert delivery._relevant_excerpt(content, len(expected), query) == expected
+
+
+def test_compound_evidence_selects_the_source_before_its_passage():
+    content = format_evidence("sample", [
+        ("other", "Model ID example. " + "Background notes. " * 20),
+        ("source", "Model_ID setting. Never overwrite this field."),
+    ])
+    expected = ("Evidence: sample (case records, not steps)\n"
+                "- source: Model_ID setting. Never overwrite this field.\n[Context omitted]")
+    assert delivery._relevant_excerpt(content, len(expected), "model_id") == expected
 
 
 def test_scored_paragraph_fits_after_picking_bridge() -> None:
