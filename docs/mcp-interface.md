@@ -551,7 +551,8 @@ compacted on the wire:
   to 6 decimals, so score consumers keep a predictable schema.
 
 Every removal is wire-only: `memory_lookup(node_id=...)` returns full content
-and validity. `memory_lookup(..., view="full")` restores diagnostic metadata. Non-full content deliveries in either view carry a `content_ref` with the
+and validity. `memory_lookup(..., view="full")` restores diagnostic metadata.
+Non-full content deliveries in either view carry a `content_ref` with the
 `node_id` to pass to that lookup (plus `full_content_chars`, and
 `duplicate_of` on twin stubs; diagnostic results with
 `LM_DELIVERY_SPARSE=0` also include the literal `fetch` call string):
