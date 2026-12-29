@@ -221,7 +221,7 @@ def test_the_builders_output_preserves_navigation_and_records_diagnostics(
                 "count": 99,
                 "medoid": {"node_id": "01SENTINEL", "example": "verbatim"},
                 "ask_hint": "ask exactly this",
-                "plan_item": "on touching X - recall 'X' (99)",
+                "plan_item": "custom reminder",
             }
         ],
         "pool": 1234,

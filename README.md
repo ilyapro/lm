@@ -53,8 +53,10 @@ returned scope and text against the source when applying numeric credit and
 again when writing query edges. A caller's scope mismatch alone does not
 invalidate a read. Replaying a recorded attestation returns its saved verdict.
 
-To mark knowledge read from a recall map, pass the medoid's `node_id` and
-the originating response's `recall_event_id` as `map_event_id` to
+A recall map's `plan_item` reminds you to read the representative when its
+topic becomes relevant. The `ask_hint` may be shortened and is for exploring
+the topic. To read the example in full, pass `medoid.node_id` as `node_id`
+and the originating response's `recall_event_id` as `map_event_id` to
 `memory_lookup` on the same transport. Pass the returned entry's
 `feedback_ref` in `used` or `irrelevant`. The reference identifies the
 selected query even when two maps show the same node. It requires the same

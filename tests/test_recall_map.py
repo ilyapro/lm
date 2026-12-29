@@ -2135,7 +2135,7 @@ def test_the_journal_changes_nothing_for_the_consumers_that_read_the_payload() -
                 "count": 4,
                 "medoid": {"node_id": "01MEDOID", "example": "the note"},
                 "ask_hint": "sealed holdout",
-                "plan_item": "on touching sealed holdout drill - recall 'sealed holdout' (4)",
+                "plan_item": "if sealed holdout drill, lookup medoid+map_event_id",
             }
         ],
         "pool": 40,

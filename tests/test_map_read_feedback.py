@@ -61,7 +61,8 @@ def test_shared_medoid_reopens_only_the_read_work(runtime, source):
             node_id = member(shown["A"])
             assert node_id == member(shown["B"])
 
-            event = shown["B" if source == "B" else "A"]["recall_event_id"]
+            origin = shown["B" if source == "B" else "A"]
+            event = origin["recall_event_id"]
             if source == "ordinary":
                 event = None
             elif source == "unknown":
@@ -72,7 +73,7 @@ def test_shared_medoid_reopens_only_the_read_work(runtime, source):
             read = await call(client, "memory_lookup", node_id=node_id, map_event_id=event)
             entry, = read["results"]
             assert entry["id"] == node_id
-            example = shown["B" if source == "B" else "A"]["recall_map"]["clusters"][0]["medoid"]["example"]
+            example = origin["recall_map"]["clusters"][0]["medoid"]["example"]
             assert entry["content"] == store.get_node(node_id).content
             assert entry["content"].startswith(example.removesuffix("…"))
             assert ("feedback_ref" in entry) == (source in ("A", "B"))
