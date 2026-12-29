@@ -193,12 +193,13 @@ def test_lookup_reads_jsonb_members_without_reencoding(runtime):
     with store.transaction():
         store.connection.execute(
             "UPDATE nodes SET context = jsonb(?), provenance = jsonb(?) WHERE id = ?",
-            ("{task: false}", '{"supersedes":[true, null]}', node.id),
+            ("{task: false}", '{"supersedes":[true, null],"digest_version":false}', node.id),
         )
     store.connection.create_function("jsonb", 1, None)
     fields = store.get_node_knowledge([node.id], context_key="task")[node.id]
     assert fields["context"]["task"] is False
-    assert fields["provenance"] == {"supersedes": [True, None], "corrections": []}
+    assert fields["provenance"] == {"supersedes": [True, None], "digest_version": False, "corrections": []}
+    assert fields["provenance"]["digest_version"] is False
 
 
 def test_lookup_supersedes_matches_full_provenance(runtime):
@@ -264,6 +265,32 @@ def test_knowledge_projects_only_stored_validity(runtime, monkeypatch):
     for recall in (False, True):
         fields = store.get_node_knowledge([node.id], for_recall=recall)[node.id]
         assert fields["provenance"] == expected
+
+
+def test_knowledge_members_match_full_reader(runtime):
+    mcp, _ = runtime
+    store = mcp.memory_store
+    node = store.create_node(level="concept", content="Stored version",
+                             provenance={"corrections": [{"reason": "stored"}]})
+    for raw in [
+        r'{"digest_version\u0000tail":"alias"}',
+        r'{"digest_version":"first","dig\u0065st_version":null,"supersedes":false}',
+        r'{"digest_version\u0000tail":"alias","digest_version":"a\u0000b"}',
+        r'{"digest_version":true,"digest_version\u0000tail":0}',
+        r'{"digest_version":false,"supersedes":1,"supersedes":null}',
+        r'{"dig\u0065st_version":{"value":[true,false,null,1.25]}}',
+        r'{"digest_version":123456789012345678901234567890}',
+        b'{"digest_version":["first"],"digest_version":[true,null]}',
+        '{"digest_version":[NaN,Infinity,-Infinity]}',
+        b'{"digest_version":"legacy"}',
+        '{"digest_version":"legacy"}'.encode("utf-16"),
+    ]:
+        with store.transaction():
+            store.connection.execute("UPDATE nodes SET provenance = ? WHERE id = ?", (raw, node.id))
+        expected = knowledge_node(store.get_node(node.id))["provenance"]
+        for recall in (False, True):
+            actual = store.get_node_knowledge([node.id], for_recall=recall)[node.id]["provenance"]
+            assert json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
 
 
 def test_recall_provenance_matches_full_reader(runtime):
@@ -432,5 +459,43 @@ def test_full_output_reads_keep_raw_vector_provenance_without_decoding(runtime, 
             assert await check(False) == vector
             assert store.drop_node_embedding_column()
             assert await check(False) is None
+
+    asyncio.run(scenario())
+
+
+def test_native_version_parity_and_failed_recall_preserves_credit(runtime, monkeypatch):
+    mcp, _ = runtime
+    store = mcp.memory_store
+    monkeypatch.setenv("LM_EXPLICIT_FEEDBACK_POLICY", "credit")
+    monkeypatch.setenv("LM_DELIVERY_SESSION_DEDUP", "0")
+    node = store.create_node(level="concept", content="Cobalt lamp pier gate signal.")
+    args = {"query": node.content, "depth": 0, "ambient_context": {"session_id": "pier"}}
+
+    def write(raw):
+        with store.transaction():
+            store.connection.execute("UPDATE nodes SET provenance=? WHERE id=?", (raw, node.id))
+
+    async def scenario():
+        async with Client(mcp) as client:
+            for raw in [
+                r'{"digest_version\u0000tail":"alias"}',
+                r'{"digest_version":"old","dig\u0065st_version":null}',
+                b'{"digest_version":[true,1,null]}',
+            ]:
+                write(raw)
+                full = knowledge_node(store.get_node(node.id))
+                brief = (await client.call_tool("memory_lookup", {"node_id": node.id})).data
+                recall = (await client.call_tool("memory_recall", args)).data
+                assert brief["results"] == [full | {"superseded": False, "superseded_by": []}]
+                assert recall["results"][0]["provenance"] == full["provenance"]
+            marked = args | {"used": [node.id]}
+            for raw in ("[]", '{"digest_version":"ok"}\x00bad', b'{"unused":'):
+                write(raw)
+                before = list(store.connection.iterdump())
+                with pytest.raises(ToolError):
+                    await client.call_tool("memory_recall", marked)
+                assert list(store.connection.iterdump()) == before
+            write("{}")
+            assert (await client.call_tool("memory_recall", marked)).data["feedback_marks"]["accepted"] == 1
 
     asyncio.run(scenario())

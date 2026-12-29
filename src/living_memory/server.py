@@ -1980,7 +1980,8 @@ def _register_tools(
                     return {"count": 0, "results": []}
                 source, offset = match
                 # Stored correction bodies can come from outside the read scope.
-                entry = knowledge_node(source, history=False) | read_validity(store, [source.id], plan)[source.id]
+                key = source["id"]
+                entry = knowledge_node(source, history=False) | read_validity(store, [key], plan)[key]
                 return {"count": 1, "results": [entry], "source_start": offset}
 
         identity = _with_transport_identity(None) or {}

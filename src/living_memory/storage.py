@@ -1631,10 +1631,10 @@ def _needs_python_json(text: str) -> bool:
     """Receiving SQLite TEXT checks UTF-8 even in unselected members.
 
     SQLite can stop at a raw NUL and accepts integers beyond Python's
-    digit limit. Let json.loads decide on any possible oversized number.
+    digit limit. Let json.loads decide on possible overflows and deep trees.
     """
     limit = sys.get_int_max_str_digits()
-    return "\x00" in text or (
+    return "\x00" in text or text.count("[") + text.count("{") >= sys.getrecursionlimit() // 2 or (
         0 < limit < len(text)
         and "0" * (limit + 1) in text.translate(str.maketrans("0123456789", "0000000000"))
     )
@@ -1658,6 +1658,74 @@ def _json_each_after_parse_sql(column: str, *, text_only: bool) -> str:
         if not text_only:
             source = f"CASE WHEN typeof({column}) = 'text' THEN {source} ELSE {column} END"
     return f"json_each({source})"
+
+
+def _python_json_fallback_sql(column: str) -> str:
+    """Keep ordinary printable ASCII JSON out of Python, including validation.
+
+    A JSON path grows by at least two characters per level. SQLite reports
+    integers outside its signed range as real atoms, even within Python's limit.
+    """
+    depth = sys.getrecursionlimit()
+    minimum = min(depth, sys.get_int_max_str_digits() or depth)
+    return (
+        f" WHEN (instr({column}, char(0)) OR {column} GLOB '*[^ -~]*'"
+        f" OR length(CAST({column} AS BLOB)) >= {minimum} AND EXISTS ("
+        f"SELECT 1 FROM json_tree({column}) WHERE type = 'integer' AND typeof(atom) != 'integer'"
+        f" OR type IN ('object','array') AND length(fullkey) >= {depth}))"
+        f" AND _lm_needs_python_json({column}) THEN {column}"
+    )
+
+
+def _knowledge_fields_sql(
+    column: str, keys: tuple[str, ...], params: list[Any], *, strict: bool,
+) -> str:
+    """Return one raw JSON value per key and a shared ambiguity fallback."""
+    # Full readers require Python JSON. Exact lookup also accepts SQLite
+    # JSONB, but legacy bytes can be Python input in a different encoding.
+    project = f"typeof({column}) = 'text'"
+    raw = column
+    if strict:
+        project += f" AND json_valid({column})"
+        fallback = f" WHEN json_type({column}) != 'object' THEN {column}" + _python_json_fallback_sql(column)
+    else:
+        # Nonstandard numbers such as NaN must not be normalized to null.
+        fallback = (
+            f" WHEN typeof({column}) = 'text' AND NOT json_valid({column})"
+            f" AND instr({column}, 'NaN') THEN {column}"
+        )
+        if sqlite3.sqlite_version_info >= (3, 45):
+            project += f" OR json_valid({column}, 8)"
+            raw = f"CASE WHEN typeof({column}) = 'blob' THEN json({column}) ELSE {column} END"
+
+    source = f"CASE WHEN {project} THEN {column} END"
+    values = ", ".join(f"({source}) -> ? AS {column}_{i}" for i in range(len(keys)))
+    params.extend(None if "\x00" in key else _json_member_path(key) for key in keys)
+    # Paths take the first match and can alias a key at NUL. Count
+    # requested decoded names together before trusting any of the paths.
+    members = _json_each_after_parse_sql(column, text_only=strict)
+    names = ", ".join("?" for _ in keys)
+    params.extend(keys)
+    return (
+        f"{values}, CASE WHEN {column} = '{{}}' THEN NULL"
+        f" WHEN NOT ({project}) THEN {column}{fallback}"
+        " WHEN (SELECT count(*) > count(DISTINCT CASE WHEN instr(key, char(0)) = 0 THEN key END)"
+        f" FROM {members} WHERE key IN ({names}) OR instr(key, char(0)))"
+        f" THEN {raw} END AS raw_{column}"
+    )
+
+
+def _knowledge_fields(row: sqlite3.Row, column: str, keys: tuple[str, ...]) -> dict[str, Any]:
+    raw = row[f"raw_{column}"]
+    if raw is not None:
+        obj = _json_loads(raw, {})
+        if not isinstance(obj, dict):
+            raise TypeError(f"{column} must be a JSON object")
+        return {key: obj[key] for key in keys if key in obj}
+    return {
+        key: _json_loads(value, None) for i, key in enumerate(keys)
+        if (value := row[f"{column}_{i}"]) is not None
+    }
 
 
 def _json_object_projection_sql(
@@ -3401,7 +3469,7 @@ class MemoryStore:
 
     def get_node_knowledge(
         self, node_ids: Iterable[str], *, context_key: str | None = None,
-        for_recall: bool = False,
+        for_recall: bool = False, history: bool = True,
     ) -> dict[str, dict[str, Any]]:
         """Read exact content and stored validity without materializing Nodes.
 
@@ -3410,78 +3478,69 @@ class MemoryStore:
         shaping remain the readers' shared work. Recall already has content
         and identity from the same snapshot. Its selected records must still
         reject malformed sources and vectors before recording consumption.
+        History-free passage reads validate the whole source but need only
+        its digest version, even at levels where delivery hides that field.
         """
-        fields = {"provenance": "supersedes"}
-        if for_recall:
-            vector = "embedding" if self._node_embedding_column_present() else "NULL"
-            columns = (
-                " CASE WHEN NOT json_valid(source_traces) THEN source_traces END AS invalid_sources,"
-                f" CASE WHEN NOT json_valid({vector}) THEN {vector} END AS invalid_vector"
-            )
-        else:
-            columns = "level, content, scope, decayed"
+        fields = {"provenance": ("supersedes", "digest_version") if history else ("digest_version",)}
+        columns = ["id", "decay_reason"]
+        if history:
+            columns.append("corrections")
+        if not for_recall:
+            columns.extend(("level", "content", "scope", "decayed"))
+
+        strict = for_recall or not history
+        checks = []
+        if strict:
+            checks.append("source_traces")
+            if self._node_embedding_column_present():
+                checks.append("embedding")
+        if not history:
+            # Preserve SQLite TEXT decoding and the full reader's numeric conversions.
+            checks.extend(("corrections", "context"))
+            columns.extend((
+                "agent", "task", "timestamp", "last_accessed", "temporal_hint",
+                "created_at", "updated_at", "content_fingerprint",
+                "access_count", "usefulness_score", "confidence", "unique_agents",
+            ))
+        for column in checks:
+            check = f"CASE WHEN NOT json_valid({column}) THEN {column}"
+            if not history:
+                check += f" WHEN typeof({column}) != 'text' THEN {column}" + _python_json_fallback_sql(column)
+            columns.append(f"{check} END AS check_{column}")
         if context_key is not None:
-            fields["context"] = context_key
+            fields["context"] = (context_key,)
 
         params = []
-        for column, key in fields.items():
-            source = column
-            fallback = ""
-            recall_provenance = for_recall and column == "provenance"
-            if recall_provenance:
-                # Recall requires a Python-readable object before recording access.
-                # Keep JSON5, malformed text and legacy bytes out of SQLite paths.
-                valid = "typeof(provenance) = 'text' AND json_valid(provenance)"
-                source = f"CASE WHEN {valid} THEN provenance END"
-                fallback = (
-                    f" WHEN NOT ({valid}) THEN provenance"
-                    " WHEN json_type(provenance) != 'object' OR _lm_needs_python_json(provenance) THEN provenance"
-                )
-            if column == "provenance":
-                columns += f", ({source}) ->> '$.digest_version' AS digest_version"
-            # SQLite paths take the first match and can alias a key at NUL.
-            # Check decoded names together and let json.loads resolve ambiguity.
-            members = _json_each_after_parse_sql(column, text_only=recall_provenance)
-            params.extend((None if "\x00" in key else _json_member_path(key), key))
-            columns += (
-                f", ({source}) -> ? AS {column}_value"
-                f", CASE WHEN {column} = '{{}}' THEN NULL{fallback}"
-                " WHEN (SELECT count(*) FILTER (WHERE key = ?) > 1"
-                f" OR max(instr(key, char(0))) FROM {members})"
-                f" THEN {column} END AS raw_{column}"
-            )
+        for column, keys in fields.items():
+            columns.append(_knowledge_fields_sql(
+                column, keys, params, strict=strict and column == "provenance",
+            ))
         nodes: dict[str, dict[str, Any]] = {}
         for chunk in _node_read_batches(node_ids):
             placeholders = ",".join("?" for _ in chunk)
             rows = self._conn.execute(
-                f"SELECT id, decay_reason, corrections, {columns}"
+                f"SELECT {', '.join(columns)}"
                 f" FROM nodes WHERE id IN ({placeholders}) ORDER BY id",
                 (*params, *chunk),
             ).fetchall()
             for row in rows:
                 node: dict[str, Any] = {"id": str(row["id"]), "decay_reason": row["decay_reason"]}
-                if for_recall:
-                    if row["invalid_sources"] is not None:
-                        _json_loads(row["invalid_sources"], [])
-                    if row["invalid_vector"] is not None:
-                        _json_loads(row["invalid_vector"], None)
-                else:
+                for column in checks:
+                    if (value := row[f"check_{column}"]) is not None:
+                        _json_loads(value, None)
+                if not history:
+                    int(row["access_count"])
+                    float(row["usefulness_score"])
+                    float(row["confidence"])
+                    int(row["unique_agents"])
+                if not for_recall:
                     node.update(level=row["level"], content=str(row["content"]),
                                 scope=str(row["scope"]), decayed=bool(row["decayed"]))
-                for column, key in fields.items():
-                    raw = row[f"raw_{column}"]
-                    if raw is not None:
-                        obj = _json_loads(raw, {})
-                        if isinstance(obj, dict):
-                            obj = {key: obj[key]} if key in obj else {}
-                        node[column] = obj
-                    else:
-                        value = row[f"{column}_value"]
-                        node[column] = {key: _json_loads(value, None)} if value is not None else {}
-                if row["digest_version"] is not None:
-                    node["provenance"]["digest_version"] = row["digest_version"]
-                corrections = row["corrections"]
-                node["provenance"]["corrections"] = [] if corrections == "[]" else _json_loads(corrections, [])
+                for column, keys in fields.items():
+                    node[column] = _knowledge_fields(row, column, keys)
+                if history:
+                    corrections = row["corrections"]
+                    node["provenance"]["corrections"] = [] if corrections == "[]" else _json_loads(corrections, [])
                 nodes[node["id"]] = node
         return nodes
 
