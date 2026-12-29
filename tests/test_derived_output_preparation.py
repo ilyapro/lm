@@ -749,11 +749,12 @@ def test_procedural_update_reuses_only_exact_current_windows(store, monkeypatch,
     check_windows(store, owner, encoder)
     old = {w.text for w in chunk_text(owner.content)}
     if change != "append":
-        store.connection.execute("UPDATE node_chunk_embeddings SET " + {
-            "foreign": "encoder_id='different:3'",
-            "unaddressed": "char_start=NULL, char_end=NULL",
-            "stale": "content_fingerprint='old'",
-        }[change] + " WHERE node_id=?", (owner.id,))
+        with store.transaction():
+            store.connection.execute("UPDATE node_chunk_embeddings SET " + {
+                "foreign": "encoder_id='different:3'",
+                "unaddressed": "char_start=NULL, char_end=NULL",
+                "stale": "content_fingerprint='old'",
+            }[change] + " WHERE node_id=?", (owner.id,))
     members.append(store.append_trace("Inspect the new hydraulic cable.", members[0].context))
     _, encoded = output_work(store, monkeypatch, guard)
     (current, created), = procedures(store, members, guard)
