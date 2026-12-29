@@ -93,11 +93,13 @@ historical feedback. `QueryRelevance` uses the fixed `REFERENCE_WEIGHTS`
 (lexical 0.4, vector 0.4, graph 0.2) and current query/source evidence:
 
 ```
+blend(graph) = _blend_candidate_score(lexical_score, vector, graph, trigger,
+                                      REFERENCE_WEIGHTS, plan, causal_mode,
+                                      superseded=result.superseded, superseding=False,
+                                      qualification=True)
 gate_score(result, demotions, *, plan=None, causal_mode=False)
-  = _blend_candidate_score(lexical_score, vector, source_graph_score, trigger,
-                           REFERENCE_WEIGHTS, plan, causal_mode,
-                           superseded=result.superseded, superseding=False,
-                           qualification=True)
+  = (max(blend(0), blend(source_graph_score)) if source_root
+     else blend(source_graph_score))
     * demotions.get(node_id, 1.0)
 ```
 
@@ -160,12 +162,25 @@ and its per-node adjacency limit. Historical edges therefore cannot spend source
 slots or displace a genuine source relation merely by gaining weight. The same
 walker computes source paths with independent best-path state when source roots
 or relation contributions differ from discovery. Only identical roots and
-pure-source walks reuse ordinary activation. Ranking keeps its own traversal,
-bounded neighbors, anchors and order.
+pure-source walks share traversal. Ranking keeps its own graph scores,
+paths, anchors and order.
+
+A source root has two independent claims. Its own match seeds propagation,
+but only an incoming path from another root supplies relation evidence.
+The strongest such path in the bounded walk counts even if it ties or falls
+below the seed. Only a strictly stronger activation can extend the walk
+again. Paths cannot revisit a node they already contain.
+
+The graph weight floor shifts weight away from direct matches. A source
+root therefore keeps the better of its direct and graph-supported blends,
+with the same restrictions on both. Other candidates use the ordinary
+source blend. Seed limits, depth and adjacency bounds still determine
+which roots and paths are available.
 
 **Offline use:** `gate_score`, `trigger_gate_score` and `passes_gate` accept a
 `RecallResult` and recall demotions without a store. Supply the scope plan for
-its boost; without one it is 1.0. Missing `lexical_score` or `source_graph_score`
+its boost; without one it is 1.0. Missing `source_root` means no independent seed claim. Missing
+`lexical_score` or `source_graph_score`
 means zero contribution from that source channel; discovery scores cannot
 substitute for either. These transient fields are not added to the wire or
 recall-event history. Diagnostic
