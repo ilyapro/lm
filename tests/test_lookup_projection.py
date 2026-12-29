@@ -316,7 +316,7 @@ def test_strict_reads_check_unselected_integers_and_nesting(runtime):
     mcp, _ = runtime
     store = mcp.memory_store
     node = store.create_node(level="trace", content="Stored history")
-    cases = ["[" * depth + "]" * depth for depth in (600, 2000)]
+    cases = ["[" * depth + "]" * depth for depth in (600, 2000, 10000)]
     if limit := sys.get_int_max_str_digits():
         cases.extend(["9" * limit, "9" * (limit + 1), "1" + "0" * limit + ".0"])
     for value in cases:
