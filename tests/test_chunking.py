@@ -122,6 +122,11 @@ def test_text_without_tokens_yields_no_chunks(
     assert chunk_text(text, tokenizer=heuristic) == []
 
 
+def test_blank_source_needs_no_tokenizer(monkeypatch):
+    monkeypatch.setattr("living_memory.chunking.get_tokenizer", lambda: pytest.fail("tokenizer requested"))
+    assert chunk_text("\xa0\u2003\u3000\x1c") == []
+
+
 def test_cut_prefers_a_paragraph_break(heuristic: HeuristicTokenizer) -> None:
     first = "Alpha paragraph keeps talking about retrieval channels and weights here."
     second = "Beta paragraph starts a different topic about storage layout entirely."

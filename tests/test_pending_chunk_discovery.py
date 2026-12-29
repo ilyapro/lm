@@ -2,10 +2,11 @@
 
 from contextlib import closing
 import sqlite3
+import sys
 
 import pytest
 
-from living_memory.chunking import TextChunk
+from living_memory.chunking import HeuristicTokenizer, TextChunk, chunk_text
 from living_memory.storage import MemoryStore
 
 
@@ -88,6 +89,24 @@ def test_pending_filters_order_limit_and_covered_reads(tmp_path, scope, level, p
         assert any("USING COVERING INDEX idx_nodes_active_" in step for step in plan)
         assert any("USING COVERING INDEX idx_chunk_source" in step for step in plan)
         assert not any("SCAN c" in step for step in plan)
+
+
+def test_only_python_whitespace_is_skipped_before_limit(tmp_path):
+    spaces = "".join(filter(str.isspace, map(chr, range(sys.maxunicode + 1))))
+    with MemoryStore(tmp_path / "memory.sqlite3") as store:
+        store.create_node(level="concept", content=spaces, timestamp="2026-01-01T00:00:00Z")
+        wanted = [
+            store.create_node(level="concept", content=text, timestamp=f"2026-01-0{i}T00:00:00Z")
+            for i, text in enumerate(("\u200b", "\0", spaces + "word" + spaces), start=2)
+        ]
+        for limit in (1, 2, 3):
+            assert store.list_unchunked_nodes(limit=limit) == wanted[:limit]
+            assert store.list_unchunked_node_positions(limit=limit) == [
+                (n.timestamp, n.id) for n in wanted[:limit]
+            ]
+        for node in wanted:
+            window, = chunk_text(node.content, tokenizer=HeuristicTokenizer())
+            assert window.text == node.content
 
 
 def test_empty_discovery_and_fresh_source_changes(tmp_path):

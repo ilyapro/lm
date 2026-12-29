@@ -459,28 +459,42 @@ def test_pending_hydration_uses_current_source_after_discovery(mcp, change):
 @pytest.mark.parametrize("scope", [None, SCOPE])
 def test_repeated_mcp_recall_skips_empty_scan_until_writer_adds_work(mcp, monkeypatch, scope):
     store = mcp.memory_store
-    scans = []
-    discover = store.list_unchunked_node_positions
-
-    def scan(**kwargs):
-        scans.append(kwargs["scope"])
-        return discover(**kwargs)
-
-    monkeypatch.setattr(store, "list_unchunked_node_positions", scan)
+    scans = count_discovery(store, monkeypatch)
 
     async def scenario():
         async with Client(mcp) as client:
             await client.call_tool("memory_remember", {"content": CONTENT, "context": {"scope": SCOPE}})
+            blank = "\xa0\u2003\u3000\x1c"
+            saved = await client.call_tool("memory_remember", {"content": blank, "context": {"scope": SCOPE}})
+            node_id = saved.data["node"]["id"]
             first = await recall(client, scope=scope)
             assert body(first)["content"] == CONTENT and scans
             scans.clear()
             await recall(client, scope=scope)
             assert not scans
+            assert store.get_node(node_id).content == blank
+            assert not store.count_node_chunks(node_id)
             with MemoryStore(store.db_path) as writer:
-                target = writer.append_trace("A fresh " + QUERY, {"scope": SCOPE})
-                assert writer.count_node_chunks(target.id) == 0
+                target = writer.create_node(level="concept", content=blank, context={"scope": SCOPE})
+                await recall(client, scope=scope)
+                assert scans
+                scans.clear()
+                await recall(client, scope=scope)
+                assert not scans
+                writer.update_node(target.id, content="\u3000zirconium\xa0")
+
+            attempts = deny_index(store, target)
+            await recall(client, scope=scope, query="zirconium")
+            assert scans and attempts == [0]
+            store.connection.execute("DROP TRIGGER refuse_index")
+            repaired = await recall(client, scope=scope, query="zirconium")
+            assert body(repaired)["id"] == target.id
+            assert store.get_recall_event(repaired["recall_event_id"]).results[0]["vector_score"] > 0
+            assert store.node_chunks_are_current(target.id)
             await recall(client, scope=scope)
-            assert scans and store.node_chunks_are_current(target.id)
+            scans.clear()
+            await recall(client, scope=scope)
+            assert not scans
 
     asyncio.run(scenario())
 

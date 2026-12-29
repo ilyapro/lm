@@ -538,6 +538,18 @@ def test_a_node_deleted_mid_run_does_not_abandon_the_rest(source_db: Path) -> No
     assert summary.pending_after == 0
 
 
+def test_backfill_excludes_blank_sources_from_work_and_coverage(tmp_path):
+    path = tmp_path / "blank.sqlite3"
+    with MemoryStore(path) as store:
+        store.append_trace("\xa0\u2003\u3000\x1c")
+        store.append_trace("\u3000cobalt\xa0")
+    summary = run_in_process(path)
+    assert summary.pending_before == summary.nodes_written == 1
+    assert summary.complete
+    report = bf.verify_report(path, scope=None, level=None)
+    assert report["active_chunkable_nodes"] == report["covered_nodes"] == 1
+
+
 def test_a_node_that_yields_no_chunks_is_skipped_instead_of_looping(
     source_db: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
