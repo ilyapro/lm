@@ -1435,13 +1435,13 @@ def _materialize_procedural_schemas(
         ]
         nodes: dict[tuple[str, str], list[Node]] = {}
         for node in sorted(owners, key=lambda node: (node.created_at, node.id)):
+            assigned.add(node.id)
             nodes.setdefault((node.scope, _schema_group_id(node)), []).append(node)
         return owners, nodes
 
     with step():
         revision = _store_revision(store)
         owners, nodes = discover()
-        assigned.update(node.id for node in owners)
         # Repair a legacy owner even when no visited trace reaches its group.
         legacy = {group: owned[0] for group, owned in nodes.items() if owned[0].level == "schema"}
         legacy_sources = {source for node in legacy.values() for source in node.source_traces}
@@ -1534,11 +1534,10 @@ def _materialize_procedural_schemas(
                         # A concurrent pass can claim a new group while its
                         # windows are being encoded. A repaired legacy owner
                         # already assigned to another group cannot claim it.
-                        if existing is None and _store_revision(store) != revision:
-                            revision = _store_revision(store)
-                            found, current = discover()
-                            assigned.update(node.id for node in found)
-                            nodes = current | nodes
+                        if existing is None and (current := _store_revision(store)) != revision:
+                            revision = current
+                            _, candidates = discover()
+                            nodes = candidates | nodes
                             existing, *duplicates = nodes.get((group_scope, group_id)) or [None]
                         write(existing, None if nested else preparation)
                         if existing is None:
