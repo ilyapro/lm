@@ -3931,8 +3931,10 @@ class MemoryStore:
         if context is not None or context_data != existing.context:
             encoded = _context_json(context_data)
             # Keep equivalent legacy spellings without firing context triggers.
-            if row is None or (encoded != row["context"] and encoded != _context_json(existing.context)):
-                values["context"] = encoded
+            if row is None or encoded != row["context"]:
+                old = existing.context
+                if not isinstance(old, dict) or old.keys() != context_data.keys() or encoded != _context_json(old):
+                    values["context"] = encoded
         json_values = {}
         if provenance is not None or vector is not None or (content_changed and "embedding_space" in existing.provenance):
             provenance_data = dict(existing.provenance if provenance is None else provenance)
@@ -12356,10 +12358,8 @@ _utf8_json = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",
 
 def _context_json(context: dict[str, Any]) -> str:
     # SQLite exposes composite triggers and commit prefixes as JSON text.
-    if isinstance(context, dict) and (
-        isinstance(context.get("trigger"), (dict, list, tuple))
-        or isinstance(context.get("commit"), (dict, list, tuple))
-    ):
+    composite = (dict, list, tuple)
+    if isinstance(context.get("trigger"), composite) or isinstance(context.get("commit"), composite):
         return _json_dumps(context)
     text = _utf8_json(context)
     # Lone surrogates need JSON escapes even in UTF-8 documents.
