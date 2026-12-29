@@ -98,11 +98,10 @@ class TokenSpan:
 class TextChunk:
     """One embedding window cut out of a larger text.
 
-    ``token_start``/``token_end`` are half-open indices into the non-overlapping source spans of
-    the *whole* input, so consecutive chunks overlap by
-    ``previous.token_end - current.token_start`` tokens and their union covers
-    every token of the input. ``text`` is exactly
-    ``source[char_start:char_end]``.
+    ``token_start`` and ``token_end`` index the non-overlapping spans returned
+    by ``token_spans`` on the whole input. Their difference measures source
+    coverage. Use ``count_tokens`` on ``text`` for the standalone length.
+    ``text`` is exactly ``source[char_start:char_end]``.
     """
 
     text: str
@@ -205,9 +204,8 @@ class ModelTokenizer:
         return spans, positions, count
 
     @staticmethod
-    def _spans(offsets, positions: list[int] | None = None) -> list[TokenSpan]:
+    def _spans(spans, positions: list[int] | None = None) -> list[TokenSpan]:
         # Encoding.offsets is a detached list; writes never overtake reads.
-        spans = offsets
         cursor = 0
         written = 0
         for index, (start, end) in enumerate(spans):
@@ -285,15 +283,12 @@ def chunk_text(
     input, trailing whitespace included. Windows are search evidence, not
     standalone statements; delivery resolves their coordinates in the source.
 
-    A text with no tokens at all (empty or whitespace-only) yields no chunks:
-    there is nothing to embed. Interior chunks end on their last token, so seam
-    whitespace may belong to no chunk; the token stream is covered completely.
-    The first and last chunks retain the input's outer whitespace.
+    Tokenless input yields no chunks. Only whitespace may be omitted at
+    seams. The first and last chunks retain the input's outer whitespace.
 
     Raises:
-        ValueError: on arguments that would produce empty windows or a
-            zero-advance loop (``overlap_tokens`` at or above the content
-            window).
+        ValueError: for an invalid budget or overlap, or if even one source
+            span cannot fit the requested content budget.
     """
 
     window = _validated_window(max_tokens, overlap_tokens, special_tokens)
@@ -311,37 +306,43 @@ def chunk_text(
     if not breaks.paragraph and positions[-1] <= window:
         return [TextChunk(text, 0, 0, len(tokens), 0, len(text))]
 
-    boundaries = (0, *breaks.paragraph, len(tokens))
     chunks: list[TextChunk] = []
+
+    def fit(cursor: int, covered: int, end: int) -> TextChunk | None:
+        # Raw ID positions include repeated offsets. They predict a cut,
+        # but only the exact standalone slice can confirm it.
+        limit = bisect_right(positions, positions[cursor] + window, cursor, end + 1) - 1
+        limit = max(cursor + 1, limit)
+        char_start = breaks.starts[cursor]
+        while limit > covered:
+            cut = limit if limit == end else _choose_cut(cursor, covered, limit, breaks)
+            char_end = len(text)
+            if cut < len(tokens):
+                # Normalization can leave combining marks outside offsets.
+                last = tokens[cut - 1].end
+                char_end = last + len(text[last:breaks.starts[cut]].rstrip())
+            part = text[char_start:char_end]
+            size = count(part) if count else cut - cursor
+            if size <= window:
+                return TextChunk(part, len(chunks), cursor, cut, char_start, char_end)
+            limit = cut - 1
+        return None
+
+    boundaries = (0, *breaks.paragraph, len(tokens))
     for start, end in zip(boundaries, boundaries[1:]):
         cursor = covered = start
         while covered < end:
-            # Raw ID positions include repeated offsets. They predict a cut,
-            # but only the exact standalone slice can confirm it.
-            limit = bisect_right(positions, positions[cursor] + window, cursor, end + 1) - 1
-            limit = max(cursor + 1, limit)
-            char_start = 0 if cursor == 0 else tokens[cursor].start
-            while limit > covered:
-                cut = limit if limit == end else _choose_cut(cursor, covered, limit, breaks)
-                char_end = len(text)
-                if cut < len(tokens):
-                    # Normalization can leave combining marks outside offsets.
-                    last = tokens[cut - 1].end
-                    char_end = last + len(text[last:tokens[cut].start].rstrip())
-                part = text[char_start:char_end]
-                size = count(part) if count else cut - cursor
-                if size <= window:
-                    chunks.append(TextChunk(part, len(chunks), cursor, cut, char_start, char_end))
-                    covered = cut
-                    overlap = cut - bisect_left(positions, positions[cut] - overlap_tokens)
-                    cursor = _next_cursor(cursor, cut, overlap, breaks)
-                    break
-                limit = max(covered + 1, cut - (size - window)) if cut > covered + 1 else covered
-            else:
+            chunk = fit(cursor, covered, end)
+            if chunk is None:
                 # The overlap can consume the budget after re-tokenization.
                 if cursor == covered:
                     raise ValueError("one source span exceeds the content window")
                 cursor = covered
+                continue
+            chunks.append(chunk)
+            covered = chunk.token_end
+            overlap = covered - bisect_left(positions, positions[covered] - overlap_tokens)
+            cursor = _next_cursor(cursor, covered, overlap, breaks)
     return chunks
 
 
@@ -354,6 +355,7 @@ class _Breaks:
     cut and overlap logic can walk down.
     """
 
+    starts: list[int]
     paragraph: tuple[int, ...]
     sentence: tuple[int, ...]
     word: tuple[int, ...]
@@ -383,29 +385,30 @@ def _validated_window(max_tokens: int, overlap_tokens: int, special_tokens: int)
 
 def _break_indices(text: str, tokens: Sequence[TokenSpan]) -> _Breaks:
     starts = [span.start for span in tokens]
-    ends = [span.end for span in tokens]
+    starts[0] = 0
     limit = len(tokens)
-
-    def token_index(char_offset: int) -> int:
-        return bisect_right(ends, char_offset)
-
-    paragraph: set[int] = set()
+    paragraph: dict[int, int] = {}
     sentence: set[int] = set()
     previous_paragraph = None
     for start, _end, paragraph_id in passage_spans(text):
-        index = token_index(start)
+        # A special token can own leading whitespace. Conversely a
+        # normalized-away prefix can precede the first offset.
+        index = bisect_right(tokens, start, key=lambda span: span.end)
         if 0 < index < limit:
             sentence.add(index)
             if paragraph_id != previous_paragraph:
-                paragraph.add(index)
+                paragraph.setdefault(index, start)
         previous_paragraph = paragraph_id
+    for index, start in paragraph.items():
+        starts[index] = start
     word = tuple(
         index
         for index in range(1, limit)
         if text[starts[index] - 1 : starts[index]].isspace()
     )
     return _Breaks(
-        paragraph=tuple(sorted(paragraph)),
+        starts=starts,
+        paragraph=tuple(paragraph),
         sentence=tuple(sorted(sentence)),
         word=word,
     )
@@ -432,7 +435,7 @@ def _next_cursor(cursor: int, cut: int, overlap_tokens: int, breaks: _Breaks) ->
     target = max(cut - overlap_tokens, cursor + 1)
     # Start the next window on a sentence boundary when one sits in the front half
     # of the overlap, else at least on a word start, so the overlap stays close to
-    # what was asked for and no window opens mid-word.
+    # what was asked for when word alignment is possible.
     upper = cut - max(1, overlap_tokens // 2)
     if upper >= target:
         for candidates in (breaks.sentence, breaks.word):
