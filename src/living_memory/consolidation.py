@@ -540,6 +540,16 @@ class _PreparedDigest:
             (member.id, member.content) for member in members
         )
 
+    def refresh_selections(self, store: MemoryStore, existing: Node, members: Sequence[Node]) -> Node:
+        """Refresh only recorded provenance when the materialization is otherwise unchanged."""
+        if "digest_version" not in existing.provenance:
+            return existing
+        provenance = dict(existing.provenance)
+        record_selections(provenance, self.scope, self.content, members, existing.materializer_sources, self.selections)
+        if provenance == existing.provenance:
+            return existing
+        return store.update_node(existing.id, provenance=provenance)
+
 
 _ContentIndex = tuple[list[float] | None, list[tuple[TextChunk, Sequence[float]]] | None]
 
@@ -2740,6 +2750,10 @@ def _existing_cluster_digest_current(
         return False
     if any(member.level != "trace" for member in members):
         return False
+    # Identical leads can come from different traces as access counts change.
+    spans = existing.provenance.get("digest_spans")
+    if spans and spans[0][1] != existing.source_traces.index(best_trace.id):
+        return False
     existing_key = existing.provenance.get("cluster_key")
     if not isinstance(existing_key, str) or not existing_key:
         return False
@@ -2817,8 +2831,9 @@ def _write_cluster_concept(
         and existing.provenance.get("cluster_key") == cluster_key
     ):
         with store.transaction():
-            _update_edge_weights_from_co_access(store, existing, members)
-        return existing
+            concept = prepared_digest.refresh_selections(store, existing, members)
+            _update_edge_weights_from_co_access(store, concept, members)
+        return concept
 
     consolidated_at = _utc_now()
     provenance = {
@@ -3349,7 +3364,7 @@ def _write_global_promotion(
     ) and existing.source_traces == provenance["source_traces"] and all(
         getattr(existing, key) == value for key, value in stats.items()
     ):
-        return existing
+        return prepared_digest.refresh_selections(store, existing, project_sources)
     record_selections(provenance, "global", digest, project_sources, source_concepts, prepared_digest.selections)
     provenance.pop("active_promoted_from", None)
     provenance.pop("active_source_concepts", None)

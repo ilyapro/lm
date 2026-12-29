@@ -212,3 +212,56 @@ def test_lookup_from_recall_excerpt_after_consolidation(mcp, monkeypatch):
             assert result["source_start"] == notes[0].content.index(CLAIM)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("same_text", [False, True])
+def test_refresh_nested_claim_with_unchanged_promotion(mcp, same_text):
+    store = mcp.memory_store
+    traces = [store.append_trace(
+        CLAIM if same_text else CLAIM + "\n\n" + agent * 70, {"scope": SCOPE, "agent": agent},
+    ) for agent in ("alpha", "bravo")]
+    next_source, first_source = sorted(traces, key=lambda node: node.id)
+
+    def consolidate():
+        return c.memory_consolidate(store, scope=SCOPE, force=True, min_cluster_size=2)
+
+    local, = consolidate().concepts_created
+    # Leave room for the claim but neither longer passage in the promotion.
+    for name, text in [("weather", "Weather " * 134), ("north", "North pier.")]:
+        store.create_node(
+            level="concept", content=text, context={"scope": f"project:{name}"},
+            embedding=c._stored_vector(local),
+            stats={"confidence": 0.9, "unique_agents": 2, "usefulness_score": int(name == "weather")},
+        )
+    promoted, = c._cross_scope_promotion(store, local)
+
+    async def follow(client, node):
+        result = await lookup(client, scope=SCOPE, **ref(node))
+        concept, = result["results"]
+        assert concept["id"] == local.id
+        origin, = (await lookup(
+            client, scope=SCOPE, node_id=concept["id"], passage=CLAIM,
+            passage_start=result["source_start"], digest_version=concept["provenance"]["digest_version"],
+        ))["results"]
+        return origin["id"]
+
+    async def scenario():
+        async with Client(mcp) as client:
+            assert await follow(client, promoted) == first_source.id
+            store.update_node(next_source.id, stats={"access_count": 20})
+            consolidate()
+            current = store.get_node(promoted.id)
+            assert (store.get_node(local.id).content == local.content) == same_text
+            assert current.content == promoted.content
+            for key in ("promotion_events", "source_coverage", "source_concepts"):
+                assert current.provenance[key] == promoted.provenance[key]
+            for stale in (local, promoted):
+                assert not (await lookup(client, scope=SCOPE, **ref(stale)))["results"]
+            assert not (await lookup(client, scope="global", **ref(current)))["results"]
+            assert await follow(client, current) == next_source.id
+
+            before = store.connection.total_changes
+            consolidate()
+            assert store.connection.total_changes == before
+
+    asyncio.run(scenario())
