@@ -5885,8 +5885,10 @@ class MemoryStore:
                     if remaining and current:
                         if remaining_json is None:
                             remaining_json = _json_dumps(sorted(remaining))
-                        params = {"event_rowid": event["event_rowid"], "requested": remaining_json}
-                        with closing(self._conn.execute(membership_sql, params)) as rows:
+                        rows = self._conn.execute(
+                            membership_sql, {"event_rowid": event["event_rowid"], "requested": remaining_json},
+                        )
+                        try:
                             for row in rows:
                                 result = _json_loads(row["result"], {})
                                 node_id = str(result.get("node_id") or "")
@@ -5904,6 +5906,8 @@ class MemoryStore:
                                 hits[node_id] = hit
                                 if public or (query_inputs_only and not hit.get("credited")):
                                     by_event.setdefault(event["event_rowid"], []).append(hit)
+                        finally:
+                            rows.close()
                     if not remaining and not pending:
                         break
 
