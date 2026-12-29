@@ -2341,13 +2341,8 @@ class MemoryStore:
         body_complete = False
         try:
             yield
-            if pending is not None and parent is None and pending.traces:
-                # A nested insert may be followed by feedback or another update.
-                # Compare its final row, once, in insertion order before commit.
-                nested = [key for key, node in pending.traces.items() if node is None]
-                current = self.get_nodes(nested) if nested else {}
-                for key, node in pending.traces.items():
-                    self._retire_exact_copy_peers(node or current[key])
+            if outer:
+                self.finalize_trace_copies()
             body_complete = True
             conn.execute(finish)
         except BaseException as error:
@@ -2739,27 +2734,35 @@ class MemoryStore:
         else:
             pending.traces.setdefault(node.id, node)
 
-    def _retire_exact_copy_peers(self, node: Node) -> list[str]:
-        """Retire active exact copies of ``node`` inside the caller's transaction.
+    def finalize_trace_copies(self) -> None:
+        """Finish each staged trace once, before cadence reads or commit."""
+        pending = self._pending_deltas
+        if pending is not None:
+            for key, node in pending.traces.items():
+                self._retire_exact_copy_peers(node or key)
+            pending.traces.clear()
 
-        Compare the stored node once its writer has finished recording source
-        facts. A decode, edge or update failure aborts the required write.
+    def _retire_exact_copy_peers(self, candidate: Node | str) -> list[str]:
+        """Retire earlier exact copies in the caller's transaction.
+
+        Standalone writes supply their RETURNING row. A nested insert may be
+        updated before commit, so resolve its final row only on collision.
         """
-
-        fingerprint = _content_fingerprint(node.content)
+        node_id = candidate if isinstance(candidate, str) else candidate.id
         rows = self._conn.execute(
             """
-            SELECT * FROM nodes
-            WHERE level = ?
-              AND scope = ?
-              AND content_fingerprint = ?
-              AND decayed = 0
-              AND rowid < (SELECT rowid FROM nodes WHERE id = ? AND decayed = 0)
+            SELECT peer.* FROM nodes n
+            JOIN nodes peer USING (level, scope, content_fingerprint)
+            WHERE n.id = ? AND n.decayed = 0 AND peer.decayed = 0 AND peer.rowid < n.rowid
             """,
-            (node.level, node.scope, fingerprint, node.id),
+            (node_id,),
         ).fetchall()
         if not rows:
             return []
+        node = self.get_node(node_id) if isinstance(candidate, str) else candidate
+        if node is None:
+            raise RuntimeError("trace disappeared during copy comparison")
+        fingerprint = _content_fingerprint(node.content)
         inputs = {}
         if node.level == "trace":
             inputs = trace_inputs(self._conn, [node.id, *(row["id"] for row in rows)])

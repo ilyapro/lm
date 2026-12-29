@@ -402,11 +402,12 @@ def test_one_final_comparison_keeps_plain_and_recalled_sources(feedback_mcp, mon
     compare = store._retire_exact_copy_peers
     seen = []
 
-    def observe(node):
+    def observe(candidate):
+        node = store.get_node(candidate) if isinstance(candidate, str) else candidate
         if node.content == FACT:
             assert store.connection.in_transaction
             seen.append((node.id, node.source_traces))
-        return compare(node)
+        return compare(candidate)
 
     monkeypatch.setattr(store, "_retire_exact_copy_peers", observe)
 

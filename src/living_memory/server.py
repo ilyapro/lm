@@ -2565,6 +2565,8 @@ def _record_auto_consolidation_if_due(
     last_trace_id: str, admitted_traces: int = 1,
 ) -> tuple[int, str | None] | None:
     """Record only crossed intervals, using the trace identity as the pending mark."""
+    # Required write work must finish before the optional active-count read.
+    store.finalize_trace_copies()
     if scheduler is None:
         return None
     try:
