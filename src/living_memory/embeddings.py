@@ -2035,6 +2035,11 @@ def tokenize(text: str, *, evidence: bool = False, retain_details: bool = False)
     return [_SEARCH_FEATURES.get(term, term) for term in terms]
 
 
+def surface_words(text: str) -> list[str]:
+    """Ordered spellings for literal matches and adjacent word pairs."""
+    return [word.casefold() for word in _TOKEN_RE.findall(text.replace("_", " "))]
+
+
 def distinct_evidence_tokens(text: str, *, cyrillic: bool | None = None) -> set[str]:
     """Canonical evidence terms, processing each distinct surface form once."""
     forms = set(_raw_tokens(_evidence_text(text)))

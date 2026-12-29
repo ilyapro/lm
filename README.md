@@ -496,9 +496,12 @@ together before optional enclosing
 paragraphs and adjacent context. Further optional matches retain their whole
 paragraph within the source record or are omitted when that group cannot fit.
 Without a usable address, lexical source-record and passage relevance selects
-the anchor. Optional context
-cannot displace the anchor, and the vector window itself is never presented as an
-independent claim. Delivery does not embed or search again.
+the anchor. Delivery counts distinct literal words and whole compound
+identifiers, then prefers adjacent query pairs. Retrieval's normalized terms
+resolve remaining ties when they add evidence beyond the literal matches.
+Equal scores keep source order. Optional context cannot displace the anchor,
+and the vector window itself is never presented as an independent claim.
+Delivery does not embed or search again.
 
 `[Context omitted]` marks selection that leaves out source passages. If the anchor
 itself exceeds the budget, delivery provides its source prefix with `…` and

@@ -100,20 +100,18 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
 from itertools import pairwise
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-from .resources import node_to_dict
+from .embeddings import _EVIDENCE_STOP_WORDS, surface_words
 from .models import Node, SourcePassage, duplicate_bearers
+from .resources import node_to_dict
+from .retrieval import RecallResult, _LexicalMatcher, _lexical_terms
 from .source_text import evidence_spans, passage_spans
 from .validity import validity_fields
-
-if TYPE_CHECKING:
-    from .retrieval import RecallResult
 
 DELIVERY_FULL = "full"
 DELIVERY_SNIPPET = "snippet"
@@ -150,7 +148,6 @@ _LADDER_OFF_FLAGS = frozenset({"off", "false", "no", "none", "uniform"})
 _CLEAN_BOUNDARIES = ("\n\n", "\n", ". ", " ")
 _SPARSE_SCORE_KEYS = ("score", "bm25_score", "vector_score", "graph_score", "trigger_score")
 _SPARSE_NULL_NODE_KEYS = ("agent", "task", "decay_reason")
-_WORD = re.compile(r"[^\W_]+", re.UNICODE)
 
 
 def snippet_max_chars_from_env() -> int:
@@ -617,29 +614,42 @@ def _relevant_excerpt(
         return _truncate_at_boundary(content, budget)
 
     def ranked_indices() -> list[int]:
-        if len(units) == 1:
-            return [0]
+        if len(units) == 1 or not query:
+            return list(range(len(units)))
 
-        query_words = [word.casefold() for word in _WORD.findall(query or "") if len(word) >= 3]
-        words = set(query_words)
-        query_pairs = set(pairwise(query_words))
+        matcher = _LexicalMatcher(_lexical_terms(query))
+        identifiers = frozenset(matcher._identifier_terms)
+        query_words = surface_words(query)
+        words = set(query_words) - _EVIDENCE_STOP_WORDS
+        pairs = set(pairwise(query_words))
 
-        def score(text: str) -> tuple[int, int]:
-            terms = [word.casefold() for word in _WORD.findall(text)]
+        def score(text: str) -> tuple[int, int, int]:
+            terms = surface_words(text)
+            literal = len(words.intersection(terms))
+            # For short passages, intersect once instead of scanning the
+            # passage for every term of a potentially much longer query.
+            if len(query) > len(text):
+                matched = matcher.query_terms.intersection(_lexical_terms(text))
+            else:
+                matched = matcher.matched_terms(text)
+            direct = literal + len(matched & identifiers)
+            # Normalization can supply additional evidence (e.g. camel case)
+            # but must not discount a case-folded match such as Straße/STRASSE.
             return (
-                len(words.intersection(terms)),
-                len(query_pairs.intersection(pairwise(terms))) if query_pairs else 0,
+                direct,
+                len(pairs.intersection(pairwise(terms))) if pairs and literal else 0,
+                max(direct, len(matched)),
             )
 
         record_scores = []
         if heading and units[0][2] != units[-1][2]:
             record_scores = [score(content[start:end]) for _, start, end in records]
 
-        def relevance(index: int) -> tuple[int, int, int, int, int]:
+        def relevance(index: int) -> tuple[int, ...]:
             # A source record may establish the topic in one passage and state its
             # applicable constraint in the next. Rank by the record's relationship
             # to the task before ranking fragments of that same record.
-            record_score = record_scores[units[index][2]] if record_scores else (0, 0)
+            record_score = record_scores[units[index][2]] if record_scores else ()
             return *record_score, *score(units[index][1]), -index
 
         return sorted(range(len(units)), key=relevance, reverse=True)

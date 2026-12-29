@@ -3802,7 +3802,8 @@ def _is_causal_query(query: str) -> bool:
     )
 
 
-_LEXICAL_IDENTIFIER_RE = re.compile(r"\w+(?:[-/._]\w+)+")
+# Start at a word boundary so a long bare word is tried only once.
+_LEXICAL_IDENTIFIER_RE = re.compile(r"\b\w+(?:[-/._]\w+)+")
 _IDENTIFIER_SEPARATORS = ("-", "/", ".", "_")
 _IDENTIFIER_NON_UNDERSCORE_SEPS = "-/."
 

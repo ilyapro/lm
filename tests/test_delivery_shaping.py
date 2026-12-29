@@ -857,7 +857,8 @@ def test_query_selects_buried_evidence_with_exact_source_and_keeps_case_label() 
 
 
 @pytest.mark.parametrize("evidence", [False, True])
-def test_distinct_query_pairs_break_word_ties_in_source_order(evidence) -> None:
+@pytest.mark.parametrize("query", ["Straße север восток", "Straße север восток запас"])
+def test_distinct_query_pairs_break_word_ties_in_source_order(evidence, query) -> None:
     repeated = "восток Straße север Straße север Straße север"
     winner = "STRASSE север восток"
     tied = "Straße СЕВЕР восток"
@@ -873,11 +874,56 @@ def test_distinct_query_pairs_break_word_ties_in_source_order(evidence) -> None:
     expected += "\n[Context omitted]"
 
     entry = shape_default(
-        [make_result(make_node("pairs", content))], query="Straße север восток",
+        [make_result(make_node("pairs", content))], query=query,
         snippet_ladder=(len(expected),),
     )[0]
 
     assert entry["node"]["content"] == expected
+
+
+@pytest.mark.parametrize("query,other,winner", [
+    ("cache/v2.conf", "old/cache/v2.conf", "CACHE/v2.conf"),
+    ("deploy-42", "deploy-42.example", "deploy-42"),
+    ("deploy-42 with many additional unrelated query words", "deploy 42", "deploy-42"),
+    ("поле_ё-７", "поле ё ７", "ПОЛЕ_Ё-７"),
+    ("straße_id", "straße id", "STRASSE_ID"),
+    ("id 42", "id 43", "ID 42"),
+    ("если не готово", "если готово", "если не готово"),
+    ("postgres timeout", "mysql timeout", "postgres timeout"),
+    ("logging", "login", "logging"),
+    ("миграция", "archive", "миграции"),
+    ("database", "archive", "postgres"),
+    ("amber hatch", "amber and hatch", "amber hatch"),
+    ("modelId", "model id", "modelId"),
+    ("modelId", "modelid", "modelId"),
+    ("всё", "все", "всё"),
+])
+def test_lexical_excerpt_evidence(query, other, winner):
+    first = other + " example passage"
+    second = winner + " constraint passage"
+    expected = second + "\n[Context omitted]"
+    assert delivery._relevant_excerpt(first + "\n\n" + second, len(expected), query) == expected
+
+
+@pytest.mark.parametrize("query,other", [
+    ("ae", "aeroplane"), ("v2", "v20"), ("the", "the"),
+    ("deploy-42", "old/deploy-42"), ("deploy-42", "deploy-42.json"),
+])
+def test_no_extra_credit_for_partial_matches(query, other):
+    first = "deploy 42 example passage"
+    content = first + "\n\n" + other + " constraint passage"
+    expected = first + "\n[Context omitted]"
+    assert delivery._relevant_excerpt(content, len(expected), query) == expected
+
+
+def test_compound_evidence_selects_the_source_before_its_passage():
+    content = format_evidence("sample", [
+        ("other", "Model ID example. " + "Background notes. " * 20),
+        ("source", "Model_ID setting. Never overwrite this field."),
+    ])
+    expected = ("Evidence: sample (case records, not steps)\n"
+                "- source: Model_ID setting. Never overwrite this field.\n[Context omitted]")
+    assert delivery._relevant_excerpt(content, len(expected), "model_id") == expected
 
 
 def test_scored_paragraph_fits_after_picking_bridge() -> None:
@@ -1060,8 +1106,8 @@ def test_excerpt_selects_late_constraint_with_its_source_topic(separate_paragrap
 
 @pytest.mark.parametrize("budget", [1, 40, 80, 200, 700, 1000, 2400])
 def test_indivisible_excerpt_is_a_marked_prefix_with_full_content_ref(budget, monkeypatch) -> None:
-    words = Mock(wraps=delivery._WORD)
-    monkeypatch.setattr(delivery, "_WORD", words)
+    words = Mock(wraps=delivery.surface_words)
+    monkeypatch.setattr(delivery, "surface_words", words)
     content = "x" * 694 + "do not open the amber hatch" + " background" * 1000
     node = make_node("indivisible", content)
 
@@ -1069,7 +1115,7 @@ def test_indivisible_excerpt_is_a_marked_prefix_with_full_content_ref(budget, mo
         [make_result(node)], query="open amber hatch", snippet_ladder=(budget,),
     )[0]
 
-    words.findall.assert_not_called()
+    words.assert_not_called()
     excerpt = entry["node"]["content"]
     prefix = excerpt.removesuffix("\n[Incomplete passage]")
     assert prefix.endswith(ELLIPSIS)
