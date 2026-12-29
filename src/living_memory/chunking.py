@@ -82,6 +82,7 @@ __all__ = [
     "chunk_text",
     "count_tokens",
     "get_tokenizer",
+    "is_blank",
     "reset_tokenizer_cache",
 ]
 
@@ -259,6 +260,11 @@ def count_tokens(text: str, *, tokenizer: Tokenizer | None = None) -> int:
     return len(active.token_spans(text))
 
 
+def is_blank(text: str) -> bool:
+    """Empty and whitespace-only sources have no search windows."""
+    return not text or text.isspace()
+
+
 def chunk_text(
     text: str,
     *,
@@ -292,6 +298,8 @@ def chunk_text(
     """
 
     window = _validated_window(max_tokens, overlap_tokens, special_tokens)
+    if is_blank(text):
+        return []
     active = tokenizer if tokenizer is not None else get_tokenizer()
     if isinstance(active, ModelTokenizer):
         tokens, positions, count = active._window_tokens(text)

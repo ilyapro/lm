@@ -23,7 +23,7 @@ import sys
 import time
 from datetime import UTC, datetime, timedelta
 
-from living_memory.chunking import TextChunk, chunk_text
+from living_memory.chunking import TextChunk, chunk_text, is_blank
 from living_memory.config import MemoryConfig, RetrievalWeightConfig
 from living_memory.embeddings import (
     EncodedVector,
@@ -348,9 +348,9 @@ RECALL_DELIVERY_HISTORY_ITEMS_PER_EVENT = 6
 CHUNK_EMBEDDING_DTYPE = "<f4"
 CHUNK_EMBEDDING_ITEMSIZE = 4
 
-#: SQL literal for the ASCII whitespace set, for TRIM(x, chars): SQLite's
-#: one-argument TRIM strips spaces and nothing else.
-_SQL_WHITESPACE = "' ' || CHAR(9) || CHAR(10) || CHAR(11) || CHAR(12) || CHAR(13)"
+# All Python whitespace is in the Basic Multilingual Plane. Share the
+# chunker's rule with SQLite TRIM in both recall and offline backfill.
+_SQL_WHITESPACE = "CHAR(" + ",".join(str(i) for i in range(0x10000) if is_blank(chr(i))) + ")"
 
 # Revisions share metadata's transaction with the chunk rows. Empty scopes keep
 # their revision so deleting and repopulating a scope cannot reuse an identity.
@@ -7482,12 +7482,6 @@ class MemoryStore:
         ``nodes.embedding`` and so is invisible to the legacy query, but its
         chunks were dropped as stale and it does need re-embedding.
 
-        Whitespace-only content is excluded. The chunker yields no windows for
-        text with no tokens, so such a node can never acquire a chunk row — and
-        a backfill driven by "keep going until this list is empty" would spin on
-        it forever. SQLite's one-argument ``TRIM`` strips spaces only, hence the
-        explicit whitespace set.
-
         Materialize pending identities before reading content: completed nodes
         and their chunk vectors stay behind covering indexes. Whitespace and
         the limit are applied together only after that single-statement probe.
@@ -7867,6 +7861,9 @@ class MemoryStore:
                     current.materializer in ("cluster", "cross-scope-promotion") and current.embedding
                 )
 
+            # A source can become blank between discovery and hydration.
+            if is_blank(content):
+                return False
             embedding = None if representative or space_change else copy_vector(embed(content))
             pairs = self._chunk_embeddings_for(
                 content, embedding, require_complete=True,
