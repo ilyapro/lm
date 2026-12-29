@@ -9,9 +9,8 @@ Code: `retrieval.py` (`schema_trigger_by_name`, `_collect_schema_triggers`,
 With `LM_RECALL_SCHEMA_TRIGGER` unset or any value other than `name`, trigger
 collection requires half of a saved trigger's terms, including for a short
 instruction within a compound query. A trigger adds a candidate and can admit
-it across scopes. Ranking retains the content's vector similarity and the
-existing graph weight as a small discovery floor. There is no unconditional
-trigger multiplier.
+it across scopes. The diagnostic `trigger_score` measures this overlap.
+It can reach 1.0 even for a permutation.
 
 Trigger matching and source lexical coverage share word splitting, equivalent
 forms and stemming, retaining numbers, conditions and negation. Search
@@ -20,11 +19,28 @@ A category query can find a specific procedure through its content without
 naming its trigger. Other shared terms still count toward partial overlap.
 Matching terms alone cannot establish the polarity of a condition.
 
-The collector also records the fraction of meaningful query terms covered by
-the trigger. A schema recipe or procedural carrier citing source records gets
-a channel contribution proportional to squared query coverage. An arbitrary
-concept with only a trigger does not get that contribution. Vector, BM25,
-graph, scope, feedback and corrections retain their ranking roles.
+## Ordered titles and ranking
+
+A title keeps all normalized words in sequence, including repeats, numbers,
+negations, direction words and single-letter operands. Word splitting,
+equivalent forms and stemming follow evidence normalization. For example,
+`copy_a_to_b` matches `copy A to B`. Neither `copy B to A` nor `copy A from B`
+names it. A query consisting entirely of search stop words cannot name a
+procedure.
+
+Ordinary recall uses the fraction of meaningful query terms matched by the
+trigger as `trigger_coverage`. If all terms match, coverage requires the whole
+ordered title. Otherwise a longer trigger, extra filler, a valid reordering
+or a reversal could all claim full support. Failed confirmation gives zero
+coverage. Partial query coverage still uses word overlap, so a clause of a
+longer question can contribute even when other clauses use different wording.
+
+Positive coverage enables the trigger floor based on vector similarity and
+graph weight. Schemas and procedural carriers citing source records also get
+a contribution proportional to squared coverage. At zero coverage neither
+contribution applies. A schema found only by overlap stays available behind
+scored results. Content, graph, scope, feedback and corrections retain their
+ranking roles.
 
 ## Qualification
 
@@ -51,9 +67,9 @@ It changes no provider, model or threshold.
   and omits the positive correction prior. Historical ranking feedback and
   anchor discovery remain; sharing weights does not make ranking history
   qualification evidence. Corrections retain structural precedence.
-- If the query's token set equals a ranked schema's trigger token set, the
-  schema receives lexical support 1.0 and discovery BM25 1.0: the whole query
-  names its title. If that evidence passes the channel qualifier or the main
+- When the query matches a ranked schema's ordered title, the schema
+  receives lexical support 1.0 and discovery BM25 1.0.
+  If that evidence passes the channel qualifier or the main
   gate is off, matching schemas lead the base order in their ranked sequence.
   Present corrections then precede the nodes they supersede in the final
   ranking, including named schemas, before the gate and result limit apply.
@@ -63,6 +79,13 @@ It changes no provider, model or threshold.
   live schemas or concepts in the search scope. A repeatable selection can
   exclude other levels using the ranked nodes. A direct recall checks current
   levels at the trigger read, including changes committed since ranking.
+
+## Limits
+
+Title matching does not interpret punctuation, establish polarity or infer
+which permutations preserve meaning. Rewordings can lose priority. Ordinary
+partial overlap, lexical ties and semantic similarity can still surface a
+reversed procedure, even first. Inspect the instruction before acting.
 
 In both modes, a source that fails qualification can remain a bounded
 `below_threshold` reference. Rank or a matching label alone does not establish
