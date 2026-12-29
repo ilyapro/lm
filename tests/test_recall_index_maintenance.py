@@ -270,7 +270,7 @@ def test_required_malformed_knowledge_still_raises(mcp, route):
     else:
         async def scenario():
             async with Client(mcp) as client:
-                with pytest.raises(ToolError, match="list indices"):
+                with pytest.raises(ToolError, match="provenance must be a JSON object"):
                     await recall(client)
         asyncio.run(scenario())
     assert store.list_recall_events() == []

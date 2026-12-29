@@ -62,7 +62,7 @@ def runtime(tmp_path, monkeypatch):
         level="schema", trigger=TASK, procedure_id="cobalt-rollback",
     )
     state.untriggered = node("Cobalt release rollback without a trigger.", level="schema")
-    state.primary, _ = store.append_trace_with_rejected_alternatives(
+    state.primary, (state.alternative,) = store.append_trace_with_rejected_alternatives(
         "Cobalt release rollback uses the verified migration snapshot.",
         {"scope": SCOPE},
         alternatives_considered=[{
@@ -138,7 +138,9 @@ def test_native_prompt_matches_independent_selectors_and_encodes_once(runtime, m
     assert r.encoded == [TASK] * 3
     assert r.concept.id in expected and r.schema.id in expected and r.primary.id in expected
     assert 'trigger="cobalt release rollback"' in expected
-    assert "Alternatives rejected: 1 (manual reconstruction loses migration ordering)" in expected
+    assert "Alternatives rejected: 1" in expected
+    assert ('{"approach":"Rebuild the cobalt release rollback state by hand",'
+            '"reason":"manual reconstruction loses migration ordering"}') in expected
     assert f'superseded=true superseded_by=["{r.correction.id}"]' in expected
     assert r.decayed.id not in expected and r.foreign.id not in expected
     assert r.untriggered.id not in expected
@@ -688,6 +690,7 @@ def test_whole_prompt_shares_wal_snapshot(runtime, monkeypatch, native, task):
                 new = writer.create_node(level="concept", content=new_content, context={"scope": SCOPE})
                 writer.connect_nodes(new.id, r.concept.id, "supersedes")
                 writer.update_node(r.schema.id, content="Use the revised migration checklist.")
+                writer.soft_delete_node(r.alternative.id, "expired")
             return new
 
         boundary = "select_context_schemas" if task else "read_validity"
@@ -717,4 +720,5 @@ def test_whole_prompt_shares_wal_snapshot(runtime, monkeypatch, native, task):
     assert f'superseded=true superseded_by=["{new.id}"]' in old_line
     if task:
         assert "Use the revised migration checklist." in second
+        assert "Alternatives rejected: 1" in first and "decision_history:" not in second
     assert not r.store.connection.in_transaction

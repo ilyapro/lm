@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +12,7 @@ from living_memory.prompts import retrieval_context_prompt
 from living_memory.retrieval import _parse_depth, memory_connect, memory_recall
 from living_memory.scope import resolve_scope
 from living_memory.server import create_mcp_server
-from living_memory.storage import MemoryStore
+from living_memory.storage import MemoryStore, RejectedAlternative
 
 
 class FakeMCP:
@@ -323,10 +324,20 @@ def test_batched_reasons_keep_edge_order_and_source_marker_semantics(tmp_path: P
             ('{"is_rejected_alternative":[]}', sources[2].id),
             ('{"is_rejected_alternative":"false"}', sources[3].id),
         ])
+        statements = []
+        db.set_trace_callback(statements.append)
+
+        def forbid_source_body(action, table, column, *_):
+            if action == sqlite3.SQLITE_READ and table == "nodes" and column in {"content", "embedding"}:
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        db.set_authorizer(forbid_source_body)
         assert store.rejected_alternative_reasons([other.id, primary.id, other.id], resolve_scope()) == {
-            primary.id: ["Reason 1", "Reason 3", "Reason 0"],
-            other.id: ["['shared']"],
+            primary.id: [RejectedAlternative(sources[i].id, str(i), f"Reason {i}") for i in (1, 3, 0)],
+            other.id: [RejectedAlternative(sources[1].id, None, "['shared']")],
         }
+        assert len(statements) == 2
 
 
 def test_decision_reasons_decode_required_metadata_and_context(tmp_path: Path) -> None:
@@ -349,3 +360,18 @@ def test_decision_reasons_decode_required_metadata_and_context(tmp_path: Path) -
         db.execute("UPDATE connections SET metadata = '{' WHERE source_id = ?", (source.id,))
         with pytest.raises(json.JSONDecodeError):
             store.rejected_alternative_reasons([primary.id], resolve_scope())
+
+
+@pytest.mark.parametrize("approach", [None, "  ", 42, ["guess"]])
+def test_unusable_approach_keeps_only_the_confirmed_reason(approach):
+    with MemoryStore(":memory:") as store:
+        primary, (source,) = store.append_trace_with_rejected_alternatives(
+            "Decision", {}, alternatives_considered=[{"approach": "Original", "reason": "Old reason"}],
+        )
+        edge, = store.list_connections(source_id=source.id)
+        store.update_connection(edge.id, metadata={
+            "kind": REJECTED_ALTERNATIVE_KIND, "reason": " Current reason ", "approach": approach,
+        })
+        assert store.rejected_alternative_reasons([primary.id], resolve_scope()) == {
+            primary.id: [RejectedAlternative(source.id, None, "Current reason")],
+        }

@@ -1,6 +1,7 @@
 """Prompt consumers preserve retrieval qualification and source reachability."""
 
 import asyncio
+import json
 from dataclasses import replace
 
 from fastmcp import Client
@@ -8,6 +9,7 @@ import pytest
 
 from fixture_vectors import fixture_vector
 from living_memory import prompts
+from living_memory.models import REJECTED_ALTERNATIVE_KIND
 from living_memory.retrieval import MemoryRecallService
 from living_memory.scope import resolve_scope
 from living_memory.server import create_mcp_server
@@ -237,7 +239,7 @@ def test_all_selectors_keep_qualification_and_do_not_expose_withheld_reasons(tmp
         for item in (*concepts, *schemas, *decisions):
             node = item.primary if isinstance(item, prompts.DecisionHistory) else item.node
             assert item.withheld == raw[node.id].withheld
-        assert next(item for item in decisions if item.primary.id == weak_primary.id).reasons == ()
+        assert next(item for item in decisions if item.primary.id == weak_primary.id).alternatives == ()
         block = prompts.retrieval_context_prompt(store, task=prepared, scope=SCOPE)
         for node in (strong, schema, primary):
             assert node.content in block
@@ -246,9 +248,10 @@ def test_all_selectors_keep_qualification_and_do_not_expose_withheld_reasons(tmp
         assert f'superseded=true superseded_by=["{correction.id}"]' in block
         assert old_schema.context["trigger"] + '"' not in block
         assert untriggered.id not in block
-        assert "Holds locks indefinitely" in block
-        for reason in ("Withheld reason sentinel", "Foreign reason sentinel", "Expired reason sentinel"):
-            assert reason not in block
+        assert '{"approach":"Unbounded retries","reason":"Holds locks indefinitely"}' in block
+        for hidden in ("Confetti", "Foreign approach", "Expired approach", "Withheld reason sentinel",
+                       "Foreign reason sentinel", "Expired reason sentinel"):
+            assert hidden not in block
 
 
 @pytest.mark.parametrize("selector,level", [
@@ -318,3 +321,84 @@ def test_min_confidence_scope_and_decay_restrict_query_and_empty_browse(tmp_path
             block = prompts.retrieval_context_prompt(store, task=task, scope=SCOPE, min_confidence=0.7)
             assert qualified.content in block
             assert all(node.id not in block for node in (low, decayed, foreign))
+
+
+@pytest.mark.parametrize("pairs", [
+    [("Tuesday", "office closed"), ("Monday", "no approval")],
+    [('A; "B"\n(слово)', 'x; y\t→ "z"'), ('C\u2028D', 'x; y\t→ "z"')],
+])
+def test_native_decision_pairs_preserve_edge_boundaries(runtime, pairs):
+    task = "Ship the build on Friday"
+
+    async def scenario():
+        async with Client(runtime) as client:
+            saved = (await client.call_tool("memory_remember", {
+                "content": task, "context": {"scope": SCOPE},
+                "alternatives_considered": [
+                    {"approach": approach, "rejected_because": reason} for approach, reason in pairs
+                ],
+            })).data
+            response = await client.get_prompt(PROMPT, {"task": task, "scope": SCOPE, "max_concepts": "1"})
+            text = response.messages[0].content.text
+            assert saved["node"]["id"] in text
+            rows = text.split("Alternatives rejected: 2\n")[1].splitlines()
+            evidence = [json.loads(row) for row in rows[:-1]]
+            assert sorted((item["approach"], item["reason"]) for item in evidence) == sorted(pairs)
+            assert rows[-1] == "END ACTIVE MEMORY CONTEXT"
+
+    asyncio.run(scenario())
+
+
+def test_native_legacy_edge_uses_reference_without_inferring_from_source(runtime):
+    store = runtime.memory_store
+    primary, (source,) = store.append_trace_with_rejected_alternatives(
+        TASK, {"scope": SCOPE}, alternatives_considered=[{"approach": "Private guess", "reason": "Old reason"}],
+    )
+    edge, = store.list_connections(source_id=source.id, target_id=primary.id)
+    store.update_connection(edge.id, metadata={"kind": REJECTED_ALTERNATIVE_KIND, "reason": "No support"})
+
+    async def scenario():
+        async with Client(runtime) as client:
+            response = await client.get_prompt(PROMPT, {"task": TASK, "scope": SCOPE})
+            text = response.messages[0].content.text
+            assert "Private guess" not in text and "Old reason" not in text
+            evidence = json.loads(text.splitlines()[-2])
+            assert evidence == {"approach": None, "reason": "No support", "content_ref": {"node_id": source.id}}
+            lookup = (await client.call_tool("memory_lookup", evidence["content_ref"])).data
+            assert lookup["results"][0]["content"] == source.content
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("hidden", ["foreign", "decayed"])
+def test_native_hidden_contradiction_cannot_break_decision_prompt(runtime, hidden):
+    store = runtime.memory_store
+    _, (_, other) = store.append_trace_with_rejected_alternatives(
+        TASK, {"scope": SCOPE}, alternatives_considered=[
+            {"approach": "Tuesday", "reason": "office closed"},
+            {"approach": "Monday", "reason": "no approval"},
+        ],
+    )
+    if hidden == "foreign":
+        store.update_node(other.id, context={**other.context, "scope": "project:foreign"})
+    else:
+        store.soft_delete_node(other.id, "expired")
+
+    async def scenario():
+        async with Client(runtime) as client:
+            async def prompt():
+                response = await client.get_prompt(PROMPT, {"task": TASK, "scope": SCOPE})
+                return response.messages[0].content.text
+
+            expected = await prompt()
+            assert '{"approach":"Tuesday","reason":"office closed"}' in expected
+            assert "Monday" not in expected and "no approval" not in expected
+            for weight, metadata in [("bad", "{}"), (1, "{")]:
+                with store.transaction():
+                    store.connection.execute(
+                        "UPDATE connections SET weight=?, metadata=? WHERE source_id=?",
+                        (weight, metadata, other.id),
+                    )
+                assert await prompt() == expected
+
+    asyncio.run(scenario())

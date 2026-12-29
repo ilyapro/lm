@@ -1371,6 +1371,15 @@ class SourceVersion:
 
 
 @dataclass(frozen=True, slots=True)
+class RejectedAlternative:
+    """Evidence from one incoming contradiction, independent of the source body."""
+
+    source_id: str
+    approach: str | None
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
 class ConceptBrowseFields:
     """Scalar source fields used to rank an empty-task concept browse."""
 
@@ -4287,16 +4296,18 @@ class MemoryStore:
 
     def rejected_alternative_reasons(
         self, primary_ids: Iterable[str], plan: ScopePlan,
-    ) -> dict[str, list[str]]:
-        """Read reasons in incoming contradiction order, then qualify their sources."""
-        candidates: list[tuple[str, str, str]] = []
+    ) -> dict[str, list[RejectedAlternative]]:
+        """Read visible contradictions in order, checking markers only for usable evidence."""
+        predicate, scopes = _recall_node_predicate(plan)
+        candidates: list[tuple[str, RejectedAlternative]] = []
         for batch in _node_read_batches(primary_ids):
             placeholders = ",".join("?" for _ in batch)
             with closing(self._conn.execute(
                 f"""SELECT target_id, source_id, metadata, weight, created_at FROM connections
                     WHERE target_id IN ({placeholders}) AND type = 'contradicts'
+                      AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.source_id AND {predicate})
                     ORDER BY target_id, weight DESC, created_at DESC, rowid""",
-                batch,
+                (*batch, *scopes),
             )) as rows:
                 for row in rows:
                     # SQLite can sort a nonnumeric stored weight. Preserve the
@@ -4306,7 +4317,10 @@ class MemoryStore:
                     if metadata.get("kind") == REJECTED_ALTERNATIVE_KIND:
                         reason = str(metadata.get("reason") or "").strip()
                         if reason:
-                            candidates.append((row["target_id"], row["source_id"], reason))
+                            approach = _first_text(metadata, ("approach",)) or None
+                            candidates.append((row["target_id"], RejectedAlternative(
+                                row["source_id"], approach, reason,
+                            )))
 
         # The writer stores a boolean. Read its last occurrence (as json.loads
         # does for duplicate keys), keeping Python decoding for other shapes.
@@ -4314,7 +4328,7 @@ class MemoryStore:
             SELECT field.type FROM json_each(CASE WHEN json_valid(context) THEN context END) AS field
             WHERE field.key = 'is_rejected_alternative' ORDER BY field.id DESC LIMIT 1
         ) WHEN 'true' THEN 1 WHEN 'false' THEN 0 ELSE context END AS marker"""
-        sources = (source for _, source, _ in candidates)
+        sources = (item.source_id for _, item in candidates)
         with closing(self._recall_node_rows(sources, plan, columns=columns)) as rows:
             visible = set()
             for row in rows:
@@ -4324,11 +4338,11 @@ class MemoryStore:
                 if marker:
                     visible.add(row["id"])
 
-        reasons: dict[str, list[str]] = {}
-        for primary, source, reason in candidates:
-            if source in visible:
-                reasons.setdefault(primary, []).append(reason)
-        return reasons
+        alternatives: dict[str, list[RejectedAlternative]] = {}
+        for primary, item in candidates:
+            if item.source_id in visible:
+                alternatives.setdefault(primary, []).append(item)
+        return alternatives
 
     def list_supersedes_pairs(
         self, node_ids: Iterable[str], *, for_recall: bool = False, incoming_only: bool = False,
