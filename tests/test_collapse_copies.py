@@ -291,3 +291,23 @@ def test_anchor_stats_and_existing_relation_metadata_are_merged(copies_db) -> No
                     if edge.target_id == ids["a"])
         assert edge.metadata["kind"] == "duplicate_content"
         assert edge.metadata["note"] == "retained"
+
+
+def test_offline_collapse_keeps_distinct_decision_sources(tmp_path):
+    path = tmp_path / "decisions.db"
+    with MemoryStore(path) as store:
+        def save(content, day):
+            return store.append_trace_with_rejected_alternatives(
+                content, alternatives_considered=[{"approach": day, "reason": "Closed"}],
+            )
+
+        first, (a,) = save("a", "Monday")
+        second, (b,) = save("b", "Monday")
+        other, (tuesday,) = save("c", "Tuesday")
+        plain = store.append_trace("d")
+    _make_identical(path, "Ship on Friday", first.id, second.id, other.id, plain.id)
+    assert collapse.main([str(path), "--apply"]) == 0
+    with MemoryStore(path) as store:
+        active = {n.id for n in store.list_nodes()}
+        assert {other.id, tuesday.id, plain.id} <= active
+        assert active & {first.id, second.id, a.id, b.id} in ({first.id, a.id}, {second.id, b.id})
