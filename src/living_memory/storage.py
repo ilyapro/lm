@@ -1241,7 +1241,6 @@ def _recall_node_predicate(plan: ScopePlan) -> tuple[str, tuple[str, ...]]:
     return f"decayed = 0 AND scope IN ({placeholders})", scopes
 
 
-# Small validity selections can read directly without priming recall caches.
 _VALIDITY_BATCH_SIZE = 400
 
 
@@ -3199,17 +3198,13 @@ class MemoryStore:
         self._active_node_meta_state = state
         return meta
 
-    def _get_supersedes_index(self, *, build: bool = True) -> _SupersedesIndex | None:
-        if not build and self._supersedes_index is None:
-            return None
+    def _get_supersedes_index(self) -> _SupersedesIndex | None:
         raw_state = self._read_cache_state()
         if raw_state is None:
             return None
         state = self._connections_domain_state(raw_state)
         if self._supersedes_index is not None and self._supersedes_index_state == state:
             return self._supersedes_index
-        if not build:
-            return None
         self._supersedes_index = _SupersedesIndex()
         self._supersedes_index_state = state
         return self._supersedes_index
@@ -4358,8 +4353,7 @@ class MemoryStore:
             return []
         pairs: set[tuple[str, str]] = set()
         with self.read_snapshot():
-            build = not incoming_only and (for_recall or len(id_set) > _VALIDITY_BATCH_SIZE)
-            index = self._get_supersedes_index(build=build) or _SupersedesIndex()
+            index = self._get_supersedes_index() or _SupersedesIndex()
             directions = [("target", index.by_target)]
             if not incoming_only:
                 directions.append(("source", index.by_source))
@@ -4387,7 +4381,10 @@ class MemoryStore:
                         pair = (str(row["source_id"]), str(row["target_id"]))
                         found.setdefault(row[column], []).append(pair)
                         pairs.add(pair)
-                    cached.update((nid, tuple(found.get(nid, ()))) for nid in batch)
+                    # Ranking and validity select known nodes. Avoid retaining arbitrary
+                    # absent IDs from standalone pair requests.
+                    keys = batch if for_recall or incoming_only else found
+                    cached.update((nid, tuple(found.get(nid, ()))) for nid in keys)
         return sorted(pairs)
 
     def list_connections_for_endpoints(

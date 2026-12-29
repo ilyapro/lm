@@ -37,7 +37,7 @@ def test_incident_pairs_keep_both_directions_across_batches_and_node_states(tmp_
             store.create_connection(source, target, "supersedes")
         store.create_connection("n000", "outside", "related")
         store.soft_delete_node("outside")
-        store.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+        store.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 64)
         with store.transaction():
             assert store.list_supersedes_pairs(iter(ids + ["n000", "missing"])) == expected
             scopes = store.get_node_scopes(reversed(ids))
@@ -74,9 +74,11 @@ def test_selected_validity_reads_only_incoming_pairs_at_any_batch_size(tmp_path,
         monkeypatch.setattr(store, "list_supersedes_pairs", observe)
         expected = {"a": {"superseded": True, "superseded_by": ["c"]}}
         assert read_validity(store, ["a"], plan) == expected
-        assert store._supersedes_index is None
-        assert store._get_supersedes_index() is not None
+        statements = []
+        store.connection.set_trace_callback(statements.append)
         assert read_validity(store, ["a"], plan) == expected
+        store.connection.set_trace_callback(None)
+        assert not any("FROM connections" in sql for sql in statements)
         assert observed == [[("c", "a")], [("c", "a")]]
 
         with store.transaction():
@@ -160,11 +162,10 @@ def test_selected_validity_reuses_only_current_domains(tmp_path, monkeypatch, le
                 }
 
         check(["b", "d"])
-        assert store._active_node_meta is store._supersedes_index is None
+        assert store._active_node_meta is None
         meta = store._get_active_node_meta()
         assert meta is not None
         check(["b", "d"])
-        assert store._supersedes_index is None
         service = MemoryRecallService(store, embedder=Encoder())
         service.memory_recall("Harbor", depth=1, log_access=False, log_event=False)
         index = store._supersedes_index
@@ -182,7 +183,7 @@ def test_selected_validity_reuses_only_current_domains(tmp_path, monkeypatch, le
             writer.connection.execute("UPDATE nodes SET scope = 'project:other' WHERE id = 'd'")
         check(["b", "c"])
         assert store._active_node_meta is meta
-        assert store._supersedes_index is index
+        assert store._supersedes_index is not index
 
         with writer.transaction():
             writer.connection.execute("UPDATE connections SET metadata = '{' WHERE source_id = 'c'")
