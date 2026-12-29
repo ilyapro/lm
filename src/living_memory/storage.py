@@ -1618,6 +1618,19 @@ _RECALL_CANDIDATE_SELECT_SQL = (
 )
 
 
+def _needs_python_json(text: str) -> bool:
+    """Receiving SQLite TEXT checks UTF-8 even in unselected members.
+
+    SQLite can stop at a raw NUL and accepts integers beyond Python's
+    digit limit. Let json.loads decide on possible overflows and deep trees.
+    """
+    limit = sys.get_int_max_str_digits()
+    return "\x00" in text or text.count("[") + text.count("{") >= sys.getrecursionlimit() // 2 or (
+        0 < limit < len(text)
+        and "0" * (limit + 1) in text.translate(str.maketrans("0123456789", "0000000000"))
+    )
+
+
 def _json_member_path(key: str) -> str:
     # Keep dots and brackets literal even when the name contains a quote.
     encoded = json.dumps(key, ensure_ascii=True)[1:-1].replace(r'\"', r'\u0022')
@@ -1636,19 +1649,6 @@ def _json_each_after_parse_sql(column: str, *, text_only: bool) -> str:
         if not text_only:
             source = f"CASE WHEN typeof({column}) = 'text' THEN {source} ELSE {column} END"
     return f"json_each({source})"
-
-
-def _needs_python_json(text: str) -> bool:
-    """Receiving SQLite TEXT checks UTF-8 even in unselected members.
-
-    SQLite can stop at a raw NUL and accepts integers beyond Python's
-    digit limit. Let json.loads decide on possible overflows and deep trees.
-    """
-    limit = sys.get_int_max_str_digits()
-    return "\x00" in text or text.count("[") + text.count("{") >= sys.getrecursionlimit() // 2 or (
-        0 < limit < len(text)
-        and "0" * (limit + 1) in text.translate(str.maketrans("0123456789", "0000000000"))
-    )
 
 
 def _python_json_fallback_sql(column: str) -> str:
@@ -1681,7 +1681,10 @@ def _knowledge_fields_sql(
         fallback = f" WHEN json_type({column}) != 'object' THEN {column}" + _python_json_fallback_sql(column)
     else:
         # Nonstandard numbers such as NaN must not be normalized to null.
-        fallback = f" WHEN typeof({column}) = 'text' AND NOT json_valid({column}) THEN {column}"
+        fallback = (
+            f" WHEN typeof({column}) = 'text' AND NOT json_valid({column})"
+            f" AND instr({column}, 'NaN') THEN {column}"
+        )
         if sqlite3.sqlite_version_info >= (3, 45):
             project += f" OR json_valid({column}, 8)"
             raw = f"CASE WHEN typeof({column}) = 'blob' THEN json({column}) ELSE {column} END"
@@ -1697,7 +1700,7 @@ def _knowledge_fields_sql(
     return (
         f"{values}, CASE WHEN {column} = '{{}}' THEN NULL"
         f" WHEN NOT ({project}) THEN {column}{fallback}"
-        " WHEN (SELECT count(*) > count(DISTINCT key) OR max(instr(key, char(0)))"
+        " WHEN (SELECT count(*) > count(DISTINCT CASE WHEN instr(key, char(0)) = 0 THEN key END)"
         f" FROM {members} WHERE key IN ({names}) OR instr(key, char(0)))"
         f" THEN {raw} END AS raw_{column}"
     )
@@ -3463,6 +3466,8 @@ class MemoryStore:
         shaping remain the readers' shared work. Recall already has content
         and identity from the same snapshot. Its selected records must still
         reject malformed sources and vectors before recording consumption.
+        History-free passage reads validate the whole source but need only
+        its digest version, even at levels where delivery hides that field.
         """
         fields = {"provenance": ("supersedes", "digest_version") if history else ("digest_version",)}
         columns = ["id", "decay_reason"]
@@ -3471,13 +3476,14 @@ class MemoryStore:
         if not for_recall:
             columns.extend(("level", "content", "scope", "decayed"))
 
+        strict = for_recall or not history
         checks = []
-        if for_recall or not history:
+        if strict:
             checks.append("source_traces")
             if self._node_embedding_column_present():
                 checks.append("embedding")
         if not history:
-            # Passage sources omit history but still require a readable source.
+            # Preserve SQLite TEXT decoding and the full reader's numeric conversions.
             checks.extend(("corrections", "context"))
             columns.extend((
                 "agent", "task", "timestamp", "last_accessed", "temporal_hint",
@@ -3495,7 +3501,7 @@ class MemoryStore:
         params = []
         for column, keys in fields.items():
             columns.append(_knowledge_fields_sql(
-                column, keys, params, strict=(for_recall or not history) and column == "provenance",
+                column, keys, params, strict=strict and column == "provenance",
             ))
         nodes: dict[str, dict[str, Any]] = {}
         for chunk in _node_read_batches(node_ids):
