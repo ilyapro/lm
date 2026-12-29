@@ -109,7 +109,7 @@ from typing import Any
 from .embeddings import _EVIDENCE_STOP_WORDS, surface_words
 from .models import Node, SourcePassage, duplicate_bearers
 from .resources import node_to_dict
-from .retrieval import RecallResult, _LexicalMatcher, _lexical_terms
+from .retrieval import RecallResult, _LexicalMatcher, _lexical_terms, _query_terms
 from .source_text import evidence_spans, passage_spans
 from .validity import validity_fields
 
@@ -617,7 +617,7 @@ def _relevant_excerpt(
         if len(units) == 1 or not query:
             return list(range(len(units)))
 
-        matcher = _LexicalMatcher(_lexical_terms(query))
+        matcher = _LexicalMatcher(_query_terms(query))
         identifiers = frozenset(matcher._identifier_terms)
         query_words = surface_words(query)
         words = set(query_words) - _EVIDENCE_STOP_WORDS
