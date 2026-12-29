@@ -533,6 +533,169 @@ def prove_empty(service, scans, scope):
     assert scans == []
 
 
+def test_broad_repair_and_confirmation_only_scan_changed_scopes(mcp, monkeypatch):
+    store = mcp.memory_store
+    service = MemoryRecallService(store)
+    scans = count_discovery(store, monkeypatch)
+    arguments = dict(query=QUERY, log_access=False, log_event=False)
+    store.append_trace(CONTENT, {"scope": ALPHA})
+    service.memory_recall(**arguments)
+    service.memory_recall(**arguments)
+    scans.clear()
+
+    with MemoryStore(store.db_path) as writer:
+        beta = writer.append_trace(QUERY, {"scope": BETA})
+    assert not store.node_chunks_are_current(beta.id)
+    first = service.memory_recall(**arguments)
+    assert store.node_chunks_are_current(beta.id)
+    assert scans == [BETA]
+    for _ in range(2):
+        assert service.memory_recall(**arguments) == first
+    assert scans == [BETA, BETA]
+
+    with store.transaction():
+        store.delete_node_chunks(beta.id)
+        store.update_node(beta.id, context={"scope": SCOPE})
+    scans.clear()
+    service.memory_recall(**arguments)
+    assert sorted(scans) == sorted([BETA, SCOPE])
+    assert store.node_chunks_are_current(beta.id)
+    scans.clear()
+    service.memory_recall(**arguments)
+    assert scans == [SCOPE]
+
+
+def test_broad_mixed_repairs_match_full_discovery(tmp_path, monkeypatch):
+    """Compare complete results, attempts and cyclic cursors on two independent stores."""
+    from itertools import count
+    from living_memory import storage
+
+    monkeypatch.setenv("LIVING_MEMORY_EMBEDDING_BACKEND", "hash")
+    monkeypatch.setenv("LIVING_MEMORY_CHUNK_TOKENIZER", "heuristic")
+    monkeypatch.setattr(retrieval, "LAZY_CHUNK_NODE_LIMIT", 3)
+    monkeypatch.setattr(storage, "_utc_now", lambda: "2026-01-03T00:00:00Z")
+
+    def scenario(store, full):
+        ids = count()
+        monkeypatch.setattr(storage, "new_ulid", lambda: f"{next(ids):026d}")
+        service = MemoryRecallService(store)
+        attempts = []
+        repair = store.refresh_pending_chunks
+
+        def record(node_id, *args, **kwargs):
+            attempts.append(node_id)
+            return repair(node_id, *args, **kwargs)
+
+        monkeypatch.setattr(store, "refresh_pending_chunks", record)
+        if full:
+            def complete(plan, encoder_id, after):
+                assert not plan.restricted
+                return store.list_unchunked_node_positions(
+                    after=after, encoder_id=encoder_id, limit=4,
+                )
+
+            monkeypatch.setattr(service, "_list_pending_chunks", complete)
+        arguments = dict(query=QUERY, log_access=False, log_event=False, max_results=20)
+        store.append_trace(CONTENT, {"scope": ALPHA})
+        service.memory_recall(**arguments)
+        service.memory_recall(**arguments)
+        scans = count_discovery(store, monkeypatch)
+        with store.transaction():
+            for i in reversed(range(13)):
+                node = store.create_node(
+                    level="trace", node_id=f"source-{i:02}", content=f"{QUERY} {i}",
+                    timestamp=f"2026-01-0{1 + i % 2}T00:00:00Z",
+                    context={"scope": (BETA, SCOPE, "global")[i % 3]},
+                    embedding=[1.0, 0.0] if i in (2, 5) else None,
+                )
+                if i == 5:
+                    store.connection.execute(
+                        "UPDATE node_chunk_embeddings SET content_fingerprint='stale' WHERE node_id=?",
+                        (node.id,),
+                    )
+        failures = deny_index(store, node)
+        history = []
+        for step in range(10):
+            if step == 6:
+                with store.transaction():
+                    store.connection.execute("DELETE FROM denied_index")
+            attempts.clear()
+            results = service.memory_recall(**arguments)
+            assert len(attempts) <= 3
+            history.append((results, tuple(attempts), service._pending_chunk_positions.get((None,))))
+        assert len(failures) >= 2
+        assert history[-1][1:] == ((), None)
+        assert not store.list_unchunked_node_positions(encoder_id=service.embedder.encoder_id(), scope=None)
+        if not full:
+            assert ALPHA not in scans and None not in scans[:-1]
+        return history
+
+    with MemoryStore(tmp_path / "full.sqlite3") as reference, MemoryStore(tmp_path / "delta.sqlite3") as store:
+        expected = scenario(reference, True)
+        assert scenario(store, False) == expected
+
+
+@pytest.mark.parametrize("gap", ["format", "unknown", "missing", "regression", "overflow", "encoder"])
+def test_broad_incomplete_proof_requires_full_discovery(mcp, monkeypatch, gap):
+    store = mcp.memory_store
+    service = MemoryRecallService(store)
+    scans = count_discovery(store, monkeypatch)
+    store.append_trace(CONTENT, {"scope": ALPHA})
+    prove_empty(service, scans, None)
+    if gap == "overflow":
+        monkeypatch.setattr(retrieval, "LAZY_CHUNK_SCOPE_LIMIT", 1)
+    with store.transaction():
+        if gap in ("format", "unknown"):
+            store.connection.execute(
+                "UPDATE metadata SET value=? WHERE key='chunk_scope_revision_format'",
+                ("5" if gap == "format" else "3",),
+            )
+        elif gap in ("missing", "regression", "overflow"):
+            node = store.append_trace(QUERY, {"scope": BETA})
+            if gap == "missing":
+                store.connection.execute("DELETE FROM metadata WHERE key=?", ("pending_scope_revision:" + BETA,))
+            elif gap == "regression":
+                store.connection.execute(
+                    "UPDATE metadata SET value='0' WHERE key=?", ("pending_scope_revision:" + ALPHA,),
+                )
+    service.refresh_pending_chunks(encoder_id=service.embedder.encoder_id() if gap == "encoder" else None)
+    assert scans == [None]
+    if gap in ("missing", "regression", "overflow"):
+        assert store.node_chunks_are_current(node.id)
+
+
+def test_broad_incremental_snapshot_and_rollback(mcp, monkeypatch):
+    store = mcp.memory_store
+    service = MemoryRecallService(store)
+    scans = count_discovery(store, monkeypatch)
+    store.append_trace(CONTENT, {"scope": ALPHA})
+    prove_empty(service, scans, None)
+    beta = store.append_trace(QUERY, {"scope": BETA})
+    with MemoryStore(store.db_path) as writer:
+        discover = store.list_unchunked_node_positions
+
+        def move(**kwargs):
+            writer.update_node(beta.id, context={"scope": ALPHA})
+            return discover(**kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "list_unchunked_node_positions", move)
+            service.refresh_pending_chunks()
+        assert scans == [BETA] and store.node_chunks_are_current(beta.id)
+        scans.clear()
+        service.refresh_pending_chunks()
+        assert set(scans) == {ALPHA, BETA}
+
+    with pytest.raises(RuntimeError), store.transaction():
+        store.append_trace("   ", {"scope": SCOPE})
+        service.refresh_pending_chunks()
+        raise RuntimeError
+    real = store.append_trace("Real work", {"scope": SCOPE})
+    scans.clear()
+    service.refresh_pending_chunks()
+    assert scans == [SCOPE] and store.node_chunks_are_current(real.id)
+
+
 def test_unrelated_scope_write_reuses_warmed_plan_with_identical_delivery(mcp, monkeypatch):
     store = mcp.memory_store
     scans = count_discovery(store, monkeypatch)
@@ -801,6 +964,7 @@ def test_writable_upgrade_seeds_scope_identity_and_preserves_vector_clocks(mcp, 
     with store.transaction():
         store.connection.execute("UPDATE metadata SET value='5' WHERE key='chunk_scope_revision_format'")
         store.connection.execute("DELETE FROM metadata WHERE key LIKE 'pending_scope_revision:%'")
+    pending_revision = store.pending_chunk_revision()
     vector_revisions = store.chunk_corpus_revisions()
     map_revision = store.recall_map_revision()
 
@@ -808,6 +972,7 @@ def test_writable_upgrade_seeds_scope_identity_and_preserves_vector_clocks(mcp, 
         format_version = upgraded.connection.execute(
             "SELECT value FROM metadata WHERE key='chunk_scope_revision_format'").fetchone()[0]
         assert format_version == "6"
+        assert upgraded.pending_chunk_revision() == pending_revision
         assert upgraded.chunk_corpus_revisions() == vector_revisions
         assert upgraded.recall_map_revision() == map_revision
         seeded = {
