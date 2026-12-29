@@ -932,8 +932,8 @@ def memory_teach(
                     "unique_agents": 1,
                     "usefulness_score": max(1.0, original.usefulness_score + 1.0),
                 }
-                corrective_trace = store._insert_node(
-                    level="trace", content=correction_text, context=context_data, stats=feedback,
+                corrective_trace = store.append_trace(
+                    correction_text, context_data, feedback=feedback,
                     node_id=preparation.corrective_id,
                 )
 

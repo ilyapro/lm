@@ -1365,10 +1365,21 @@ def _register_tools(
             # Knowledge and required recall feedback have one durable outcome.
             # Optional marks remain nonfatal, but roll back with a failed write.
             with store.transaction():
-                node, rejected_nodes = store._insert_trace_batch(
-                    content, context, feedback, alternatives or (),
+                rejected_nodes = []
+                if alternatives is None:
+                    node = store.append_trace(content, context, feedback=feedback)
+                    rejected_alternatives: list[Any] | None = None
+                else:
+                    node, rejected_nodes = store.append_trace_with_rejected_alternatives(
+                        content,
+                        context,
+                        feedback=feedback,
+                        alternatives_considered=alternatives,
+                    )
+                    rejected_alternatives = [rejected.id for rejected in rejected_nodes]
+                indexing = _index_written_traces(
+                    store, [node, *(n for n in rejected_nodes if not n.decayed)], prepared,
                 )
-                indexing = _index_written_traces(store, [node, *(n for n in rejected_nodes if not n.decayed)], prepared)
                 # Resolve explicit evidence before inferring consumption from prose.
                 marks = None
                 if has_explicit_marks(used, irrelevant):
@@ -1406,8 +1417,8 @@ def _register_tools(
                 "auto_consolidation": scheduled,
                 "auto_decay": auto_decay,
             }
-            if alternatives is not None:
-                response["rejected_alternatives"] = [rejected.id for rejected in rejected_nodes]
+            if rejected_alternatives is not None:
+                response["rejected_alternatives"] = rejected_alternatives
             if marks is not None:
                 response["feedback_marks"] = marks.summary()
             if indexing is not None:

@@ -262,12 +262,12 @@ def test_preparation_failure_is_local_to_one_normalized_alternative(mcp):
 
 def test_changed_source_cannot_receive_prepared_chunks(mcp, monkeypatch):
     store = mcp.memory_store
-    append = store._insert_trace_batch
+    append = store.append_trace
 
     def transform(content, *args, **kwargs):
         return append(content + " Additional stored condition.", *args, **kwargs)
 
-    monkeypatch.setattr(store, "_insert_trace_batch", transform)
+    monkeypatch.setattr(store, "append_trace", transform)
 
     async def scenario():
         async with Client(mcp) as client:

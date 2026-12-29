@@ -234,7 +234,7 @@ def test_pending_result_errors_abort_native_remember_before_knowledge_write(runt
     def no_write(*args, **kwargs):
         pytest.fail("knowledge write preceded the required pending result error")
 
-    monkeypatch.setattr(r.store, "_insert_trace_batch", no_write)
+    monkeypatch.setattr(r.store, "append_trace", no_write)
 
     async def scenario():
         async with Client(r.mcp) as client:
