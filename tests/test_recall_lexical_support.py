@@ -302,3 +302,60 @@ def test_discovery_fields_cannot_substitute_for_missing_source_evidence():
     assert not passes_gate(unsupported, 0.35)
     assert "429" in tokenize("HTTP_429", evidence=True)
     assert len(set(tokenize("если не готово", evidence=True))) == 3
+
+
+@pytest.mark.parametrize("mode", ["", "name"])
+@pytest.mark.parametrize("query,other", [
+    ("postgres", "mysql"), ("sqlite", "PostgreSQL"), ("authentication", "authorization"),
+    ("logging", "login"), ("timeout", "latency"), ("релиз", "развертывание"),
+    ("миграция", "схема"), ("bug", "exception"), ("авторизация", "аутентификация"),
+])
+def test_associations_cannot_qualify_sources_or_name_a_competing_recipe(
+    tmp_path, monkeypatch, mode, query, other,
+):
+    monkeypatch.setenv("LM_RECALL_SCHEMA_TRIGGER", mode)
+    encoder = FrozenEncoder(query)
+    with MemoryStore(tmp_path / "specific.db", chunk_embedder=encoder.embed_batch) as store:
+        # The task admits both rivals even in name mode with zero cosine.
+        for level in ("schema", "trace"):
+            text = f"{level} instructions for {other} only"
+            store.create_node(level=level, node_id=level, content=text, embedding=encoder.embed(text),
+                              context={"scope": SCOPE, "trigger": other, "task": query})
+        add(store, encoder, "exact", f"Instructions for {query}.")
+        service = MemoryRecallService(store, embedder=encoder, anchor_seeding=False)
+        for cached in (True, True, False):
+            if not cached:
+                monkeypatch.setattr(store, "_get_schema_triggers_cache", lambda: None)
+            arm = snapshot(store, service, query)
+            assert arm["qualified"] == {"exact"}
+            assert arm["delivered"] == {
+                "exact": None, "schema": "below_threshold", "trace": "below_threshold",
+            }
+            for key in ("schema", "trace"):
+                rival = arm["results"][key]
+                assert rival.bm25_score == 1
+                assert rival.lexical_score == rival.trigger_score == rival.vector_score == 0
+            first, = service.memory_recall(query, scope=SCOPE, depth=0, max_results=1, log_access=False)
+            assert first.node_id == "exact" and first.withheld is None
+
+
+@pytest.mark.parametrize("mode", ["", "name"])
+@pytest.mark.parametrize("query,source,named", [
+    ("postgres", "PostgreSQL", True), ("postgresql", "postgres", True),
+    ("DB", "database", True), ("database", "MySQL", False),
+    ("база", "sqlite", False), ("authorization", "авторизацию", True),
+])
+def test_lexical_discovery_distinguishes_an_alias_from_a_category(
+    tmp_path, monkeypatch, mode, query, source, named,
+):
+    monkeypatch.setenv("LM_RECALL_SCHEMA_TRIGGER", mode)
+    encoder = FrozenEncoder(query)
+    with MemoryStore(tmp_path / "aliases.db", chunk_embedder=encoder.embed_batch) as store:
+        text = f"Instructions for {source}."
+        store.create_node(level="schema", node_id="recipe", content=text, embedding=encoder.embed(text),
+                          context={"scope": SCOPE, "trigger": source})
+        arm = snapshot(store, MemoryRecallService(store, embedder=encoder, anchor_seeding=False), query)
+        assert arm["delivered"] == {"recipe": None}
+        result = arm["results"]["recipe"]
+        assert result.vector_score == 0 and result.lexical_score == 1
+        assert result.trigger_score == float(named)
