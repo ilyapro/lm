@@ -216,3 +216,15 @@ def test_insertion_keeps_full_source_identity(tmp_path, distinction):
         target = store.create_node(**second).id
         twins = [peer] if distinction in ("bookkeeping", "known_derivation") else []
         assert_outcome(store, target, [peer], twins)
+
+
+def test_direct_insert_compares_stored_embedding_provenance(tmp_path):
+    with storage.MemoryStore(tmp_path / "memory.sqlite3") as store:
+        plain = store.append_trace(CONTENT, CONTEXT)
+        args = dict(level="trace", content=CONTENT, context=CONTEXT,
+                    embedding=storage.EncodedVector([1.0, 0.0], "test:2"))
+        encoded = store.create_node(**args)
+        assert not store.get_node(plain.id).decayed
+        repeated = store.create_node(**args)
+        assert not store.get_node(plain.id).decayed
+        assert store.list_duplicate_replacements(encoded.id) == [repeated]

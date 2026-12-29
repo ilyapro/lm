@@ -392,3 +392,111 @@ def test_feedback_duplicate_failure_rolls_back_the_required_write(feedback_mcp):
     assert store.get_node(first_id).decay_reason == "duplicate_content"
     assert store.get_node(second_id).decayed is False
     assert store.get_recall_event(pending_recall["recall_event_id"]).feedback_trace_id == second_id
+
+
+@pytest.mark.parametrize("writer", ["remember", "decision", "teach"])
+def test_one_final_comparison_keeps_plain_and_recalled_sources(feedback_mcp, monkeypatch, writer):
+    from living_memory import query_anchors
+
+    store = feedback_mcp.memory_store
+    compare = store._retire_exact_copy_peers
+    seen = []
+
+    def observe(node):
+        if node.content == FACT:
+            assert store.connection.in_transaction
+            seen.append((node.id, node.source_traces))
+        return compare(node)
+
+    monkeypatch.setattr(store, "_retire_exact_copy_peers", observe)
+
+    async def scenario():
+        async with Client(feedback_mcp) as client:
+            source = (await call(client, "memory_remember", content=SOURCE, context=REPEAT_CONTEXT))["node"]["id"]
+            original = store.append_trace("An obsolete rule", REPEAT_CONTEXT)
+
+            async def write(**marks):
+                if writer == "teach":
+                    result = await call(client, "memory_teach", trace_id=original.id, correction=FACT,
+                                        context=REPEAT_CONTEXT, **marks)
+                    return result["corrective_trace"]["id"]
+                if writer == "decision":
+                    marks["alternatives_considered"] = [{"approach": "Skip", "reason": "Unsafe"}]
+                result = await call(client, "memory_remember", content=FACT, context=REPEAT_CONTEXT, **marks)
+                return result["node"]["id"]
+
+            plain = await write()
+            anchor = query_anchors.upsert_anchor(store, "manifest", SCOPE, [1.0, 0.0], [plain]).anchor
+            writes = []
+            for _ in range(2):
+                recalled = await call(client, "memory_recall", query=SOURCE, scope=SCOPE,
+                                      ambient_context=REPEAT_CONTEXT, depth=0, max_results=1)
+                assert [item["id"] for item in recalled["results"]] == [source]
+                writes.append(await write(used=[source]))
+            prior, current = writes
+            assert seen == [(plain, []), (prior, [source]), (current, [source])]
+            assert [store.get_node(key).decayed for key in (plain, prior, current)] == [False, True, False]
+            assert [store.count_node_chunks(key) for key in (plain, prior, current)] == [1, 0, 1]
+            assert [e.target_id for e in store.list_query_anchor_edges(anchor_id=anchor.id)] == [plain]
+            assert store.list_duplicate_replacements(plain) == []
+            assert [n.id for n in store.list_duplicate_replacements(prior)] == [current]
+            delivered = await call(client, "memory_recall", query=FACT, scope=SCOPE, depth=0, max_results=10)
+            assert {item["id"] for item in delivered["results"] if item["content"] == FACT} == {plain, current}
+            lookup = await call(client, "memory_lookup", node_ids=[plain, prior, current, original.id])
+            history = {item["id"]: item for item in lookup["results"]}
+            assert history[prior]["decayed"] and not history[plain]["decayed"]
+            if writer == "teach":
+                assert set(history[original.id]["superseded_by"]) == {plain, prior, current}
+
+    asyncio.run(scenario())
+
+
+def test_decision_repeats_keep_each_reason_with_its_owner(feedback_mcp):
+    store = feedback_mcp.memory_store
+    task = "Ship the build on Friday"
+
+    async def scenario():
+        async with Client(feedback_mcp) as client:
+            async def write(day=None, reason="office closed", **kwargs):
+                options = {"alternatives_considered": [{"approach": day, "reason": reason}]} if day else {}
+                return await client.call_tool("memory_remember", {
+                    "content": task, "context": REPEAT_CONTEXT, **options,
+                }, **kwargs)
+
+            def pair(response):
+                return response.data["node"]["id"], response.data["rejected_alternatives"][0]
+
+            old, rejected = pair(await write("Monday"))
+            store.connection.execute(f"""CREATE TRIGGER reject_copy BEFORE UPDATE OF decayed ON nodes
+                WHEN NEW.id = '{rejected}' AND NEW.decayed = 1
+                BEGIN SELECT RAISE(ABORT, 'alternative retirement fault'); END""")
+            before = list(store.connection.iterdump())
+            failure = await write("Monday", raise_on_error=False)
+            assert failure.is_error and "alternative retirement fault" in failure.content[0].text
+            assert list(store.connection.iterdump()) == before
+            assert not store.connection.in_transaction
+            store.connection.execute("DROP TRIGGER reject_copy")
+            monday, latest = pair(await write("Monday"))
+            tuesday, _ = pair(await write("Tuesday"))
+            plain = (await write()).data["node"]["id"]
+            for prior, current in ((old, monday), (rejected, latest)):
+                assert [n.id for n in store.list_duplicate_replacements(prior)] == [current]
+                assert store.count_node_chunks(prior) == 0
+                assert store.count_node_chunks(current) == 1
+            prompt = await client.get_prompt("memory://prompt/retrieval_context", {"task": task, "scope": SCOPE})
+            block = prompt.messages[0].content.text.split("decision_history:")[1]
+            assert block.count("Alternatives rejected: 1") == 2
+            assert plain not in block and old not in block
+            for key, day in ((monday, "Monday"), (tuesday, "Tuesday")):
+                assert block.count(day) == 1
+                assert day in block.split("id=" + key)[1].split("id=")[0]
+            recalled = await call(client, "memory_recall", query="Monday", scope=SCOPE, depth="decision")
+            assert [item["id"] for item in recalled["results"] if "Monday" in item["content"]] == [latest]
+            recall = await call(client, "memory_recall", query=task, scope=SCOPE, depth=0)
+            assert {item["id"] for item in recall["results"] if item["content"] == task} == {monday, tuesday, plain}
+            lookup = await call(client, "memory_lookup", node_ids=[old, rejected, monday, latest], view="full")
+            nodes = {item["id"]: item for item in lookup["results"]}
+            assert nodes[rejected]["context"]["rejected_for"] == old
+            assert nodes[latest]["context"]["rejected_for"] == monday
+
+    asyncio.run(scenario())
