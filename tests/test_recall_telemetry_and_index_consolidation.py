@@ -1069,16 +1069,6 @@ def test_recall_telemetry_prune_queries_avoid_temp_btree_and_match_fallback_pari
                 (cutoff_iso,),
             ),
             (
-                "orphan_explicit_credit",
-                store._safe_orphan_explicit_credit_query(present, "r.rid", present_indexes=present_idx, limit_clause=" LIMIT 10"),
-                (cutoff_iso,),
-            ),
-            (
-                "orphan_credit_ledger",
-                store._safe_orphan_credit_ledger_query(present, "r.rid", present_indexes=present_idx, limit_clause=" LIMIT 10"),
-                (cutoff_iso,),
-            ),
-            (
                 "dead_qi_zero",
                 "SELECT anchor_id, node_id FROM query_irrelevance WHERE weight <= 0.0 AND updated_at < ? LIMIT 10",
                 (cutoff_iso,),
@@ -1090,6 +1080,8 @@ def test_recall_telemetry_prune_queries_avoid_temp_btree_and_match_fallback_pari
                 (),
             ),
         ]
+        for table, sql in store._safe_orphan_credit_queries(present, present_idx, "r.rid"):
+            queries.append((table, f"{sql} LIMIT 10", (cutoff_iso,)))
         for idx, (pred, params) in enumerate(
             store._expired_map_observation_probes(present, present_idx, cutoff_iso, cutoff_hist)
         ):
