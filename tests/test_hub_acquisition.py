@@ -1,6 +1,7 @@
 """Grouped evidence keeps its values and ends before the anchor observation."""
 
 from contextlib import closing
+import hashlib
 import sqlite3
 from types import SimpleNamespace
 import weakref
@@ -8,6 +9,7 @@ import weakref
 import pytest
 
 from living_memory import hubs
+from living_memory.storage import recall_fingerprint
 
 
 @pytest.fixture(params=["diagnostic", "runtime"])
@@ -76,7 +78,7 @@ def seed(conn, *, events=True, anchors=True, empty=False):
     if anchors:
         conn.execute("CREATE TABLE query_anchors(scope, fingerprint, id)")
         conn.execute("INSERT INTO query_anchors VALUES (?, ?, 'a1')", (
-            "project:one", hubs.recall_fingerprint("Shared Вопрос", "project:one"),
+            "project:one", recall_fingerprint("Shared Вопрос", "project:one"),
         ))
     conn.commit()
 
@@ -172,8 +174,10 @@ def test_batched_identities_and_legacy_node_keys(monkeypatch, size):
         # Only the first two questions have the same exact scoped identity.
         conn.execute("INSERT INTO query_anchors VALUES ('global', 'shared', 'a2')")
         conn.execute("INSERT INTO query_anchors VALUES ('project:other', 'other', 'a3')")
-        monkeypatch.setattr(hubs, "recall_fingerprint",
-                            lambda q, scope: "shared" if q in ("question 0", "question 1") else "other")
+        def identity(query, scope):
+            return query, "shared" if query in ("question 0", "question 1") else "other"
+
+        monkeypatch.setattr(hubs, "recall_query_identity", identity)
         statements = []
         conn.set_trace_callback(statements.append)
         assert hubs.hub_counts(conn, min_queries=size) == [
@@ -184,7 +188,22 @@ def test_batched_identities_and_legacy_node_keys(monkeypatch, size):
         assert list(hubs._full(conn, size - 1, hubs.store_revision(conn)).hubs.items()) == [("1", "a")]
 
 
-def test_raw_values_reach_fingerprint_after_anchors(monkeypatch):
+@pytest.mark.parametrize("scope", [None, "", " repo:Ё\0 "])
+@pytest.mark.parametrize("query,collapsed", [
+    ("  Ё\u00a0\tΣ\0\ne\u0301\u2003", "Ё Σ\0 e\u0301"),
+    ("\r\n\t ", ""),
+    (17, "17"),
+    (2.5, "2.5"),
+    (b"bytes", "b'bytes'"),
+])
+def test_exact_query_identity_bytes(query, collapsed, scope):
+    payload = (collapsed + "\n" + (scope or "")).encode("utf-8")
+    expected = hashlib.sha256(payload).hexdigest()
+    assert hubs.recall_query_identity(query, scope) == (collapsed, expected)
+    assert recall_fingerprint(query, scope) == expected
+
+
+def test_raw_values_reach_identity_after_anchors(monkeypatch):
     values = [" Equal\té ", " Equal\té ", "Equal é", "equal é", "Equal e\u0301", 17, 2.5, b"bytes", None]
     with closing(sqlite3.connect(":memory:", factory=ObservedConnection)) as conn:
         seed(conn, empty=True)
@@ -194,15 +213,15 @@ def test_raw_values_reach_fingerprint_after_anchors(monkeypatch):
             conn.execute("INSERT INTO recall_feedback_marks VALUES ('n', ?, 'stamp', 1, 'irrelevant')", (index,))
         conn.commit()
         seen = []
-        original = hubs.recall_fingerprint
+        original = hubs.recall_query_identity
 
-        def fingerprint(query, scope):
+        def identity(query, scope):
             assert conn.anchor_reads == 1 and conn.grouped.closed
             seen.append(query)
             assert scope == "global"
             return original(query, scope)
 
-        monkeypatch.setattr(hubs, "recall_fingerprint", fingerprint)
+        monkeypatch.setattr(hubs, "recall_query_identity", identity)
         assert hubs.hub_counts(conn) == [hubs.HubCount("n", 7, 7, 9, "stamp", 0, 0, True)]
         assert seen == values[:-1]
         assert [type(value) for value in seen] == [type(value) for value in values[:-1]]
@@ -211,6 +230,8 @@ def test_raw_values_reach_fingerprint_after_anchors(monkeypatch):
 
 @pytest.mark.parametrize("custom", [False, True])
 def test_string_subclasses_and_custom_values_are_not_hashed(monkeypatch, custom):
+    conversions = []
+
     class Text(str):
         __hash__ = None
 
@@ -218,6 +239,7 @@ def test_string_subclasses_and_custom_values_are_not_hashed(monkeypatch, custom)
         __hash__ = None
 
         def __str__(self):
+            conversions.append(self)
             return "Shared Вопрос"
 
     value = Value() if custom else Text("Shared Вопрос")
@@ -230,16 +252,18 @@ def test_string_subclasses_and_custom_values_are_not_hashed(monkeypatch, custom)
             return row
 
         conn.row_factory = row_factory
-        original = hubs.recall_fingerprint
+        original = hubs.recall_query_identity
         seen = []
 
-        def fingerprint(query, scope):
+        def identity(query, scope):
             seen.append(query)
             return original(query, scope)
 
-        monkeypatch.setattr(hubs, "recall_fingerprint", fingerprint)
+        monkeypatch.setattr(hubs, "recall_query_identity", identity)
         assert len(hubs.hub_counts(conn)) == 2
-        assert seen and all(query is value for query in seen)
+        assert len(seen) == 2 and all(query is value for query in seen)
+        if custom:
+            assert conversions == seen
 
 
 def test_anchor_error_precedes_scope_normalization(read_evidence):

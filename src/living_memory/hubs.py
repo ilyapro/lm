@@ -61,7 +61,7 @@ import time
 from typing import Any
 
 from living_memory.scope import normalize_scope
-from living_memory.storage import recall_fingerprint
+from living_memory.storage import recall_query_identity
 
 #: ``LM_HUB_MIN_QUERIES`` default: distinct questions needed to call a node a hub.
 DEFAULT_HUB_MIN_QUERIES = 3
@@ -273,8 +273,8 @@ def _irrelevant_evidence(
             else:
                 query, scope = meta
                 scope = normalize_scope(scope or "global")
-                raw = f"query:{scope}\n{' '.join(str(query).split())}"
-                fp = recall_fingerprint(query, scope)
+                collapsed, fp = recall_query_identity(query, scope)
+                raw = f"query:{scope}\n{collapsed}"
                 anchor = f"anchor:{scope}\n{fp}" if fp in exact.get(scope, ()) else raw
             identities[event_id] = (raw, anchor)
         questions[node_id].append(identities[event_id])

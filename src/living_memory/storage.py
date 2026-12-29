@@ -1306,18 +1306,18 @@ def unpack_chunk_embedding(blob: bytes | memoryview, dimensions: int) -> list[fl
     return list(buffer)
 
 
-def recall_fingerprint(query: str, requested_scope: str | None) -> str:
-    """Stable identity for one exact recall request: (query, requested scope).
+def recall_query_identity(query: object, requested_scope: str | None) -> tuple[str, str]:
+    """Return the whitespace-collapsed query and its exact scoped fingerprint."""
 
-    SHA-256 over the whitespace-collapsed query plus the requested scope.
-    Query anchors and hubs share this identity. Exact-match only: no
-    semantic clustering and no content inspection beyond whitespace
-    normalization, so stored fingerprints stay stable across releases.
-    """
-
-    collapsed_query = " ".join(str(query).split())
+    collapsed = " ".join(str(query).split())
     scope_part = "" if requested_scope is None else str(requested_scope)
-    return hashlib.sha256(f"{collapsed_query}\n{scope_part}".encode("utf-8")).hexdigest()
+    return collapsed, hashlib.sha256(f"{collapsed}\n{scope_part}".encode("utf-8")).hexdigest()
+
+
+def recall_fingerprint(query: str, requested_scope: str | None) -> str:
+    """SHA-256 of the whitespace-collapsed query, newline and requested scope."""
+
+    return recall_query_identity(query, requested_scope)[1]
 
 
 @dataclass(frozen=True, slots=True)
