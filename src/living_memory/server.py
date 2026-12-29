@@ -2757,18 +2757,17 @@ def _schedule_recall_telemetry_prune(
             delay = store.next_recall_telemetry_prune_delay(
                 max_age_days=ttl_days, marks_only=marks_only,
             )
+        if delay is None:
+            return
+        if delay <= 0.0:
+            scheduler.request_recall_telemetry_prune()
+        else:
+            scheduler.schedule_recall_telemetry_prune(
+                delay_seconds=max(_BACKGROUND_RECALL_TELEMETRY_PRUNE_MIN_IDLE_SECONDS, delay),
+            )
     except Exception:
         logging.getLogger(__name__).warning(
-            "could not inspect recall telemetry retention", exc_info=True,
-        )
-        return
-    if delay is None:
-        return
-    if delay <= 0.0:
-        scheduler.request_recall_telemetry_prune()
-    else:
-        scheduler.schedule_recall_telemetry_prune(
-            delay_seconds=max(_BACKGROUND_RECALL_TELEMETRY_PRUNE_MIN_IDLE_SECONDS, delay),
+            "could not schedule recall telemetry retention", exc_info=True,
         )
 
 

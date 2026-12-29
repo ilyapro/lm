@@ -894,6 +894,20 @@ def test_rejected_mark_expiry_tracks_the_first_unprotected_timestamp(tmp_path: P
         assert not any(map(_is_write_sql, idle))
 
 
+def test_rejected_mark_deadline_competes_with_recall_expiry(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 29, tzinfo=UTC)
+    with MemoryStore(tmp_path / "earliest.sqlite3") as store:
+        store.record_feedback_marks([
+            {"node_id": n, "mark": "irrelevant", "marked_at": _hist_iso(now - timedelta(days=12))}
+            for n in ("first", "last")
+        ])
+        event = store.record_recall_event(query="synthetic", scope="global", results=[])
+        for age, days in ((13, 1), (10, 2)):
+            _backdate_recall_event(store, event.id, now - timedelta(days=age))
+            assert store.next_recall_telemetry_prune_delay(max_age_days=14, now=now) == days * 86400
+        assert store.prune_recall_telemetry(max_age_days=14, now=now + timedelta(days=2))["recall_feedback_marks"] == 1
+
+
 def test_rejected_marks_recheck_acceptance_time_and_max_id(tmp_path: Path, monkeypatch) -> None:
     now = datetime(2026, 12, 29, tzinfo=UTC)
     path = tmp_path / "race.sqlite3"

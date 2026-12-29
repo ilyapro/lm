@@ -8985,9 +8985,12 @@ class MemoryStore:
                 return 0.0
             marked = parse_timestamp(first)
             if marked is not None:
-                # The cutoff is exclusive and advances in whole UTC seconds.
-                due_at = marked + timedelta(days=ttl, seconds=1)
-                delays.append((due_at - current).total_seconds())
+                # Match the strict text cutoff. Fractional timestamps sort
+                # before the same whole second ending in Z.
+                second = marked.replace(microsecond=0)
+                if first >= second.isoformat().replace("+00:00", "Z"):
+                    second += timedelta(seconds=1)
+                delays.append(max(0.0, (second + timedelta(days=ttl) - current).total_seconds()))
         if marks_only:
             return min(delays, default=None)
         if check_due:
