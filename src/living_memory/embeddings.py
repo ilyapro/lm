@@ -143,58 +143,59 @@ _STOP_WORDS = _ENGLISH_STOP_WORDS | _RUSSIAN_STOP_WORDS
 # counterparts already survive the ordinary stop-word filter.
 _EVIDENCE_STOP_WORDS = _STOP_WORDS - {"без", "до", "если", "не", "при"}
 
-_SYNONYMS = {
+# Inflections, translations and equivalent spellings share one evidence term.
+_SPELLINGS = {
     "auth": "authentication",
     "authenticate": "authentication",
     "authenticated": "authentication",
     "authenticating": "authentication",
-    "authorization": "authentication",
-    "authorize": "authentication",
+    "authorization": "authorization",
+    "authorize": "authorization",
     "signin": "login",
-    "sign": "login",
-    "logged": "login",
-    "logging": "login",
+    "sign": "sign",
+    "logged": "logging",
+    "logging": "logging",
     "db": "database",
-    "postgres": "database",
-    "postgresql": "database",
-    "sqlite": "database",
-    "mysql": "database",
-    "migration": "schema",
-    "migrations": "schema",
+    "postgres": "postgresql",
+    "PostgreSQL": "postgresql",
+    "sqlite": "sqlite",
+    "MySQL": "mysql",
+    "migration": "migration",
+    "migrations": "migration",
     "deploy": "deployment",
     "deployed": "deployment",
     "deploying": "deployment",
-    "release": "deployment",
-    "released": "deployment",
-    "outage": "incident",
+    "release": "release",
+    "released": "release",
+    "outage": "outage",
     "incident": "incident",
     "failure": "failure",
     "failed": "failure",
     "failing": "failure",
     "fail": "failure",
-    "broken": "failure",
-    "bug": "failure",
+    "broken": "broken",
+    "bug": "bug",
     "error": "failure",
-    "exception": "failure",
-    "fault": "failure",
-    "problem": "failure",
-    "issue": "failure",
+    "exception": "exception",
+    "fault": "fault",
+    "problem": "problem",
+    "issue": "issue",
     "rootcause": "cause",
     "reason": "cause",
-    "because": "cause",
+    "because": "because",
     "caused": "cause",
     "causing": "cause",
     "requires": "require",
     "required": "require",
     "needed": "require",
     "needs": "require",
-    "dependency": "require",
-    "depends": "require",
+    "dependency": "dependency",
+    "depends": "dependency",
     "absent": "missing",
     "missing": "missing",
-    "latency": "slow",
-    "timeout": "slow",
-    "timeouts": "slow",
+    "latency": "latency",
+    "timeout": "timeout",
+    "timeouts": "timeout",
     "slowdown": "slow",
     "cache": "cache",
     "cached": "cache",
@@ -211,8 +212,8 @@ _SYNONYMS = {
     "tests": "test",
     "аутентификация": "authentication",
     "аутентификации": "authentication",
-    "авторизация": "authentication",
-    "авторизации": "authentication",
+    "авторизация": "authorization",
+    "авторизации": "authorization",
     "вход": "login",
     "входа": "login",
     "логин": "login",
@@ -224,9 +225,9 @@ _SYNONYMS = {
     "данных": "data",
     "данные": "data",
     "данными": "data",
-    "миграция": "schema",
-    "миграции": "schema",
-    "миграцию": "schema",
+    "миграция": "migration",
+    "миграции": "migration",
+    "миграцию": "migration",
     "схема": "schema",
     "схемы": "schema",
     "развертывание": "deployment",
@@ -234,8 +235,8 @@ _SYNONYMS = {
     "развертывании": "deployment",
     "деплой": "deployment",
     "деплоя": "deployment",
-    "релиз": "deployment",
-    "релиза": "deployment",
+    "релиз": "release",
+    "релиза": "release",
     "ошибка": "failure",
     "ошибки": "failure",
     "ошибку": "failure",
@@ -248,13 +249,13 @@ _SYNONYMS = {
     "упало": "failure",
     "падает": "failure",
     "падение": "failure",
-    "проблема": "failure",
-    "проблемы": "failure",
+    "проблема": "problem",
+    "проблемы": "problem",
     "причина": "cause",
     "причины": "cause",
-    "потому": "cause",
-    "зависимость": "require",
-    "зависимости": "require",
+    "потому": "because",
+    "зависимость": "dependency",
+    "зависимости": "dependency",
     "требует": "require",
     "нужен": "require",
     "нужна": "require",
@@ -263,8 +264,8 @@ _SYNONYMS = {
     "отсутствовала": "missing",
     "отсутствовал": "missing",
     "отсутствовало": "missing",
-    "таймаут": "slow",
-    "задержка": "slow",
+    "таймаут": "timeout",
+    "задержка": "latency",
     "медленно": "slow",
     "кеш": "cache",
     "кэша": "cache",
@@ -279,6 +280,55 @@ _SYNONYMS = {
     "теста": "test",
     "тесты": "test",
 }
+_TERM_FORMS = {form.lower(): term for form, term in _SPELLINGS.items()}
+
+# A specific source also supports a question about its broader category.
+# Neither a sibling nor the category alone identifies the specific term.
+_CATEGORIES = {
+    "postgresql": "database",
+    "sqlite": "database",
+    "mysql": "database",
+    "outage": "incident",
+}
+
+# Discovery and the persisted hash space also group related concepts.
+_SEARCH_FEATURES = {
+    **_CATEGORIES,
+    "authorization": "authentication",
+    "sign": "login",
+    "logging": "login",
+    "migration": "schema",
+    "release": "deployment",
+    "broken": "failure",
+    "bug": "failure",
+    "exception": "failure",
+    "fault": "failure",
+    "problem": "failure",
+    "issue": "failure",
+    "because": "cause",
+    "dependency": "require",
+    "timeout": "slow",
+    "latency": "slow",
+}
+
+
+def _search_features(forms: dict[str, str]) -> dict[str, str]:
+    return {form: _SEARCH_FEATURES.get(term, term) for form, term in forms.items()}
+
+
+_SYNONYMS = _search_features(_TERM_FORMS)
+
+# Conventional mixed-case spellings are single words within identifiers.
+_MIXED_CASE = tuple(form for form in _SPELLINGS if not form.islower())
+_MIXED_WORD = re.compile(r"(?<![^\W_])(?:" + "|".join(_MIXED_CASE) + r")(?![^\W_])")
+
+
+def _evidence_text(text: str) -> str:
+    for form in _MIXED_CASE:
+        if form in text:
+            return _MIXED_WORD.sub(lambda match: match[0].lower(), text)
+    return text
+
 
 _TOKEN_RE = re.compile(r"\w+", flags=re.UNICODE)
 _CAMEL_CASE_RE = re.compile(r"([a-z])([A-Z])")
@@ -525,9 +575,9 @@ def _stem_russian(token: str) -> str:
 
 
 def _build_cyrillic_stem_synonyms() -> dict[str, str]:
-    """Stem -> canonical token for every Cyrillic ``_SYNONYMS`` key.
+    """Stem -> canonical token for every Cyrillic ``_TERM_FORMS`` key.
 
-    A direct ``_SYNONYMS`` hit still wins (``_canonical_token`` looks the
+    A direct ``_TERM_FORMS`` hit still wins (``_canonical_token`` looks the
     surface form up first), so this only adds the inflections the table does
     not list: "базой" stems to "баз", the stem of the listed "база"/"базы"/
     "базе"/"базу", and reaches "database" through this map. A stem two keys
@@ -537,11 +587,11 @@ def _build_cyrillic_stem_synonyms() -> dict[str, str]:
 
     derived: dict[str, str] = {}
     conflicts: set[str] = set()
-    for key, value in _SYNONYMS.items():
+    for key, value in _TERM_FORMS.items():
         if key in _CYRILLIC_STEM_SYNONYM_SKIP or not _is_russian_token(key):
             continue
         stem = _stem_russian(key) if len(key) > 3 else key
-        if stem in _SYNONYMS:
+        if stem in _TERM_FORMS:
             continue
         previous = derived.get(stem)
         if previous is not None and previous != value:
@@ -556,7 +606,8 @@ def _build_cyrillic_stem_synonyms() -> dict[str, str]:
 #: to "пот", which is also the stem of "потом" ("later"), so a derived
 #: "пот" -> "cause" entry would relabel every "потом".
 _CYRILLIC_STEM_SYNONYM_SKIP = frozenset({"потому"})
-_CYRILLIC_STEM_SYNONYMS = _build_cyrillic_stem_synonyms()
+_CYRILLIC_STEM_FORMS = _build_cyrillic_stem_synonyms()
+_CYRILLIC_STEM_SYNONYMS = _search_features(_CYRILLIC_STEM_FORMS)
 
 
 def cyrillic_prefix_terms(text: str) -> list[str]:
@@ -1965,16 +2016,23 @@ def _offline_model_loading() -> Iterator[None]:
                 os.environ[name] = value
 
 
-def tokenize(text: str, *, evidence: bool = False) -> list[str]:
+def tokenize(text: str, *, evidence: bool = False, retain_details: bool = False) -> list[str]:
     """Normalize Unicode terms with shared splitting, synonyms and stemming.
 
-    Evidence retains numbers (including identifier components) and conditions.
-    The default features for search expansion and fallback vectors stay compact.
+    Evidence keeps specific terms, numbers and conditions. Search projects
+    those terms onto shared features only after canonicalization.
+    Anchor discovery retains numbers and conditions with ``retain_details``
+    while using the same feature projection as the compact hash tokenizer.
     Both modes reuse bounded, immutable canonical results keyed by effective
     Cyrillic policy; text bodies and output lists are never cached.
     """
 
-    return list(_canonical_tokens(_raw_tokens(text), evidence=evidence))
+    if evidence:
+        text = _evidence_text(text)
+    terms = _canonical_tokens(_raw_tokens(text), retain_details=evidence or retain_details)
+    if evidence:
+        return list(terms)
+    return [_SEARCH_FEATURES.get(term, term) for term in terms]
 
 
 def surface_words(text: str) -> list[str]:
@@ -1984,7 +2042,8 @@ def surface_words(text: str) -> list[str]:
 
 def distinct_evidence_tokens(text: str, *, cyrillic: bool | None = None) -> set[str]:
     """Canonical evidence terms, processing each distinct surface form once."""
-    return set(_canonical_tokens(set(_raw_tokens(text)), evidence=True, cyrillic=cyrillic))
+    forms = set(_raw_tokens(_evidence_text(text)))
+    return set(_canonical_tokens(forms, retain_details=True, cyrillic=cyrillic))
 
 
 def _raw_tokens(text: str) -> list[str]:
@@ -1997,10 +2056,10 @@ def _raw_tokens(text: str) -> list[str]:
 def _canonical_tokens(
     raw_tokens: Iterable[str],
     *,
-    evidence: bool,
+    retain_details: bool,
     cyrillic: bool | None = None,
 ) -> Iterator[str]:
-    stop_words = _EVIDENCE_STOP_WORDS if evidence else _STOP_WORDS
+    stop_words = _EVIDENCE_STOP_WORDS if retain_details else _STOP_WORDS
     canonical_fn = _canonical_token
     if canonical_fn is _DEFAULT_CANONICAL_TOKEN:
         if cyrillic is None:
@@ -2009,14 +2068,14 @@ def _canonical_tokens(
         uncached = cached.__wrapped__
         max_len = _CANONICAL_TOKEN_MAX_LENGTH
         for token in raw_tokens:
-            if token in stop_words or (not evidence and token.isdigit()):
+            if token in stop_words or (not retain_details and token.isdigit()):
                 continue
             canonical = cached(token, cyrillic) if len(token) <= max_len else uncached(token, cyrillic)
             if canonical and canonical not in stop_words:
                 yield canonical
         return
     for token in raw_tokens:
-        if token in stop_words or (not evidence and token.isdigit()):
+        if token in stop_words or (not retain_details and token.isdigit()):
             continue
         canonical = canonical_fn(token)
         if canonical and canonical not in stop_words:
@@ -2133,13 +2192,13 @@ _DEFAULT_CANONICAL_TOKEN = _canonical_token
 def _canonical_token_cached(token: str, cyrillic: bool) -> str:
     """Canonical form under an explicit policy, independent of environment."""
 
-    direct = _SYNONYMS.get(token)
+    direct = _TERM_FORMS.get(token)
     if direct is not None:
         return direct
     stemmed = _stem(token, cyrillic=cyrillic)
-    canonical = _SYNONYMS.get(stemmed)
+    canonical = _TERM_FORMS.get(stemmed)
     if canonical is None and cyrillic:
-        canonical = _CYRILLIC_STEM_SYNONYMS.get(stemmed)
+        canonical = _CYRILLIC_STEM_FORMS.get(stemmed)
     return stemmed if canonical is None else canonical
 
 

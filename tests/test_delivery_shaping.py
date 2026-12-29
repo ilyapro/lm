@@ -906,7 +906,7 @@ def test_lexical_excerpt_evidence(query, other, winner):
 
 
 @pytest.mark.parametrize("query,other", [
-    ("ae", "aeroplane"), ("v2", "v20"), ("the", "the"),
+    ("ae", "aeroplane"), ("v2", "v20"), ("the", "the"), ("postgres", "mysql"),
     ("deploy-42", "old/deploy-42"), ("deploy-42", "deploy-42.json"),
 ])
 def test_no_extra_credit_for_partial_matches(query, other):
