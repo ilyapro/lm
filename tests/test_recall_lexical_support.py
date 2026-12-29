@@ -158,6 +158,27 @@ def test_only_genuine_relation_delivers_the_body_or_a_residual_medoid(tmp_path, 
             assert [group.medoid.node_id for group in mapped.clusters] == (["leaf"] if supported else [])
 
 
+def test_weak_incoming_relation_preserves_only_an_independent_seed_claim(tmp_path, monkeypatch):
+    import living_memory.retrieval as retrieval
+
+    query = "alpha beta gamma delta"
+    encoder = FrozenEncoder(query)
+    with MemoryStore(tmp_path / "weak.sqlite3", chunk_embedder=encoder.embed_batch) as store:
+        add(store, encoder, "root", query)
+        add(store, encoder, "leaf", "alpha beta gamma")
+        store.create_connection("root", "leaf", "requires", weight=0.01)
+        service = MemoryRecallService(store, embedder=encoder, anchor_seeding=False)
+        direct = snapshot(store, service, query)
+        shared = snapshot(store, service, query, depth=1)
+        monkeypatch.setattr(retrieval, "GRAPH_SEED_LIMIT", 1)
+        neighbor = snapshot(store, service, query, depth=1)
+        for arm in (shared, neighbor):
+            assert arm["results"]["leaf"].source_graph_score == pytest.approx(0.0085)
+        assert shared["scores"]["leaf"] == direct["scores"]["leaf"] == pytest.approx(0.36)
+        assert shared["delivered"]["leaf"] is None
+        assert neighbor["delivered"]["leaf"] == "below_threshold"
+
+
 @pytest.mark.parametrize("depth", [2, "causal"])
 def test_genuine_relation_activation_survives_fts_competition(tmp_path, depth):
     query = "alpha beta gamma delta"
