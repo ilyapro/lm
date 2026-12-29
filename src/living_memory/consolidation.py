@@ -539,13 +539,15 @@ class _PreparedDigest:
         )
 
 
+_ContentIndex = tuple[list[float] | None, list[tuple[TextChunk, Sequence[float]]] | None]
+
+
 @dataclass(slots=True)
 class _DerivationPreparation:
     source_inputs: dict[str, _DigestSource]
     digests: dict[str | tuple[Any, ...], _PreparedDigest]
-    procedures: dict[str, tuple[list[float] | None, list[tuple[TextChunk, Sequence[float]]] | None]] = field(
-        default_factory=dict, kw_only=True,
-    )
+    # Caller-owned transactions without a detached retry leave indexing to recall.
+    procedures: dict[str, _ContentIndex] | None = field(default=None, kw_only=True)
 
 
 def _output_key(kind: str, scope: str, members: Sequence[Node], existing: Node | None) -> str | tuple[Any, ...]:
@@ -590,6 +592,9 @@ class _ProcedureIndexRequired(_DerivedOutputRequired):
         self.chunks = store.list_node_chunks(existing.id) if existing else []
 
     def _prepare(self, store: MemoryStore, preparation: _DerivationPreparation) -> None:
+        assert preparation.procedures is not None
+        if self.content in preparation.procedures:
+            return
         try:
             preparation.procedures[self.content] = store.prepare_content_index(
                 self.content, self.previous, self.chunks, batch_size=_ENCODE_BATCH,
@@ -702,10 +707,11 @@ def prepare_teach(
             confidence=min(0.5, 0.5 if confidence is None else float(confidence)),
             usefulness_score=max(1.0, original.usefulness_score + 1.0),
         )
+        nested = store.connection.in_transaction
         snapshots = _derivation_snapshots(store, trace_id, replacement=corrective)
 
     prepared = _prepare_derivation_digests(snapshots, store)
-    return _TeachPreparation(prepared.source_inputs, prepared.digests, corrective.id)
+    return _TeachPreparation(prepared.source_inputs, prepared.digests, corrective.id, procedures=None if nested else {})
 
 
 def prepare_forget(
@@ -717,8 +723,12 @@ def prepare_forget(
     with guard():
         if store.get_node(node_id) is None:
             raise KeyError(node_id)
+        nested = store.connection.in_transaction
         snapshots = _derivation_snapshots(store, node_id)
-    return _prepare_derivation_digests(snapshots, store)
+    preparation = _prepare_derivation_digests(snapshots, store)
+    if not nested:
+        preparation.procedures = {}
+    return preparation
 
 
 @dataclass(slots=True)
@@ -823,6 +833,8 @@ def memory_connect(
         snapshots = [] if nested else _derivation_snapshots(store, id_b, replacement=replacement)
 
     preparation = _prepare_derivation_digests(snapshots, store)
+    if not nested:
+        preparation.procedures = {}
     while True:
         try:
             with guard(), store.transaction():
@@ -847,7 +859,7 @@ def memory_forget(
     """Atomically forget a source and refresh its recorded derivatives."""
 
     nested = store.connection.in_transaction
-    preparation = preparation or _DerivationPreparation({}, {})
+    preparation = preparation or _DerivationPreparation({}, {}, procedures=None if nested else {})
     while True:
         try:
             with store.transaction():
@@ -872,7 +884,7 @@ def memory_teach(
     """Atomically correct a source and refresh its recorded derivatives."""
 
     nested = store.connection.in_transaction
-    preparation = preparation or _TeachPreparation({}, {}, new_ulid())
+    preparation = preparation or _TeachPreparation({}, {}, new_ulid(), procedures=None if nested else {})
     while True:
         try:
             with store.transaction():
@@ -1373,7 +1385,7 @@ def _refresh_derived_node(
 
 
 def _procedural_owners(
-    store: MemoryStore, scope: str | None = None,
+    store: MemoryStore,
 ) -> tuple[list[Node], dict[tuple[str, str], list[Node]]]:
     # A node belongs to its scope and recorded group key, never to a label:
     # groups share labels, and matching on one let a group take over another's
@@ -1381,7 +1393,7 @@ def _procedural_owners(
     # a group is its node, a later one a duplicate. A taught or superseded node
     # is historical; updating it would resurrect corrected content.
     triggered = store.get_nodes([
-        node_id for node_id, _trigger in store.schema_triggers(scope, strategy="procedural")
+        node_id for node_id, _trigger in store.schema_triggers(None, strategy="procedural")
     ])
     trigger_observation = _SourceObservation(store, ())
     if _can_prime(trigger_observation):
@@ -1499,7 +1511,7 @@ def _materialize_procedural_schemas(
             if created or schema is not existing:
                 schemas.append((schema, created))
 
-        preparation = _DerivationPreparation({}, {})
+        preparation = _DerivationPreparation({}, {}, procedures={})
         while True:
             try:
                 with step():
@@ -1508,11 +1520,14 @@ def _materialize_procedural_schemas(
                         # A concurrent pass can claim a new group while its
                         # windows are being encoded. Join the live owner.
                         if existing is None and _store_revision(store) != revision:
-                            _, current = _procedural_owners(store, group_scope)
-                            existing, *duplicates = current.get((group_scope, group_id)) or [None]
-                        revision = _store_revision(store)
+                            _, current = _procedural_owners(store)
+                            for group, owned in current.items():
+                                nodes.setdefault(group, owned)
+                            existing, *duplicates = nodes.get((group_scope, group_id)) or [None]
+                            revision = _store_revision(store)
                         write(existing, None if nested else preparation)
-                    revision = _store_revision(store)
+                    if existing is None:
+                        revision = _store_revision(store)
                 break
             except _ProcedureIndexRequired as needed:
                 needed.prepare(store, preparation)
@@ -1692,10 +1707,11 @@ def _create_or_update_schema(
     # Re-render from current sources on every retry. Only the exact text
     # determines the index, never reuse context, provenance or membership.
     embedding = chunks = None
-    if preparation is not None and (existing is None or existing.content != content):
-        if content not in preparation.procedures:
+    indices = preparation.procedures if preparation else None
+    if indices is not None and (existing is None or existing.content != content):
+        if content not in indices:
             raise _ProcedureIndexRequired(store, content, existing)
-        embedding, chunks = preparation.procedures[content]
+        embedding, chunks = indices[content]
 
     now = _utc_now()
     base_provenance = {
