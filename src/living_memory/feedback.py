@@ -515,7 +515,7 @@ def apply_pending_recall_feedback(
     reinforce_results: bool = True,
     preparation: Mapping[tuple[str, str], Sequence[float]] | None = None,
 ) -> ImplicitRecallFeedback:
-    """Attach recalls from compatible work and reinforce what the trace used.
+    """Finalize a newly inserted trace with the recalls from compatible work.
 
     Provenance is exhaustive: every resolvable result of every consumed event
     lands in ``recalled_nodes``/``source_traces``, because provenance records
@@ -531,6 +531,15 @@ def apply_pending_recall_feedback(
     Only derived query feedback failures are swallowed here.
     """
 
+    outcome = _apply_recall_feedback(store, trace, limit, reinforce_results, preparation)
+    store._retire_exact_copy_peers(outcome.trace)
+    return outcome
+
+
+def _apply_recall_feedback(
+    store: MemoryStore, trace: Node, limit: int, reinforce_results: bool,
+    preparation: Mapping[tuple[str, str], Sequence[float]] | None,
+) -> ImplicitRecallFeedback:
     events = store.pending_recall_events(
         scope=trace.scope,
         context=trace.context,
@@ -671,9 +680,6 @@ def apply_pending_recall_feedback(
     provenance["recalled_nodes"] = recalled_nodes
     provenance["source_traces"] = source_traces
     updated = store.update_node(trace.id, provenance=provenance)
-    # Recorded recall provenance is part of exact source identity, so a repeat
-    # write can become a copy only once this feedback update lands.
-    store._retire_exact_copy_peers(updated)
     # Anchor reinforcement is nonfatal; the caller owns the trace transaction.
     anchor_ids = _apply_query_feedback(store, anchor_work, preparation=preparation)
     return ImplicitRecallFeedback(

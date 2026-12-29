@@ -149,7 +149,7 @@ def test_peer_decode_precedes_lazy_identity_even_for_unknown_derivations(tmp_pat
             else:
                 with pytest.raises(TypeError, match="list indices"):
                     insert()
-        expected = []
+        expected = [("decode", "candidate")]  # INSERT RETURNING supplies the stored identity.
         for i, peer in enumerate(peers):
             expected.append(("decode", peer))
             if i == broken_index:
@@ -159,7 +159,6 @@ def test_peer_decode_precedes_lazy_identity_even_for_unknown_derivations(tmp_pat
             if not unknown:
                 expected.append(("identity", peer))
         if broken_index is None:
-            expected.append(("decode", "candidate"))  # create_node returns the stored node.
             assert_outcome(store, "candidate", peers)
         else:
             assert list(store.connection.iterdump()) == before

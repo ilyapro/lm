@@ -2699,7 +2699,7 @@ class MemoryStore:
         """
 
         with self.transaction():
-            return self._insert_node(
+            node = self._insert_node(
                 level=level,
                 content=content,
                 context=context,
@@ -2711,17 +2711,14 @@ class MemoryStore:
                 node_id=node_id,
                 timestamp=timestamp,
             )
+            self._retire_exact_copy_peers(node)
+            return node
 
     def _retire_exact_copy_peers(self, node: Node) -> list[str]:
         """Retire active exact copies of ``node`` inside the caller's transaction.
 
-        Selection preserves the insertion contract: the first same-fingerprint
-        peer triggers one identity for ``node``, and every decoded peer gets its
-        own comparison. ``node`` is the bearer; each older copy decays with
-        ``duplicate_content`` and one technical ``related`` edge points to it.
-        Insertion and finalized recall feedback both call this, so identity
-        completed by feedback retires the copies it now matches. A decode, edge
-        or update failure rolls back the enclosing required write.
+        Compare the stored node once its writer has finished recording source
+        facts. A decode, edge or update failure aborts the required write.
         """
 
         fingerprint = _content_fingerprint(node.content)
@@ -2812,13 +2809,6 @@ class MemoryStore:
         new_id = node_id or new_ulid()
         fingerprint = _content_fingerprint(content)
 
-        # Identity is compared before embedding provenance joins the stored row,
-        # so keep that pre-write snapshot for the shared peer reconciliation.
-        candidate = Node(
-            id=new_id, level=level, content=content, context=context_data,
-            provenance=dict(provenance_data), source_traces=source_traces,
-            corrections=corrections, scope=scope,
-        )
         content_vector = None if embedding is None else copy_vector(embedding)
         vector = (
             copy_vector(representative_embedding)
@@ -2892,7 +2882,6 @@ class MemoryStore:
         elif vector:
             self._write_node_chunks(new_id, content, fingerprint, content_vector)
 
-        self._retire_exact_copy_peers(candidate)
         return _node_from_row(row)
 
     def append_trace(
@@ -2919,48 +2908,58 @@ class MemoryStore:
         """Append one primary trace and rejected-alternative traces atomically."""
 
         alternatives = _normalize_rejected_alternatives(alternatives_considered)
-        if not alternatives:
-            return self.append_trace(content, context, feedback=feedback), []
-
-        rejected_nodes: list[Node] = []
         with self.transaction():
-            primary = self._insert_node(
+            primary, rejected = self._insert_trace_batch(content, context, feedback, alternatives)
+            self._retire_exact_copy_peers(primary)
+            return primary, rejected
+
+    def _insert_trace_batch(
+        self, content: str, context: Mapping[str, Any] | None,
+        feedback: Mapping[str, Any] | None, alternatives: Sequence[dict[str, str]],
+    ) -> tuple[Node, list[Node]]:
+        """Insert a decision. The caller completes the primary in this transaction."""
+        rejected_nodes: list[Node] = []
+        primary = self._insert_node(
+            level="trace",
+            content=content,
+            context=context,
+            stats=dict(feedback or {}),
+        )
+        base_context = dict(primary.context)
+        for alternative in alternatives:
+            approach = alternative["approach"]
+            reason = alternative["rejected_because"]
+            rejected_context = dict(base_context)
+            rejected_context["is_rejected_alternative"] = True
+            rejected_context["rejected_for"] = primary.id
+            rejected_context["approach"] = approach
+            rejected_stats = {
+                "confidence": max(0.0, min(1.0, primary.confidence * 0.5)),
+                "unique_agents": primary.unique_agents,
+                "usefulness_score": min(0.0, primary.usefulness_score),
+            }
+            rejected = self._insert_node(
                 level="trace",
-                content=content,
-                context=context,
-                stats=dict(feedback or {}),
+                content=_rejected_alternative_content(approach, reason),
+                context=rejected_context,
+                stats=rejected_stats,
             )
-            base_context = dict(primary.context)
-            for alternative in alternatives:
-                approach = alternative["approach"]
-                reason = alternative["rejected_because"]
-                rejected_context = dict(base_context)
-                rejected_context["is_rejected_alternative"] = True
-                rejected_context["rejected_for"] = primary.id
-                rejected_context["approach"] = approach
-                rejected_stats = {
-                    "confidence": max(0.0, min(1.0, primary.confidence * 0.5)),
-                    "unique_agents": primary.unique_agents,
-                    "usefulness_score": min(0.0, primary.usefulness_score),
-                }
-                rejected = self._insert_node(
-                    level="trace",
-                    content=_rejected_alternative_content(approach, reason),
-                    context=rejected_context,
-                    stats=rejected_stats,
-                )
-                self._insert_connection(
-                    rejected.id,
-                    primary.id,
-                    "contradicts",
-                    weight=1.0,
-                    metadata={
-                        "kind": REJECTED_ALTERNATIVE_KIND,
-                        "reason": reason,
-                        "approach": approach,
-                    },
-                )
-                rejected_nodes.append(rejected)
+            self._insert_connection(
+                rejected.id,
+                primary.id,
+                "contradicts",
+                weight=1.0,
+                metadata={
+                    "kind": REJECTED_ALTERNATIVE_KIND,
+                    "reason": reason,
+                    "approach": approach,
+                },
+            )
+            self._retire_exact_copy_peers(rejected)
+            rejected_nodes.append(rejected)
+
+        if not rejected_nodes:
+            return primary, []
 
         # Only a later same-content insert can retire an earlier row in this
         # batch. Re-read just those rows so each returned Node keeps the
