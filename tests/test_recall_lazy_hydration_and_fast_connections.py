@@ -370,7 +370,7 @@ def test_direct_selection_reads_the_ranked_source(tmp_path, monkeypatch, change)
 def test_late_map_and_full_tail_only_read_matching_sources(tmp_path, monkeypatch, repeatable, scope):
     path = tmp_path / "residual.db"
     with MemoryStore(path) as store, MemoryStore(path) as writer:
-        ids = ["first", "move", "text", "decay", "delete", "global", "keep"]
+        ids = ["first", "move", "text", "decay", "delete", "role", "task", "global", "keep"]
         nodes = {
             key: _seed_node(
                 store, key, level="concept", content=f"harbor alpha diagnostic {key}", confidence=0.95 - i * 0.1,
@@ -407,6 +407,8 @@ def test_late_map_and_full_tail_only_read_matching_sources(tmp_path, monkeypatch
         with writer.transaction():
             writer.update_node("move", context={"scope": "project:other", "procedure_id": "foreign"})
             writer.update_node("text", content="unrelated")
+            writer.update_node("task", context={"scope": SCOPE, "task": "another task"})
+            writer.update_node("role", context={"scope": SCOPE, "is_rejected_alternative": True})
             writer.soft_delete_node("decay")
             writer.delete_node_chunks("delete")
             writer.connection.execute("DELETE FROM nodes WHERE id='delete'")

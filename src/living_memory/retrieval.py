@@ -383,7 +383,7 @@ class _ResidualList(list["RecallResult"]):
             raw = list(super().__iter__())
             with self._service.store.read_snapshot():
                 if not in_selection:
-                    raw = self._service._current_candidates(raw, self._plan)
+                    raw = self._service._current_sources(raw, self._plan, deferred_only=True)
                 self._map_cache = self._service._prepare_residual_for_map(raw)
         return self._map_cache
 
@@ -1732,8 +1732,6 @@ class MemoryRecallService:
                     ))
                     for result in limited
                 ]
-            del candidates
-            if include_passages:
                 if resolve_passages is None:
                     ids = [result.scored_chunk_id for result in limited if result.scored_chunk_id]
                     passages = self.store.get_chunk_passages(ids) if ids else {}
@@ -1743,6 +1741,7 @@ class MemoryRecallService:
                     replace(result, semantic_passage=passages[result.scored_chunk_id])
                     if result.scored_chunk_id in passages else result for result in limited
                 ]
+            del candidates
             if project_results is not None:
                 limited = project_results(limited)
 
@@ -2520,12 +2519,23 @@ class MemoryRecallService:
             dict.fromkeys(node.id for node in nodes), plan, include_embedding=self.include_candidate_embeddings,
         )
 
-    def _current_candidates(self, results: list[RecallResult], plan: ScopePlan) -> list[RecallResult]:
-        """Only deferred bodies need a source check. Full nodes already belong to selection."""
-        current = self.store.current_recall_ids(
-            (r.node for r in results if isinstance(r.node, RecallCandidateNode)), plan,
-        )
-        return [r for r in results if not isinstance(r.node, RecallCandidateNode) or r.node_id in current]
+    def _current_sources(
+        self, results: list[RecallResult], plan: ScopePlan, *, deferred_only: bool = False,
+    ) -> list[RecallResult]:
+        """Recheck ranked source identity in the snapshot used for a delayed read."""
+        selected = {
+            r.node_id: r.node for r in results
+            if not deferred_only or isinstance(r.node, RecallCandidateNode)
+        }
+        live = self.store.get_recall_candidates(selected, plan)
+        stale = {
+            key for key, node in selected.items()
+            if (current := live.get(key)) is None
+            or current.scope != node.scope or current.level != node.level
+            or current.content != node.content or current.task != node.task
+            or current.is_rejected_alternative != _is_rejected_alternative_node(node)
+        }
+        return [r for r in results if r.node_id not in stale] if stale else results
 
     def _hydrate_results(
         self,
@@ -2535,25 +2545,24 @@ class MemoryRecallService:
         predicate: Callable[[RecallResult], bool] | None = None,
         delayed: bool = False,
     ) -> list[RecallResult]:
-        """Materialize full ``Node`` bodies for lightweight results in one batch."""
-        targets = [
-            result.node
-            for result in results
-            if isinstance(result.node, RecallCandidateNode)
-            and (predicate is None or predicate(result))
-        ]
-        if not targets:
+        """Materialize full nodes, retaining already selected bodies across callback writes."""
+        if delayed and not any(isinstance(r.node, RecallCandidateNode) for r in results):
             return results
-        if delayed:
-            with self.store.read_snapshot():
-                return self._hydrate_results(self._current_candidates(results, plan), plan)
-        hydrated = self._hydrate_nodes(targets, plan)
-        return [
-            result._with_node(hydrated[result.node_id])
-            if isinstance(result.node, RecallCandidateNode) and (predicate is None or predicate(result))
-            else result
-            for result in results
-        ]
+        with self.store.read_snapshot() if delayed else nullcontext():
+            if delayed:
+                results = self._current_sources(results, plan, deferred_only=True)
+            targets = [
+                r.node for r in results
+                if isinstance(r.node, RecallCandidateNode) and (predicate is None or predicate(r))
+            ]
+            if not targets:
+                return results
+            hydrated = self._hydrate_nodes(targets, plan)
+            return [
+                r._with_node(hydrated[r.node_id])
+                if isinstance(r.node, RecallCandidateNode) and (predicate is None or predicate(r))
+                else r for r in results
+            ]
 
     def _prepare_residual_for_map(self, results: list[RecallResult]) -> list[RecallResult]:
         """Populate only the structural, path, and journal-classification keys needed by RecallMapBuilder."""

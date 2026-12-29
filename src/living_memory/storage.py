@@ -3270,20 +3270,6 @@ class MemoryStore:
         with closing(self._recall_node_rows(node_ids, plan, columns="id")) as rows:
             return {str(row["id"]) for row in rows}
 
-    def current_recall_ids(
-        self, nodes: Iterable[Node | RecallCandidateNode], plan: ScopePlan,
-    ) -> set[str]:
-        """Match delayed reads to live ranked sources inside the consumer's snapshot."""
-        selected = {node.id: node for node in nodes}
-        columns = "id, scope, level, task, content"
-        with closing(self._recall_node_rows(selected, plan, columns=columns)) as rows:
-            return {
-                row["id"] for row in rows
-                if (node := selected[row["id"]]).scope == row["scope"]
-                and node.level == row["level"] and node.task == row["task"]
-                and node.content == row["content"]
-            }
-
     def get_recall_candidates(
         self, node_ids: Iterable[str], plan: ScopePlan,
     ) -> dict[str, RecallCandidateNode]:

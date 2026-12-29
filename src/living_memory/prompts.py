@@ -317,10 +317,9 @@ def select_decision_history(
         if not result.node.context.get("is_rejected_alternative") and plan.allows(result.node.scope)
     ]
     with store.read_snapshot():
-        primary_ids = (result.node_id for result in candidates)
         if not shared_snapshot:
-            primary_ids = store.current_recall_ids((result.node for result in candidates), plan)
-        by_primary = store.rejected_alternative_reasons(primary_ids, plan)
+            candidates = service._current_sources(candidates, plan)
+        by_primary = store.rejected_alternative_reasons((r.node_id for r in candidates), plan)
     selected: dict[str, DecisionHistory] = {}
     for result in candidates:
         node = result.node
