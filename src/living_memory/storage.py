@@ -8589,42 +8589,6 @@ class MemoryStore:
             f"WHERE m.recall_event_id = {alias}.id AND m.accepted = 1 AND m.mark = 'irrelevant')"
         )
 
-    def _expired_map_observation_where(
-        self,
-        present: set[str],
-        cutoff_iso: str,
-        cutoff_hist: str,
-        *,
-        present_indexes: set[str] | None = None,
-    ) -> tuple[str, list[Any]]:
-        idx_hint = (
-            " INDEXED BY idx_recall_events_id_created"
-            if present_indexes and "idx_recall_events_id_created" in present_indexes
-            else ""
-        )
-        parts = [
-            "(o.action = 'offer' AND ("
-            "(o.offered_at IS NOT NULL AND o.offered_at < ?) "
-            "OR NOT EXISTS (SELECT 1 FROM recall_events e WHERE e.id = o.event_id)"
-            "))",
-            "(o.action = 'recall' AND "
-            f"NOT EXISTS (SELECT 1 FROM recall_events e{idx_hint} "
-            "WHERE e.id = o.event_id AND e.created_at >= ?)"
-            ")",
-        ]
-        params: list[Any] = [cutoff_iso, cutoff_iso]
-        if RECALL_LOOKUP_EVENT_TABLE in present:
-            parts.append(
-                f"(o.action = 'lookup' AND ("
-                f"EXISTS (SELECT 1 FROM {RECALL_LOOKUP_EVENT_TABLE} l "
-                f"WHERE l.lookup_event_id = o.event_id AND l.occurred_at < ?) "
-                f"OR NOT EXISTS (SELECT 1 FROM {RECALL_LOOKUP_EVENT_TABLE} l "
-                f"WHERE l.lookup_event_id = o.event_id)"
-                f"))"
-            )
-            params.append(cutoff_hist)
-        return " OR ".join(parts), params
-
     def _expired_map_observation_probes(
         self,
         present: set[str],
@@ -8632,7 +8596,9 @@ class MemoryStore:
         cutoff_iso: str,
         cutoff_hist: str,
     ) -> list[tuple[str, tuple[Any, ...]]]:
-        """Decomposed covering-index predicates for expired/orphaned map observations."""
+        """Ordered, potentially overlapping predicates for expired or orphaned observations."""
+        if "recall_map_observations" not in present or "recall_events" not in present:
+            return []
         idx_hint = (
             " INDEXED BY idx_recall_events_id_created"
             if "idx_recall_events_id_created" in present_indexes
@@ -8879,10 +8845,10 @@ class MemoryStore:
                     """,
                     (cutoff_hist_event,),
                 ).fetchone()[0])
-        if "recall_map_observations" in present and "recall_events" in present:
-            probes = self._expired_map_observation_probes(
-                present, present_indexes, cutoff_iso, cutoff_hist,
-            )
+        probes = self._expired_map_observation_probes(
+            present, present_indexes, cutoff_iso, cutoff_hist,
+        )
+        if probes:
             union_sql = " UNION ".join(
                 f"SELECT o.position FROM recall_map_observations o WHERE {pred}"
                 for pred, _ in probes
@@ -9027,15 +8993,14 @@ class MemoryStore:
                 (cutoff_hist,),
             ).fetchone() is not None:
                 return 0.0
-            if "recall_map_observations" in present and "recall_events" in present:
-                for pred, probe_params in self._expired_map_observation_probes(
-                    present, present_indexes, cutoff_iso, cutoff_hist,
-                ):
-                    if self._conn.execute(
-                        f"SELECT 1 FROM recall_map_observations o WHERE {pred} LIMIT 1",
-                        probe_params,
-                    ).fetchone() is not None:
-                        return 0.0
+            for pred, probe_params in self._expired_map_observation_probes(
+                present, present_indexes, cutoff_iso, cutoff_hist,
+            ):
+                if self._conn.execute(
+                    f"SELECT 1 FROM recall_map_observations o WHERE {pred} LIMIT 1",
+                    probe_params,
+                ).fetchone() is not None:
+                    return 0.0
             if RECALL_FEEDBACK_MARKS_TABLE in present:
                 if "recall_events" in present and self._conn.execute(
                     self._redundant_orphan_used_marks_query(
@@ -9194,21 +9159,19 @@ class MemoryStore:
                 ).fetchall()
             ))
 
-        map_obs_positions: list[int] = []
-        if "recall_map_observations" in present and "recall_events" in present:
-            seen_obs: dict[int, None] = {}
-            for pred, probe_params in self._expired_map_observation_probes(
-                present, present_indexes, cutoff_iso, cutoff_hist,
+        obs_probes = self._expired_map_observation_probes(
+            present, present_indexes, cutoff_iso, cutoff_hist,
+        )
+        map_obs_positions: dict[int, None] = {}
+        for pred, probe_params in obs_probes:
+            remaining = batch_limit - len(map_obs_positions)
+            if not remaining:
+                break
+            for row in self._conn.execute(
+                f"SELECT o.position FROM recall_map_observations o WHERE {pred} LIMIT ?",
+                (*probe_params, remaining),
             ):
-                remaining_obs = batch_limit - len(seen_obs)
-                if remaining_obs <= 0:
-                    break
-                for row in self._conn.execute(
-                    f"SELECT o.position FROM recall_map_observations o WHERE {pred} LIMIT ?",
-                    (*probe_params, remaining_obs),
-                ).fetchall():
-                    seen_obs[int(row[0])] = None
-            map_obs_positions = list(seen_obs)
+                map_obs_positions[int(row[0])] = None
 
         dropped_mark_ids: list[int] = []
         orphan_used_mark_ids: list[int] = []
@@ -9384,25 +9347,18 @@ class MemoryStore:
                     counts["recall_history_events"] += int(cur.rowcount or 0)
 
             # 2. Expired or orphaned recall_map_observations.
-            if map_obs_positions and "recall_map_observations" in present:
-                obs_where, obs_params = self._expired_map_observation_where(
-                    present, cutoff_iso, cutoff_hist, present_indexes=present_indexes,
-                )
-                for offset in range(0, len(map_obs_positions), chunk_size):
-                    batch = map_obs_positions[offset : offset + chunk_size]
+            if map_obs_positions:
+                obs_where = " OR ".join(f"({pred})" for pred, _ in obs_probes)
+                obs_params = [param for _, params in obs_probes for param in params]
+                # Keep the recheck on position (rowid) instead of scanning each action index.
+                for batch in batched(map_obs_positions, chunk_size):
                     ph = ",".join("?" for _ in batch)
                     cur = self._conn.execute(
-                        f"""
-                        DELETE FROM recall_map_observations
-                        WHERE position IN ({ph})
-                          AND position IN (
-                              SELECT o.position FROM recall_map_observations o
-                              WHERE o.position IN ({ph}) AND ({obs_where})
-                          )
-                        """,
-                        (*batch, *batch, *obs_params),
+                        "DELETE FROM recall_map_observations AS o NOT INDEXED "
+                        f"WHERE o.position IN ({ph}) AND ({obs_where})",
+                        (*batch, *obs_params),
                     )
-                    counts["recall_map_observations"] += int(cur.rowcount or 0)
+                    counts["recall_map_observations"] += cur.rowcount
 
             # 3. Rejected marks and redundant orphaned accepted 'used' marks.
             if dropped_mark_ids and RECALL_FEEDBACK_MARKS_TABLE in present:
