@@ -533,3 +533,50 @@ def test_mcp_memory_recall_reduces_all_three_sql_hotspots_preserving_payload(
     assert batched["counts"]["vocab"] <= 6
     assert oracle["counts"]["vocab"] >= 20
     assert batched["counts"]["vocab"] * 3 <= oracle["counts"]["vocab"]
+
+
+def test_mcp_lookup_and_recall_preserve_payload_across_id_batches(tmp_path, monkeypatch):
+    monkeypatch.setenv("LIVING_MEMORY_EMBEDDING_BACKEND", "hash")
+    monkeypatch.setenv("LM_DECAY_SWEEP_INTERVAL_SEC", "0")
+    monkeypatch.setenv("LM_AUTO_CONSOLIDATE_POLICY", "off")
+    monkeypatch.setattr(storage, "_utc_now", lambda: "2026-01-03T00:00:00Z")
+    ids = [f"sample-{i:02}" for i in range(16)]
+    recall = dict(query="Zeta", scope="project:focus", depth=0, max_results=len(ids))
+
+    async def run(limit):
+        server = create_mcp_server(tmp_path / f"reads-{limit}.sqlite3")
+        store = server.memory_store
+        db = store.connection
+        try:
+            with store.transaction():
+                for index, key in enumerate(reversed(ids)):
+                    store.create_node(
+                        node_id=key, level="trace", content=f"Zeta calibration reading {index}",
+                        context={"scope": "project:focus", "tag": index}, timestamp="2026-01-01T00:00:00Z",
+                    )
+            responses = []
+            async with Client(server) as client:
+                if limit:
+                    db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, limit)
+                for name, args, expected in [
+                    ("memory_lookup", dict(node_ids=[*reversed(ids), "absent", ids[0]], context_key="tag"), 2),
+                    ("memory_lookup", dict(node_ids=ids, view="full"), 1),
+                    ("memory_recall", recall, 4),
+                    ("memory_recall", dict(recall, view="full"), 4),
+                ]:
+                    statements = []
+                    db.set_trace_callback(statements.append)
+                    result = dict((await client.call_tool(name, args)).data)
+                    db.set_trace_callback(None)
+                    if name == "memory_recall":
+                        assert result.pop("recall_event_id")
+                    assert result["count"] == len(ids)
+                    responses.append(result)
+                    reads = sum("FROM nodes WHERE id IN (" in q for q in statements)
+                    assert reads == (expected if limit else (2 if name == "memory_recall" else 1))
+            return responses
+        finally:
+            server.auto_consolidation.close()
+            store.close()
+
+    assert asyncio.run(run(None)) == asyncio.run(run(16))
