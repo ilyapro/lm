@@ -272,3 +272,86 @@ def test_batch_and_caller_snapshot_boundaries(tmp_path, method, transaction):
             assert store.connection.in_transaction is transaction
             assert set(read(store, method, ids)) == (set(ids) if transaction else set())
         assert not read(store, method, ids)
+
+
+@pytest.mark.parametrize("limit", [16, 999, 1005])
+def test_id_batches_use_every_available_binding_up_to_the_id_cap(tmp_path, limit):
+    with MemoryStore(tmp_path / "reads.sqlite3") as store, store.transaction():
+        nodes = seed(store, 6, mixed_scopes=True)
+        store.soft_delete_node(nodes[1].id)
+        keys = [n.id for n in nodes]
+        # Missing IDs sort before the real ones, so the last batch matters.
+        reads = [
+            (store.get_nodes, 0),
+            (store.get_node_endpoints, 0),
+            (store.get_node_contents, 0),
+            (store.get_node_provenance, 0),
+            (store.get_node_scopes, 0),
+            (store.get_recall_map_metadata, 0),
+            (store.get_recall_schema_dedup_metadata, 0),
+            (store.get_node_knowledge, 4),
+            (lambda ids: store.get_node_knowledge(ids, context_key="nested"), 6),
+            (lambda ids: store.get_node_knowledge(ids, for_recall=True), 4),
+            (lambda ids: store.get_node_knowledge(ids, history=False), 2),
+            (lambda ids: store.get_recall_nodes(ids, PLAN), 2),
+            (lambda ids: store.get_recall_node_ids(ids, PLAN), 2),
+            (lambda ids: store.get_recall_candidates(ids, PLAN), 2),
+            (lambda ids: store.get_recall_nodes(ids, resolve_scope()), 0),
+            (lambda ids: store.rejected_alternative_reasons(ids, PLAN), 2),
+        ]
+        db = store.connection
+        db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, limit)
+        for read, reserved in reads:
+            expected = read(keys)
+            capacity = min(999, limit - reserved)
+            for size, count in [(capacity, 1), (capacity + 1, 2)]:
+                ids = keys + [f"absent-{i}" for i in range(size - len(keys))]
+                statements = []
+                db.set_trace_callback(statements.append)
+                try:
+                    actual = read(iter([*reversed(ids), *keys]))
+                finally:
+                    db.set_trace_callback(None)
+                assert actual == expected
+                if isinstance(actual, dict):
+                    assert list(actual) == list(expected)
+                assert len(statements) == count
+
+
+def test_empty_and_impossible_batches_never_relax_admission(tmp_path):
+    with MemoryStore(tmp_path / "reads.sqlite3") as store, store.transaction():
+        keys = [n.id for n in seed(store, 2)]
+        for read, reserved in [
+            (store.get_nodes, 0),
+            (lambda ids: store.get_recall_nodes(ids, PLAN), 2),
+            (lambda ids: store.get_recall_candidates(ids, PLAN), 2),
+            (lambda ids: store.get_node_knowledge(ids, context_key="scope"), 6),
+        ]:
+            store.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, reserved + 1)
+            assert list(read(keys)) == keys
+            store.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, reserved)
+            assert read(iter(())) == {}
+            with pytest.raises(sqlite3.OperationalError, match="too many SQL variables"):
+                read(keys)
+        assert store.get_recall_nodes(keys, ScopePlan("global", ())) == {}
+
+
+def test_pre_admitted_rowids_need_no_scope_bindings(tmp_path, monkeypatch):
+    monkeypatch.setattr("living_memory.storage._ACTIVE_NODE_META_MIN_NODES", 0)
+    with MemoryStore(tmp_path / "reads.sqlite3") as store:
+        keys = [n.id for n in seed(store, 9)]
+        store.soft_delete_node(keys[-1])
+        store.update_node(keys[-2], context={"scope": "project:other"})
+        with store.transaction():
+            expected = store.get_recall_candidates(keys, PLAN)
+            metadata = store.get_recall_map_metadata(keys)
+        db = store.connection
+        db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 4)
+        queries = []
+        db.set_trace_callback(queries.append)
+        with store.read_snapshot():
+            actual = store.get_recall_candidates(reversed(keys * 2), PLAN)
+            assert list(actual.items()) == list(expected.items())
+            assert store.get_recall_map_metadata(reversed(keys * 2)) == metadata
+        assert sum("FROM nodes WHERE rowid IN (" in q for q in queries) == 4
+        assert sum("FROM nodes WHERE id IN (" in q for q in queries) == 1
