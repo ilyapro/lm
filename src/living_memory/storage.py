@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from array import array
 from collections import OrderedDict, deque
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from heapq import heappush, heappushpop, heapreplace, nlargest
 from itertools import batched, chain, groupby, pairwise
@@ -2116,8 +2117,7 @@ class _ActiveNodeMeta:
     Keyed on the narrow ``active_node_meta_revision`` domain counter (with legacy
     ``(data_version, total_changes)`` fallback on unmigrated snapshots) and never
     used inside uncommitted caller transactions. Restricted scope filters are cached
-    in a small LRU (reusing existing ``int``/``str`` keys) so SQLite UDFs call C
-    ``frozenset.__contains__``.
+    in a small LRU reusing existing ``int``/``str`` keys.
     """
 
     __slots__ = (
@@ -2188,12 +2188,12 @@ class _ActiveNodeMeta:
             self._id_sets.popitem(last=False)
         return result
 
-    def rowid_predicate(self, scopes: tuple[str, ...] | None) -> Callable[[int], bool]:
+    def allowed_rowids(self, scopes: tuple[str, ...] | None) -> Container[int]:
         if scopes is None:
-            return self.by_rowid.__contains__
+            return self.by_rowid
         if not scopes:
-            return _FALSE_ROWID_PREDICATE
-        return self._scope_rowid_set(scopes).__contains__
+            return ()
+        return self._scope_rowid_set(scopes)
 
     def allowed_ids(self, plan: ScopePlan) -> Mapping[str, str] | frozenset[str]:
         if not plan.restricted:
@@ -2207,8 +2207,22 @@ class _ActiveNodeMeta:
 _EMPTY_FROZENSET: frozenset[str] = frozenset()
 
 
-def _FALSE_ROWID_PREDICATE(_rowid: int) -> bool:
-    return False
+# SQLite cannot replace a function while any statement on the connection is
+# active. Bind membership only for the synchronous cursor doing the filtering.
+_read_filter: ContextVar[tuple[int, Container[Any]]] = ContextVar("read_filter", default=(0, ()))
+
+
+def _configure_reader(connection: sqlite3.Connection) -> None:
+    key = id(connection)
+
+    def admitted(value: int | str) -> bool:
+        owner, allowed = _read_filter.get()
+        return owner == key and value in allowed
+
+    register_file_evidence(connection)
+    connection.create_function("_lm_fts_ok", 1, admitted)
+    connection.create_function("_lm_node_ok", 1, admitted)
+    connection.row_factory = sqlite3.Row
 
 
 class MemoryStore:
@@ -2271,9 +2285,8 @@ class MemoryStore:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        register_file_evidence(self._conn)
+        _configure_reader(self._conn)
         self._conn.create_function("_lm_json_needs_check", 1, _json_needs_check)
-        self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
         # Must precede journal_mode = WAL on a brand-new database: WAL setup
         # allocates page 1 and would silently leave auto_vacuum = NONE.
@@ -4651,6 +4664,15 @@ class MemoryStore:
             cursor.close()
         return False
 
+    @contextmanager
+    def _filtered_cursor(self, allowed: Container[Any] | None) -> Iterator[sqlite3.Cursor]:
+        token = _read_filter.set((id(self._conn), allowed if allowed is not None else ()))
+        try:
+            with closing(self._conn.cursor()) as cursor:
+                yield cursor
+        finally:
+            _read_filter.reset(token)
+
     def _list_recall_connections_bulk(
         self,
         ids: list[str],
@@ -4679,7 +4701,6 @@ class MemoryStore:
             meta = self._get_active_node_meta() if use_fast_decode else None
             if meta is not None:
                 allowed = meta.allowed_ids(plan)
-                self._conn.create_function("_lm_node_ok", 1, allowed.__contains__)
                 if indexed:
                     adm_src = " AND _lm_node_ok(connections.target_id)"
                     adm_tgt = " AND _lm_node_ok(connections.source_id)"
@@ -4716,7 +4737,7 @@ class MemoryStore:
                 )
                 params = (*chunk, *chunk, *scopes)
 
-            with closing(self._conn.cursor()) as cursor:
+            with self._filtered_cursor(allowed) as cursor:
                 if use_fast_decode:
                     cursor.row_factory = None
                 for row in cursor.execute(sql, params):
@@ -4872,7 +4893,6 @@ class MemoryStore:
             meta = self._get_active_node_meta()
             if meta is not None:
                 allowed_active_ids = meta.allowed_ids(plan)
-                self._conn.create_function("_lm_node_ok", 1, allowed_active_ids.__contains__)
                 adm_left = " AND _lm_node_ok(connections.target_id)"
                 adm_right = " AND _lm_node_ok(connections.source_id)"
             else:
@@ -4897,9 +4917,8 @@ class MemoryStore:
         conn_cache: dict[str, Connection] = {}
         edge_cache: dict[str, RecallGraphEdge] = {}
         empty_cache_entry: _GraphEdgeCacheEntry = ((), (), True, None)
-        cursor = self._conn.cursor()
-        cursor.row_factory = None
-        try:
+        with self._filtered_cursor(allowed_active_ids) as cursor:
+            cursor.row_factory = None
             # Count a loop at both endpoints, before any admission or weight filters.
             incidences = (
                 "SELECT 1 FROM connections WHERE source_id = requested.id"
@@ -5154,8 +5173,6 @@ class MemoryStore:
                                 tuple(lo_rowids[u]) if u_tied else None,
                             ),
                         )
-        finally:
-            cursor.close()
         return result
 
     def record_access(self, node_id: str) -> Node:
@@ -6654,10 +6671,9 @@ class MemoryStore:
             groups[None] = []
         unnamed = groups.get(None)
         params: tuple[Any, ...] = (match,)
+        allowed = None
         if active_meta is not None:
-            self._conn.create_function(
-                "_lm_fts_ok", 1, active_meta.rowid_predicate(None if include_unnamed else scopes),
-            )
+            allowed = active_meta.allowed_rowids(None if include_unnamed else scopes)
             sql = (
                 "SELECT rowid, bm25(nodes_fts) FROM nodes_fts"
                 " WHERE nodes_fts MATCH ? AND _lm_fts_ok(rowid)"
@@ -6674,7 +6690,7 @@ class MemoryStore:
 
         by_rowid = active_meta.by_rowid if active_meta is not None else None
         cutoff = float("inf")
-        with closing(self._conn.cursor()) as cursor:
+        with self._filtered_cursor(allowed) as cursor:
             cursor.row_factory = None
             cursor.arraysize = 64
             cursor.execute(sql, params)

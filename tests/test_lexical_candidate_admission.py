@@ -620,11 +620,10 @@ def test_mixed_fts_keys_finish_scan_before_sql_fallback(tmp_path, monkeypatch):
             return super().execute(*args)
 
         def create_function(self, name, narg, func, **kwargs):
-            if name == "_lm_fts_ok" and self.fail:
-                self.fail = False
-
+            if name == "_lm_fts_ok":
                 def checked(rowid):
-                    if rowid == 200:
+                    if self.fail and rowid == 200:
+                        self.fail = False
                         raise ValueError("late failure")
                     return func(rowid)
 

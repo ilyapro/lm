@@ -14,12 +14,11 @@ import sqlite3
 import time
 
 from living_memory.embeddings import trim_process_heap
-from living_memory.relations import register_file_evidence
 from living_memory.config import MemoryConfig
 from living_memory.models import Node, RecallEvent, RetrievalWeights
 from living_memory.retrieval import MemoryRecallService
 from living_memory.scope import normalize_scope, scope_family
-from living_memory.storage import MemoryStore
+from living_memory.storage import MemoryStore, _configure_reader
 
 DEFAULT_LATENCY_QUERY = (
     "Living Memory hot recall latency baseline duplicate density feedback applied"
@@ -322,7 +321,7 @@ class ReadOnlyAuditStore(MemoryStore):
 
     def __init__(
         self,
-        connection: sqlite3.Connection,
+        connection: sqlite3.Connection | MemoryStore,
         *,
         db_path: str | Path = ":memory:",
         config: MemoryConfig | None = None,
@@ -331,9 +330,11 @@ class ReadOnlyAuditStore(MemoryStore):
         base_config = config or MemoryConfig()
         self.config = replace(base_config, db_path=Path(db_path))
         self.db_path = Path(db_path)
-        self._conn = connection
-        register_file_evidence(connection)
-        self._conn.row_factory = sqlite3.Row
+        if isinstance(connection, MemoryStore):
+            self._conn = connection.connection
+        else:
+            self._conn = connection
+            _configure_reader(connection)
         self._owns_connection = owns_connection
 
     @classmethod
@@ -346,12 +347,11 @@ class ReadOnlyAuditStore(MemoryStore):
         path = Path(db_path).expanduser()
         uri = f"file:{quote(str(path.resolve()), safe='/')}?mode=ro"
         connection = sqlite3.connect(uri, uri=True, check_same_thread=False)
-        connection.row_factory = sqlite3.Row
         return cls(connection, db_path=path, config=config, owns_connection=True)
 
     @classmethod
     def from_store(cls, store: MemoryStore) -> "ReadOnlyAuditStore":
-        return cls(store.connection, db_path=store.db_path, config=store.config)
+        return cls(store, db_path=store.db_path, config=store.config)
 
     def close(self) -> None:
         if self._owns_connection:

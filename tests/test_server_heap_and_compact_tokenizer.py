@@ -284,14 +284,10 @@ def test_active_node_meta_compact_predicates_and_scope_interning() -> None:
     assert meta.has_scope("project:a")
     assert not meta.has_scope("project:missing")
 
-    pred_all = meta.rowid_predicate(None)
-    assert pred_all(1) and pred_all(2) and pred_all(3) and not pred_all(99)
-    pred_one = meta.rowid_predicate(("project:a",))
-    assert pred_one(1) and not pred_one(2) and not pred_one(3)
-    pred_two = meta.rowid_predicate(("project:a", "global"))
-    assert pred_two(1) and pred_two(2) and not pred_two(3)
-    pred_empty = meta.rowid_predicate(())
-    assert not pred_empty(1)
+    assert set(meta.allowed_rowids(None)) == {1, 2, 3}
+    assert meta.allowed_rowids(("project:a",)) == {1}
+    assert meta.allowed_rowids(("project:a", "global")) == {1, 2}
+    assert not meta.allowed_rowids(())
 
     plan_broad = resolve_scope()
     plan_a = resolve_scope(scope="project:a")
