@@ -443,7 +443,10 @@ def test_trigger_found_schema_passes_through_the_live_path(
             log_access=False,
             log_event=False,
         )
-        by_id = {r.node.id: r for r in delivered + service.last_residual}
+        everything = delivered + service.last_residual
+        assert len(everything) > len(delivered)
+        assert all(isinstance(r.node, Node) for r in everything)
+        by_id = {r.node.id: r for r in everything}
     assert by_id[schema.id].trigger_score > 0.0
     assert gate_score(by_id[schema.id]) < 0.9
     assert schema.id in ids(delivered)

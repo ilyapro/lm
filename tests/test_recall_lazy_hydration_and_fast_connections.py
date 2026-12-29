@@ -365,6 +365,115 @@ def test_direct_selection_reads_the_ranked_source(tmp_path, monkeypatch, change)
         assert not store.connection.in_transaction
 
 
+@pytest.mark.parametrize("same", [True, False])
+def test_fresh_residual_comparison_reads_each_tail_once(tmp_path, monkeypatch, same):
+    with MemoryStore(tmp_path / "compare.db") as store:
+        service = MemoryRecallService(store, embedder=_StaticEncoder(), anchor_seeding=False)
+        for scope in (SCOPE, "project:other"):
+            for i in range(4):
+                _seed_node(store, f"{scope}-{i}", scope=scope, content=f"harbor alpha {i}")
+
+        batches = []
+        read = store.get_recall_nodes
+
+        def bodies(ids, plan, **kwargs):
+            batch = list(ids)
+            batches.append(batch)
+            return read(batch, plan, **kwargs)
+
+        monkeypatch.setattr(store, "get_recall_nodes", bodies)
+
+        def recall(scope):
+            service.memory_recall(
+                "harbor alpha", scope=scope, depth=0, max_results=1, log_access=False, repair_pending=False,
+            )
+            return service.last_residual
+
+        a = recall(SCOPE)
+        b = recall(SCOPE if same else "project:other")
+        assert a and b and len(a) == len(b) == 3
+        assert service.memory_recall("") == [] and service.last_residual == []
+        assert [len(batch) for batch in batches] == [1, 1]
+        assert (a == b, b == a, a == b) == (same, same, same)
+        assert [len(batch) for batch in batches] == [1, 1, 3, 3]
+        assert (a != b) == (b != a) == (not same)
+        rows = list(a)
+        assert rows == a == rows and a != tuple(rows)
+        assert a + b == rows + list(b)
+        assert a * 2 == 2 * a == rows * 2
+        assert [] < a <= rows and rows >= a > []
+        assert len(batches) == 4
+
+
+@pytest.mark.parametrize("first_read", ["copy", "plus", "reverse", "slice", "index", "repeat"])
+def test_residual_reads_filter_before_using_positions(tmp_path, first_read):
+    with MemoryStore(tmp_path / "positions.db") as store:
+        for i in range(5):
+            _seed_node(store, str(i), content=f"harbor alpha {i}", confidence=0.9 - i * 0.1)
+        service = MemoryRecallService(store, embedder=_StaticEncoder(), anchor_seeding=False)
+        delivered = service.memory_recall(
+            "harbor alpha", scope=SCOPE, depth=0, max_results=1, log_access=False, repair_pending=False,
+        )
+        tail = service.last_residual
+        expected = [r._with_node(store.get_node(r.node_id)) for r in service.last_query_relevance.ranked[2:]]
+        assert len(tail) == 4 and len(expected) == 3
+        store.update_node("1", context={"scope": "project:other"})
+        if first_read == "copy":
+            copied = tail.copy()
+            assert copied == expected
+            copied.clear()
+        elif first_read == "plus":
+            assert delivered + tail == delivered + expected
+        elif first_read == "reverse":
+            assert list(reversed(tail)) == expected[::-1]
+        elif first_read == "slice":
+            assert tail[::-1] == expected[::-1]
+        elif first_read == "index":
+            assert tail.index(expected[-1], -1) == 2
+        else:
+            assert 2 * tail == expected * 2
+        store.update_node("2", content="changed after reading")
+        assert list(tail) == expected
+        assert len(tail) == 3 and tail[-1] in tail and tail.count(expected[0]) == 1
+
+
+def test_failed_residual_read_rechecks_only_deferred_sources(tmp_path, monkeypatch):
+    path = tmp_path / "retry.db"
+    with MemoryStore(path) as store, MemoryStore(path) as writer:
+        nodes = [
+            _seed_node(store, str(i), content=f"harbor alpha {i}", confidence=0.9 - i * 0.1)
+            for i in range(4)
+        ]
+        service = MemoryRecallService(store, embedder=_StaticEncoder(), anchor_seeding=False)
+        service.memory_recall(
+            "harbor alpha", scope=SCOPE, depth=0, max_results=1, log_access=False, repair_pending=False,
+            select_results=lambda limited, residual, limit, relevance: (limited, residual),
+        )
+        tail = service.last_residual
+        read = store.get_recall_nodes
+
+        def fail(ids, plan, **kwargs):
+            assert list(ids) == ["2", "3"]
+            raise RuntimeError("interrupted read")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "get_recall_nodes", fail)
+            with pytest.raises(RuntimeError, match="interrupted read"):
+                tail.copy()
+        assert not store.connection.in_transaction
+        writer.update_node("1", content="changed after prefix capture")
+        writer.update_node("2", content="changed before retry")
+
+        def race(ids, plan, **kwargs):
+            assert store.connection.in_transaction
+            writer.update_node("3", content="changed during retry")
+            return read(ids, plan, **kwargs)
+
+        monkeypatch.setattr(store, "get_recall_nodes", race)
+        assert [r.node for r in tail.copy()] == [nodes[1], nodes[3]]
+        assert not store.connection.in_transaction
+
+
 @pytest.mark.parametrize("repeatable", [False, True])
 @pytest.mark.parametrize("scope", [SCOPE, None])
 def test_late_map_and_full_tail_only_read_matching_sources(tmp_path, monkeypatch, repeatable, scope):
