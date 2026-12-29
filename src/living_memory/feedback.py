@@ -980,16 +980,10 @@ def _mark_deliveries(
 ) -> dict[str, dict[str, Any]]:
     eligible = [mark for mark in marks if mark.reject_reason is None]
     reads = {mark.node_id: mark.map_lookup_id for mark in eligible if mark.map_lookup_id}
-    hits = _current_deliveries(
+    return _current_deliveries(
         store, [mark.node_id for mark in eligible if not mark.map_lookup_id],
-        transport, occurred_at, context=context, query_inputs_only=query_inputs_only,
+        transport, occurred_at, context=context, query_inputs_only=query_inputs_only, map_reads=reads,
     )
-    if reads and transport:
-        instant = _lookup_instant(storage_module._utc_now() if occurred_at is None else occurred_at)
-        if instant is not None:
-            hits.update(store.map_read_deliveries(reads, transport, context,
-                        instant - _lookup_credit_window(), instant, _LOOKUP_CREDIT_EVENT_LIMIT))
-    return hits
 
 
 def _current_deliveries(
@@ -997,9 +991,10 @@ def _current_deliveries(
     occurred_at: str | datetime | None,
     *, context: Mapping[str, Any] | None = None,
     query_inputs_only: bool = False, include_credit: bool = False,
+    map_reads: Mapping[str, str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     requested = tuple(node_ids)
-    if not transport_session_id or not requested:
+    if not transport_session_id or not (requested or map_reads):
         return {}
     instant = _lookup_instant(
         storage_module._utc_now() if occurred_at is None else occurred_at
@@ -1009,7 +1004,7 @@ def _current_deliveries(
     return store._select_deliveries(
         transport_session_id, requested, earliest=instant - _lookup_credit_window(),
         latest=instant, limit=_LOOKUP_CREDIT_EVENT_LIMIT, context=context,
-        query_inputs_only=query_inputs_only, include_credit=include_credit,
+        query_inputs_only=query_inputs_only, include_credit=include_credit, map_reads=map_reads,
     )
 
 
@@ -1078,7 +1073,7 @@ def apply_explicit_marks(
             except Exception:
                 _LOG.warning("explicit source verification failed", exc_info=True)
                 rejected = dict.fromkeys(versions, "unconfirmed")
-            current = {row["node_id"] for row in store.current_map_reads(reads)} if reads else set()
+            current = {row["node_id"] for row in store.current_map_reads(reads, include_query=False)} if reads else set()
             for mark in marks:
                 if not mark.accepted:
                     continue

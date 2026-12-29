@@ -5732,14 +5732,10 @@ class MemoryStore:
         earliest: datetime, latest: datetime, limit: int,
     ) -> dict[str, dict[str, Any]]:
         """Resolve returned references against eligible events and the exact read version."""
-        with self.transaction():
-            with self._recent_delivery_events(transport, context, limit) as events:
-                eligible = {row["id"] for row in events if _in_delivery_window(row, earliest, latest)}
-            return {
-                row["node_id"]: {**dict(row), "rank": None, "result": {}}
-                for row in self.current_map_reads(reads)
-                if row["event_id"] in eligible and _in_delivery_window(row, earliest, latest)
-            }
+        return self._select_deliveries(
+            transport, (), earliest=earliest, latest=latest, limit=limit, context=context,
+            query_inputs_only=False, include_credit=False, public=True, map_reads=reads,
+        )
 
     def changed_node_sources(self, versions: Mapping[str, SourceVersion]) -> dict[str, str]:
         """Check a batch against current source metadata without reading bodies."""
@@ -5753,10 +5749,13 @@ class MemoryStore:
         return {key: reason for key, scope, digest in rows
                 if (reason := versions[key].mismatch(scope, digest))}
 
-    def current_map_reads(self, reads: Mapping[str, str]) -> list[sqlite3.Row]:
+    def current_map_reads(
+        self, reads: Mapping[str, str], *, include_query: bool = True,
+    ) -> list[sqlite3.Row]:
         """Read only receipts whose scope and content version still match."""
+        metadata = "e.query, e.scope," if include_query else ""
         return self._conn.execute(
-            f"""SELECT r.node_id, r.event_id, e.query, e.scope, l.occurred_at AS created_at
+            f"""SELECT r.node_id, r.event_id, {metadata} l.occurred_at AS created_at
                 FROM json_each(?) AS request
                 JOIN recall_map_reads AS r ON r.node_id = request.key AND r.lookup_id = request.value
                 JOIN {RECALL_LOOKUP_EVENT_TABLE} AS l
@@ -5812,13 +5811,16 @@ class MemoryStore:
         self, transport_session_id: str | None, node_ids: Iterable[str], *,
         earliest: datetime, latest: datetime, limit: int, context: Mapping[str, Any] | None,
         query_inputs_only: bool, include_credit: bool, public: bool = False,
+        map_reads: Mapping[str, str] | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Select ranked results for application or query inputs for preparation.
 
+        Exact map reads name their own event and have no rank. They share
+        the caller window and query projection with ordinary deliveries.
         Public store calls retain both event metadata and ranked results.
         """
         remaining = set(node_ids)
-        if not transport_session_id or not remaining or limit <= 0:
+        if not transport_session_id or not (remaining or map_reads) or limit <= 0:
             return {}
         # Membership uses SQLite's first node_id key; hit insertion below uses
         # Python's last key. As in pending_recall_query_inputs, keep raw ID JSON
@@ -5865,10 +5867,15 @@ class MemoryStore:
         ):
             hits: dict[str, dict[str, Any]] = {}
             by_event: dict[int, list[dict[str, Any]]] = {}
+            eligible: dict[str, int] = {}
             remaining_json = None
             for event in events:
                 if not _in_delivery_window(event, earliest, latest):
                     continue
+                if map_reads:
+                    eligible[event["id"]] = event["event_rowid"]
+                    if not remaining:
+                        continue
                 if remaining_json is None:
                     remaining_json = _json_dumps(sorted(remaining))
                 rows = self._conn.execute(
@@ -5894,8 +5901,21 @@ class MemoryStore:
                             by_event.setdefault(event["event_rowid"], []).append(hit)
                 finally:
                     rows.close()
-                if not remaining:
+                if not remaining and not map_reads:
                     break
+            if map_reads:
+                for row in self.current_map_reads(map_reads, include_query=False):
+                    rowid = eligible.get(row["event_id"])
+                    if rowid is None or not _in_delivery_window(row, earliest, latest):
+                        continue
+                    hit = {}
+                    if ranked:
+                        hit.update(event_id=row["event_id"], rank=None, result={})
+                    if public:
+                        hit.update(created_at=row["created_at"], node_id=row["node_id"])
+                    if public or query_inputs_only:
+                        by_event.setdefault(rowid, []).append(hit)
+                    hits[row["node_id"]] = hit
             # One query per selection, one text per winning event in this snapshot.
             if by_event:
                 for row in self._conn.execute(
