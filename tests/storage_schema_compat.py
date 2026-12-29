@@ -14,8 +14,7 @@ from typing import Any
 
 PENDING_RECALL_INDEXES = {
     "idx_recall_pending_task_session",
-    "idx_recall_pending_transport_task_session",
-    "idx_recall_pending_transport_session",
+    "idx_recall_pending_transport_missing",
 }
 
 RETIRED_RECALL_INDEXES = {
@@ -25,6 +24,8 @@ RETIRED_RECALL_INDEXES = {
     "idx_recall_events_requested_scope_pending_created",
     "idx_recall_events_scope_pending_created",
     "idx_recall_pending_transport",
+    "idx_recall_pending_transport_task_session",
+    "idx_recall_pending_transport_session",
     "idx_recall_pending_session",
 }
 

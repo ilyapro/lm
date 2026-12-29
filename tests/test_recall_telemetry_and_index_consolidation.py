@@ -103,6 +103,15 @@ def test_recall_events_index_consolidation_migration_and_plans(tmp_path: Path) -
             CREATE INDEX idx_recall_pending_session
                 ON recall_events(COALESCE(session_id, ''), created_at DESC)
                 WHERE feedback_applied = 0;
+            DROP INDEX idx_recall_pending_transport_missing;
+            CREATE INDEX idx_recall_pending_transport_session
+                ON recall_events(transport_session_id, created_at)
+                WHERE feedback_applied = 0 AND transport_session_id IS NOT NULL AND transport_session_id != ''
+                AND (session_id IS NULL OR session_id = '');
+            CREATE INDEX idx_recall_pending_transport_task_session
+                ON recall_events(transport_session_id, COALESCE(session_id, ''), created_at)
+                WHERE feedback_applied = 0 AND transport_session_id IS NOT NULL AND transport_session_id != ''
+                AND (task IS NULL OR task = '');
             DROP INDEX idx_recall_events_session_created;
             CREATE INDEX idx_recall_events_session_created
                 ON recall_events(session_id, created_at DESC);
