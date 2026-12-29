@@ -169,7 +169,7 @@ def node_to_dict(node: Node) -> dict[str, Any]:
         "context": dict(node.context),
         "stats": node.stats,
         "provenance": {
-            **dict(node.provenance),
+            **{key: value for key, value in node.provenance.items() if key != "digest_spans"},
             "source_traces": list(node.source_traces),
             "corrections": list(node.corrections),
         },

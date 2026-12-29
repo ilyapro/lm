@@ -115,7 +115,7 @@ def test_preparation_keeps_whole_source_token_order_and_passage_signals(content)
     assert list(prepared.tokens) == list(expected)
     assert Counter(prepared.tokens).most_common(12) == Counter(expected).most_common(12)
     assert prepared.passages == [
-        (content[start:end], c._significant_tokens(content[start:end]))
+        (content[start:end], c._significant_tokens(content[start:end]), start)
         for start, end, _ in passage_spans(content)
     ]
 

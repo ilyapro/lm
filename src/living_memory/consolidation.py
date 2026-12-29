@@ -36,6 +36,7 @@ import logging
 import os
 import re
 
+from living_memory.digest import record_selections
 from living_memory.decay import DecayResult, apply_decay
 from living_memory.chunking import TextChunk
 from living_memory.edge_derivation import DERIVED_FROM_ANNOTATION, DERIVED_FROM_KIND
@@ -527,6 +528,7 @@ consolidate = memory_consolidate
 class _PreparedDigest:
     sources: tuple[tuple[str, str], ...]
     best_id: str
+    selections: list[tuple[int, str, int]]
     content: str
     cluster_key: str
     scope: str
@@ -2828,6 +2830,7 @@ def _write_cluster_concept(
         "consolidated_at": consolidated_at,
         "strategy": strategy,
     }
+    record_selections(provenance, scope, digest, members, source_traces, prepared_digest.selections)
     provenance["source_selection"] = assessment.provenance()
     with store.transaction():
         if existing is None:
@@ -2857,7 +2860,7 @@ class _DigestSource:
     id: str
     content: str
     tokens: set[str]
-    passages: list[tuple[str, set[str]]]
+    passages: list[tuple[str, set[str], int]]
 
 
 def _digest_sources(
@@ -2879,10 +2882,12 @@ def _prepare_digest(
     tokens: Counter[str] = Counter()
     for source in sources:
         tokens.update(source.tokens)
+    selections: list[tuple[int, str, int]] = []
     return _PreparedDigest(
         sources=tuple((member.id, member.content) for member in members),
         best_id=best.id,
-        content=_synthesize_digest(members, best=best, prepared_sources=sources),
+        selections=selections,
+        content=_synthesize_digest(members, best=best, prepared_sources=sources, selections=selections),
         cluster_key=_cluster_key(_TraceCluster(scope, list(members), tokens)),
         scope=scope,
     )
@@ -2903,7 +2908,7 @@ def _prepare_digest_sources(sources: Sequence[Node]) -> list[_DigestSource]:
                 if token is not None:
                     tokens.add(token)
                     passage_tokens.add(token)
-            passages.append((passage, {token for token in passage_tokens if token}))
+            passages.append((passage, {token for token in passage_tokens if token}, start))
         # Keep the whole-source insertion order used by _significant_tokens:
         # Counter's equal-count ordering also determines the retrieval label.
         prepared.append(_DigestSource(source.id, source.content, {token for token in tokens if token}, passages))
@@ -2916,6 +2921,7 @@ def _synthesize_digest(
     best: Node,
     max_chars: int = DIGEST_MAX_CHARS,
     prepared_sources: Sequence[_DigestSource] | None = None,
+    selections: list[tuple[int, str, int]] | None = None,
 ) -> str:
     """Select complete source passages within a deterministic digest budget.
 
@@ -2931,6 +2937,8 @@ def _synthesize_digest(
     if max_chars <= 0:
         return ""
     if len({source.content for source in sources}) <= 1 and len(best.content) <= max_chars:
+        if selections is not None and best.content:
+            selections.append((len(best.content), best.id, 0))
         return best.content
 
     prepared = prepared_sources if prepared_sources is not None else _prepare_digest_sources(sources)
@@ -2950,6 +2958,8 @@ def _synthesize_digest(
 
     lines = [lead] if lead else []
     length = len(lead)
+    if selections is not None and lead:
+        selections.append((length, best.id, len(best.content) - len(best.content.lstrip())))
     while True:
         added = False
         for source in ordered:
@@ -2957,14 +2967,17 @@ def _synthesize_digest(
             remaining = max_chars - length - separator_length
             if remaining <= 0:
                 break
-            passage = _most_distinctive_passage(
+            choice = _most_distinctive_passage(
                 source.passages, covered_significant, covered_raw, included_passages,
                 max_chars=remaining,
             )
-            if passage is None:
+            if choice is None:
                 continue
+            passage, offset = choice
             lines.append(passage)
             length += separator_length + len(passage)
+            if selections is not None:
+                selections.append((length, source.id, offset))
             covered_significant |= _significant_tokens(passage)
             covered_raw.update(_raw_tokens(passage))
             included_passages.add(passage)
@@ -2994,23 +3007,23 @@ def _digest_lead(content: str, *, max_chars: int = DIGEST_MAX_CHARS) -> str:
 
 
 def _most_distinctive_passage(
-    passages: Sequence[tuple[str, set[str]]],
+    passages: Sequence[tuple[str, set[str], int]],
     covered_significant: set[str],
     covered_raw: set[str],
     included_passages: set[str],
     *,
     max_chars: int,
-) -> str | None:
-    best_passage: str | None = None
+) -> tuple[str, int] | None:
+    best_passage: tuple[str, int] | None = None
     best_rank: tuple[int, int, int] | None = None
-    for index, (passage, tokens) in enumerate(passages):
+    for index, (passage, tokens, offset) in enumerate(passages):
         if passage in included_passages or len(passage) > max_chars:
             continue
         raw = set(_raw_tokens(passage))
         rank = (-len(tokens - covered_significant), -len(raw - covered_raw), index)
         if best_rank is None or rank < best_rank:
             best_rank = rank
-            best_passage = passage
+            best_passage = passage, offset
     return best_passage
 
 
@@ -3337,6 +3350,7 @@ def _write_global_promotion(
         getattr(existing, key) == value for key, value in stats.items()
     ):
         return existing
+    record_selections(provenance, "global", digest, project_sources, source_concepts, prepared_digest.selections)
     provenance.pop("active_promoted_from", None)
     provenance.pop("active_source_concepts", None)
     prepared_digest = _derived_digest(
