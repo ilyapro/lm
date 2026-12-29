@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import json
@@ -896,7 +897,7 @@ def test_orphan_credits_recheck_each_source_before_deletion(
 
         def delay_use(*, immediate=False):
             if immediate:
-                with sqlite3.connect(path) as writer:
+                with closing(sqlite3.connect(path, isolation_level=None)) as writer:
                     writer.execute("UPDATE recall_feedback_marks SET marked_at = ?", (_hist_iso(now),))
             return transaction(immediate=immediate)
 
