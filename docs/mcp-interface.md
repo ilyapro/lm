@@ -302,7 +302,7 @@ identity — see
 When `alternatives_considered` is supplied, ingest also creates one ordinary
 trace node per rejected alternative and connects each rejected trace to the
 primary trace with a `contradicts` edge whose metadata includes
-`kind: "rejected_alternative"` and the non-empty rejection `reason`. The
+`kind: "rejected_alternative"`, the rejected `approach` and its `reason`. The
 response adds `rejected_alternatives: ["node id", ...]`. Rejected alternatives
 reuse the primary trace scope and task, set
 `context.is_rejected_alternative: true`, and start with confidence no greater
@@ -1124,7 +1124,9 @@ skills:
 decision_history:
 1. id=<node> scope=project:alpha confidence=0.50 score=...
    Used /api/goals/create after /api/switch
-   Alternatives rejected: 2 (misses canonical marker; requires JIRA env)
+   Alternatives rejected: 2
+   {"approach":"Edit goal files directly","reason":"misses canonical marker"}
+   {"approach":"Create from ticket","reason":"requires JIRA env"}
 END ACTIVE MEMORY CONTEXT
 ```
 
@@ -1147,7 +1149,20 @@ scope. The `skills:` section appears only when the
 task tokens cover a schema's `trigger`; when no procedural patterns match the
 query, the section is omitted entirely. The optional `decision_history`
 section appears only when task recall finds primary traces with rejected
-alternatives.
+alternatives. Its limit counts decisions. For each qualified decision the
+prompt shows one JSON object per rejection, in descending edge weight and
+creation time with insertion order breaking ties. Quotes, line breaks and
+separators inside either string belong to that field.
+
+Each pair comes from one incoming `contradicts` edge of kind
+`rejected_alternative` with a nonempty reason. Only active, in-scope sources
+marked `is_rejected_alternative` count. The prompt checks source visibility
+before decoding the edge. This is recorded decision history. It neither
+requires an independent task match for the alternative nor includes the
+alternative node's body. A missing, blank or non-string approach gives
+`"approach":null` and a `content_ref` for `memory_lookup`. A superseded
+alternative retains its history with `content_ref`, `superseded:true` and
+the in-scope direct correction IDs in `superseded_by` (possibly empty).
 
 The three selectors run separate recalls with their own limits, depth, ranking
 and qualification, sharing one `MemoryRecallService` for query and corpus
@@ -1164,8 +1179,9 @@ run before the runtime lock. Selectors run under the lock with
 The direct Python selectors return `ContextConcept`, `ContextSchema` and
 `DecisionHistory` entries with the same `withheld` field as `RecallResult`.
 Their source nodes remain available for identity and validity; consumers must
-respect `withheld` before using source content. Withheld decision entries have
-no derived reasons. `format_retrieval_context` renders these entries as the
+respect `withheld` before using source content. `DecisionHistory.alternatives`
+holds a tuple of `RejectedAlternative(source_id, approach, reason)` records.
+For withheld decisions the tuple is empty. `format_retrieval_context` renders these entries as the
 explicit references described above.
 
 ## Node Payload Contract

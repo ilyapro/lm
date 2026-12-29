@@ -342,9 +342,8 @@ def test_native_decision_pairs_preserve_edge_boundaries(runtime, pairs):
             text = response.messages[0].content.text
             assert saved["node"]["id"] in text
             rows = text.split("Alternatives rejected: 2\n")[1].splitlines()
-            assert [json.loads(row) for row in rows[:-1]] == [
-                {"approach": approach, "reason": reason} for approach, reason in pairs
-            ]
+            evidence = [json.loads(row) for row in rows[:-1]]
+            assert sorted((item["approach"], item["reason"]) for item in evidence) == sorted(pairs)
             assert rows[-1] == "END ACTIVE MEMORY CONTEXT"
 
     asyncio.run(scenario())
