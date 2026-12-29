@@ -818,16 +818,15 @@ class _CompactUnigramTokenizer:
             for match in _WS_NONEMPTY_RE.finditer(norm):
                 for tid, s, e in segment("\u2581" + match.group()):
                     ids.append(tid)
-                    if not need_offsets:
-                        if len(ids) == limit:
-                            return
-                        continue
-                    # A standalone metaspace shares the first character.
-                    start = match.start() + max(0, s - 1)
-                    end = match.start() + max(1, e - 1)
-                    if alignment is not None:
-                        start, end = alignment[start][0], alignment[end - 1][1]
-                    offs.append((seg_offset + start, seg_offset + end))
+                    if need_offsets:
+                        # A standalone metaspace shares the first character.
+                        start = match.start() + max(0, s - 1)
+                        end = match.start() + max(1, e - 1)
+                        if alignment is not None:
+                            start, end = alignment[start][0], alignment[end - 1][1]
+                        offs.append((seg_offset + start, seg_offset + end))
+                    if len(ids) == limit:
+                        return
 
         if self._added_re is None:
             emit_segment(text, 0)
@@ -840,8 +839,8 @@ class _CompactUnigramTokenizer:
                 tid = added_map[match.group().strip()]
                 if len(ids) != limit:
                     ids.append(tid)
-                if need_offsets:
-                    offs.append((match.start(), match.end()))
+                    if need_offsets:
+                        offs.append((match.start(), match.end()))
                 pos = match.end()
             if pos < len(text):
                 emit_segment(text[pos:], pos)
@@ -873,7 +872,15 @@ class _CompactUnigramTokenizer:
         content_limit = max(0, limit - 2)
         seqs: list[list[int]] = []
         longest = 0
-        split_word = cache(self._viterbi) if len(texts) > 1 else None
+        cached = cache(self._viterbi) if len(texts) > 1 else self._viterbi
+
+        def split_word(piece: str) -> list[tuple[int, int, int]]:
+            # A boundary word can be arbitrarily large. Segment it whole,
+            # but retain only vocabulary-sized words for the batch.
+            if len(piece) > self._max_char_len:
+                return self._viterbi(piece)
+            return cached(piece)
+
         for text in texts:
             core_ids, _ = self._encode_core(
                 text, need_offsets=False, limit=content_limit, split_word=split_word,
