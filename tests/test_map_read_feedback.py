@@ -203,7 +203,8 @@ def test_mixed_marks_read_only_the_winning_event_per_pass(runtime, monkeypatch, 
     asyncio.run(scenario())
 
 
-def test_map_query_follows_both_times_and_is_shared_across_receipts(runtime, monkeypatch):
+@pytest.fixture
+def receipts(runtime):
     _, store, clock = runtime
     nodes = [store.append_trace(text, {"scope": SCOPE}) for text in ("first", "second")]
     event = store.record_recall_event(
@@ -216,16 +217,45 @@ def test_map_query_follows_both_times_and_is_shared_across_receipts(runtime, mon
         store, event.id, lookup,
         [{"id": n.id, "scope": SCOPE, "content": n.content} for n in nodes], "reader", clock[0],
     )
-    reads = dict.fromkeys(ids, lookup)
+    return event, dict.fromkeys(ids, lookup), list(refs.values())
+
+
+def test_resolution_keeps_one_snapshot_and_writer_rechecks(runtime, receipts, monkeypatch):
+    _, store, _ = runtime
+    event, _, refs = receipts
+    header = store.get_recall_event_header
+
+    def change_transport(event_id):
+        with sqlite3.connect(store.db_path) as writer:
+            writer.execute("""UPDATE recall_events SET transport_session_id = 'other',
+                              query = CAST(X'FF' AS TEXT) WHERE id = ?""", (event_id,))
+        return header(event_id)
+
+    monkeypatch.setattr(store, "get_recall_event_header", change_transport)
+    marks = feedback.resolve_explicit_marks(store, refs, None, "reader")
+    assert [mark.event.query for mark in marks] == [event.query, event.query]
+    applied = feedback.apply_explicit_marks(
+        store, refs, None, via_tool="memory_recall", source_id="carrier",
+        transport_session_id="reader", resolved=marks,
+    )
+    assert applied.summary()["by_reason"] == {"not_delivered": 2}
+    assert len(applied.mark_ids) == 2
+    assert not store.credited_node_ids(event.id)
+
+
+def test_map_query_follows_both_times_and_is_shared_across_receipts(runtime, receipts, monkeypatch):
+    _, store, clock = runtime
+    event, reads, refs = receipts
+    monkeypatch.setenv("LM_LOOKUP_CREDIT_WINDOW_SECONDS", "86400")
     instant = feedback._lookup_instant(clock[0])
     rows = store.current_map_reads(reads)
     hits = store.map_read_deliveries(reads, "reader", None, instant, instant, 1)
     assert hits == {row["node_id"]: dict(row, rank=None, result={}) for row in rows}
-    assert hits[ids[0]]["query"] is hits[ids[1]]["query"] == event.query
+    assert [hit["query"] for hit in hits.values()] == [event.query, event.query]
 
     def prepare():
         return feedback._feedback_queries(
-            store, used=None, irrelevant=list(refs.values()), transport_session_id="reader",
+            store, used=None, irrelevant=refs, transport_session_id="reader",
             occurred_at=clock[0], context=None, lookup_ids=None, trace_content=None, trace_context=None,
         )
 
@@ -240,7 +270,7 @@ def test_map_query_follows_both_times_and_is_shared_across_receipts(runtime, mon
         patch.setattr(store.connection, "text_factory", decode)
         assert list(prepare().values()) == ["shared query"]
         assert len(texts) == 1
-        marks = feedback.resolve_explicit_marks(store, list(refs.values()), None, "reader")
+        marks = feedback.resolve_explicit_marks(store, refs, None, "reader")
         assert len(texts) == 2
         assert all(m.accepted and m.event.query == event.query and m.rank is None for m in marks)
 
@@ -249,7 +279,7 @@ def test_map_query_follows_both_times_and_is_shared_across_receipts(runtime, mon
     with pytest.raises(sqlite3.OperationalError, match="UTF-8"):
         prepare()
     with pytest.raises(sqlite3.OperationalError, match="UTF-8"):
-        feedback.resolve_explicit_marks(store, list(refs.values()), None, "reader")
+        feedback.resolve_explicit_marks(store, refs, None, "reader")
     for table, field in (("recall_events", "created_at"), ("recall_lookup_events", "occurred_at")):
         for outside in ("2025-12-31T11:59:59Z", "2026-01-01T12:00:01Z"):
             with store.transaction():

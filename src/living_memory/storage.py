@@ -5753,6 +5753,8 @@ class MemoryStore:
         self, reads: Mapping[str, str], *, include_query: bool = True,
     ) -> list[sqlite3.Row]:
         """Read only receipts whose scope and content version still match."""
+        if not reads:
+            return []
         metadata = "e.query, e.scope," if include_query else ""
         return self._conn.execute(
             f"""SELECT r.node_id, r.event_id, {metadata} l.occurred_at AS created_at
@@ -5862,7 +5864,7 @@ class MemoryStore:
         """
         # Candidate identity and membership must come from the same read snapshot.
         with (
-            self.transaction(),
+            self.read_snapshot(),
             self._recent_delivery_events(transport_session_id, context, limit) as events,
         ):
             hits: dict[str, dict[str, Any]] = {}
@@ -5908,11 +5910,9 @@ class MemoryStore:
                     rowid = eligible.get(row["event_id"])
                     if rowid is None or not _in_delivery_window(row, earliest, latest):
                         continue
-                    hit = {}
+                    hit = dict(row) if public else {}
                     if ranked:
                         hit.update(event_id=row["event_id"], rank=None, result={})
-                    if public:
-                        hit.update(created_at=row["created_at"], node_id=row["node_id"])
                     if public or query_inputs_only:
                         by_event.setdefault(rowid, []).append(hit)
                     hits[row["node_id"]] = hit

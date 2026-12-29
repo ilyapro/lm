@@ -902,21 +902,18 @@ def resolve_explicit_marks(
     if _explicit_feedback_policy() == "off":
         return []
     marks = _explicit_mark_requests(used, irrelevant, transport_session_id)
-    hits = _mark_deliveries(store, marks, transport_session_id, occurred_at, context=context)
-    events: dict[str, RecallEventHeader] = {}
+    with store.read_snapshot():
+        hits = _mark_deliveries(store, marks, transport_session_id, occurred_at, context=context)
+        event_ids = dict.fromkeys(hit["event_id"] for hit in hits.values())
+        events = {key: store.get_recall_event_header(key) for key in event_ids}
     for mark in marks:
         if mark.reject_reason is not None:
             continue
         hit = hits.get(mark.node_id)
-        if hit is None:
-            mark.reject_reason = "not_delivered"
-            continue
-        event_id = hit["event_id"]
-        event = events.get(event_id) or store.get_recall_event_header(event_id)
+        event = events[hit["event_id"]] if hit is not None else None
         if event is None:
             mark.reject_reason = "not_delivered"
             continue
-        events[event_id] = event
         mark.accepted = True
         mark.event, mark.rank, mark.result = event, hit["rank"], dict(hit["result"])
     return marks
@@ -1073,7 +1070,7 @@ def apply_explicit_marks(
             except Exception:
                 _LOG.warning("explicit source verification failed", exc_info=True)
                 rejected = dict.fromkeys(versions, "unconfirmed")
-            current = {row["node_id"] for row in store.current_map_reads(reads, include_query=False)} if reads else set()
+            current = {row["node_id"] for row in store.current_map_reads(reads, include_query=False)}
             for mark in marks:
                 if not mark.accepted:
                     continue
