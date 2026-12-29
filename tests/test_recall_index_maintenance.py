@@ -625,9 +625,9 @@ def test_broad_mixed_repairs_match_full_discovery(tmp_path, monkeypatch):
             history.append((results, tuple(attempts), service._pending_chunk_positions.get((None,))))
         assert len(failures) >= 2
         assert history[-1][1:] == ((), None)
-        assert not store.list_unchunked_node_positions(encoder_id=service.embedder.encoder_id(), scope=None)
         if not full:
-            assert ALPHA not in scans and None not in scans[:-1]
+            assert ALPHA not in scans and None not in scans
+        assert not store.list_unchunked_node_positions(encoder_id=service.embedder.encoder_id(), scope=None)
         return history
 
     with MemoryStore(tmp_path / "full.sqlite3") as reference, MemoryStore(tmp_path / "delta.sqlite3") as store:
@@ -635,7 +635,37 @@ def test_broad_mixed_repairs_match_full_discovery(tmp_path, monkeypatch):
         assert scenario(store, False) == expected
 
 
-@pytest.mark.parametrize("gap", ["format", "unknown", "missing", "regression", "overflow", "encoder"])
+def test_broad_pending_prefix_wrap_and_failed_discovery(mcp, monkeypatch):
+    store = mcp.memory_store
+    service = MemoryRecallService(store)
+    plan = service.scope_resolver.resolve(scope=None)
+    monkeypatch.setattr(retrieval, "LAZY_CHUNK_NODE_LIMIT", 2)
+    assert not service._list_pending_chunks(plan, None, None)
+    stamp = "2026-01-01T00:00:00Z"
+    for i in reversed(range(12)):
+        store.create_node(
+            level="trace", node_id=f"id-{i:02}", timestamp=stamp, content=f"{CONTENT} {i}",
+            context={"scope": (ALPHA, BETA)[i % 2]},
+        )
+    discover = store.list_unchunked_node_positions
+    for cursor in (None, (stamp, "id-04"), (stamp, "id-10"), (stamp, "id-11")):
+        expected = discover(limit=3, after=cursor)
+        assert service._list_pending_chunks(plan, None, cursor) == expected
+
+    with monkeypatch.context() as patch:
+        def fail(**kwargs):
+            if kwargs["scope"] == BETA:
+                raise sqlite3.OperationalError("pending scan")
+            return discover(**kwargs)
+
+        patch.setattr(store, "list_unchunked_node_positions", fail)
+        with pytest.raises(sqlite3.OperationalError, match="pending scan"):
+            service.refresh_pending_chunks()
+    assert not store.connection.in_transaction
+    assert service._list_pending_chunks(plan, None, None) == discover(limit=3)
+
+
+@pytest.mark.parametrize("gap", ["format", "unknown", "missing", "invalid", "regression", "overflow", "encoder"])
 def test_broad_incomplete_proof_requires_full_discovery(mcp, monkeypatch, gap):
     store = mcp.memory_store
     service = MemoryRecallService(store)
@@ -650,17 +680,18 @@ def test_broad_incomplete_proof_requires_full_discovery(mcp, monkeypatch, gap):
                 "UPDATE metadata SET value=? WHERE key='chunk_scope_revision_format'",
                 ("5" if gap == "format" else "3",),
             )
-        elif gap in ("missing", "regression", "overflow"):
+        elif gap in ("missing", "invalid", "regression", "overflow"):
             node = store.append_trace(QUERY, {"scope": BETA})
             if gap == "missing":
                 store.connection.execute("DELETE FROM metadata WHERE key=?", ("pending_scope_revision:" + BETA,))
-            elif gap == "regression":
+            elif gap in ("regression", "invalid"):
                 store.connection.execute(
-                    "UPDATE metadata SET value='0' WHERE key=?", ("pending_scope_revision:" + ALPHA,),
+                    "UPDATE metadata SET value=? WHERE key=?",
+                    ("0" if gap == "regression" else "invalid", "pending_scope_revision:" + ALPHA),
                 )
     service.refresh_pending_chunks(encoder_id=service.embedder.encoder_id() if gap == "encoder" else None)
     assert scans == [None]
-    if gap in ("missing", "regression", "overflow"):
+    if gap in ("missing", "invalid", "regression", "overflow"):
         assert store.node_chunks_are_current(node.id)
 
 
