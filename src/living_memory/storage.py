@@ -3426,9 +3426,7 @@ class MemoryStore:
                     " WHEN json_type(provenance) != 'object' OR _lm_needs_python_json(provenance) THEN provenance"
                 )
             if column == "provenance":
-                columns += (
-                    f", CASE WHEN level = 'concept' THEN ({source}) ->> '$.digest_version' END AS digest_version"
-                )
+                columns += f", ({source}) ->> '$.digest_version' AS digest_version"
             # SQLite paths take the first match and can alias a key at NUL.
             # Check decoded names together and let json.loads resolve ambiguity.
             members = _json_each_after_parse_sql(column, text_only=recall_provenance)

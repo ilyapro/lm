@@ -560,7 +560,7 @@ def knowledge_node(node: Node | Mapping[str, Any], *, history: bool = True) -> d
         validity["corrections"] = _compact_corrections(corrections, DEFAULT_PROVENANCE_VALUE_MAX_CHARS)
         if "supersedes" in provenance:
             validity["supersedes"] = provenance["supersedes"]
-    if "digest_version" in provenance:
+    if "digest_version" in provenance and get("level") == "concept":
         validity["digest_version"] = provenance["digest_version"]
     return {
         "id": get("id"),
