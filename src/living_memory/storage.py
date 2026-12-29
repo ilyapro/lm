@@ -104,7 +104,11 @@ def _dead_connection_sql(alias: str = "") -> str:
         meta,
         lambda m: (
             f"COALESCE(json_extract({m}, '$.kind'), '') "
-            "NOT IN ('duplicate_content', 'derived_from', 'rejected_alternative')"
+            "NOT IN ('duplicate_content', 'derived_from')"
+            f" AND NOT ({prefix}type = 'contradicts'"
+            f" AND COALESCE(json_extract({m}, '$.kind'), '') = 'rejected_alternative'"
+            f" AND EXISTS (SELECT 1 FROM nodes p WHERE p.id = {prefix}target_id"
+            " AND p.decay_reason = 'duplicate_content'))"
         ),
     )
     return (
