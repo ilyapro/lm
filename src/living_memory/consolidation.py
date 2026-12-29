@@ -29,7 +29,7 @@ from collections import Counter
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from itertools import islice
+from itertools import batched, islice
 from math import ceil, log1p
 from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Sequence
 import logging
@@ -52,6 +52,7 @@ from living_memory.relations import (
 from living_memory.scope import normalize_scope
 from living_memory.storage import (
     MemoryStore,
+    _CACHE_READ_BATCH,
     _node_read_batches,
     _record_embedding_space,
     new_ulid,
@@ -68,7 +69,6 @@ except ImportError:  # pragma: no cover - numpy is a normal runtime dep
 
 DEFAULT_MIN_CLUSTER_SIZE = 100
 _ENCODE_BATCH = 8
-_CACHE_READ_BATCH = 500
 _CLUSTER_OWNER_LIMIT = 100_000
 MERGE_FLOOR_ENV = "LM_CONSOLIDATE_MERGE_FLOOR"
 # (active traces below, floor to apply). Falls through to
@@ -1933,8 +1933,7 @@ def _trace_embeddings(
     vectors = {node.id: _stored_vector(node) for node in traces
                if node.embedding and _embedding_space(node) == encoder}
     missing = [node for node in traces if node.id not in vectors]
-    for start in range(0, len(missing), _CACHE_READ_BATCH):
-        batch = missing[start:start + _CACHE_READ_BATCH]
+    for batch in batched(missing, _CACHE_READ_BATCH):
         with step():
             vectors.update(store.get_whole_content_embeddings(batch, encoder))
 

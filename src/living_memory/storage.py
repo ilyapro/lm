@@ -1084,6 +1084,7 @@ _NODES_FTS_EXTERNAL_CREATE_STATEMENTS: tuple[str, ...] = (
     """,
 )
 
+_CACHE_READ_BATCH = 500
 _CONSOLIDATION_EMBEDDING_LEGACY_ITEMSIZE = 8
 
 
@@ -11911,10 +11912,13 @@ class MemoryStore:
     ) -> dict[str, list[float]]:
         """Prefer exact single chunks, then look up only misses in the consolidation cache."""
 
+        if not nodes:
+            return {}
+        batch_size = _variable_batch_size(self._conn, reserved=1, cap=_CACHE_READ_BATCH)
         wanted = {node.id: (_content_fingerprint(node.content), len(node.content)) for node in nodes}
         found: dict[str, list[float]] = {}
-        if wanted and chunks and self._chunk_table_present():
-            for batch in _node_read_batches(wanted, self._conn, reserved=1):
+        if chunks and self._chunk_table_present():
+            for batch in batched(wanted, batch_size):
                 rows = self._conn.execute(
                     f"""
                     SELECT c.node_id, c.content_fingerprint, c.dimensions, c.embedding, c.char_end
@@ -11941,11 +11945,11 @@ class MemoryStore:
                     if dims <= 0 or len(raw) != dims * CHUNK_EMBEDDING_ITEMSIZE:
                         continue
                     found[node_id] = EncodedVector(unpack_chunk_embedding(raw, dims), encoder)
-                    del wanted[node_id]
 
-        if not wanted or not consolidation or not self._consolidation_embedding_table_present():
+        if not consolidation or len(found) == len(wanted) or not self._consolidation_embedding_table_present():
             return found
-        for batch in _node_read_batches(wanted, self._conn, reserved=1):
+        missing = (node_id for node_id in wanted if node_id not in found)
+        for batch in batched(missing, batch_size):
             rows = self._conn.execute(
                 f"""
                 SELECT node_id, content_fingerprint, dimensions, embedding
