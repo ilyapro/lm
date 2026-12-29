@@ -8,6 +8,8 @@ import json
 from typing import Any
 
 from .models import Node
+from .scope import ScopePlan
+from .storage import MemoryStore
 from .source_text import PASSAGE_SEPARATOR
 
 
@@ -35,7 +37,7 @@ def record_selections(
     provenance.update(digest_spans=spans, digest_version=_version(scope, content, spans))
 
 
-def passage_reference(
+def _passage_reference(
     digest: Node, version: str, passage: str, start: int | None,
 ) -> tuple[str, int, str] | None:
     """Resolve one occurrence inside one copied range. Never replay a historical choice."""
@@ -56,3 +58,21 @@ def passage_reference(
             return sources[slot], offset + start - left, source_version
         left = end + len(PASSAGE_SEPARATOR)
     return None
+
+
+def passage_source(
+    store: MemoryStore, plan: ScopePlan, node_id: str, version: str, passage: str, start: int | None,
+) -> tuple[Node, int] | None:
+    """Read only the digest and its selected input within the caller's snapshot."""
+    digest = store.get_nodes([node_id], include_embedding=False).get(node_id)
+    if not digest or not plan.allows(digest.scope):
+        return None
+    ref = _passage_reference(digest, version, passage, start)
+    if ref is None:
+        return None
+    key, offset, expected = ref
+    source = store.get_nodes([key], include_embedding=False).get(key)
+    if (not source or not plan.allows(source.scope) or _source_version(source) != expected
+            or not source.content.startswith(passage, offset)):
+        return None
+    return source, offset

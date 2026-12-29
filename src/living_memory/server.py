@@ -70,6 +70,7 @@ from living_memory.delivery import (
     sparse_entries_enabled_from_env,
     stats_compaction_enabled_from_env,
 )
+from living_memory.digest import passage_source
 from living_memory.edge_derivation import derive_edges_for_new_trace
 from living_memory.models import Node, SourcePassage, duplicate_bearers
 from living_memory.prompts import (
@@ -1931,23 +1932,25 @@ def _register_tools(
         view: str = "knowledge",
         context_key: str | None = None,
         map_event_id: str | None = None,
+        digest_version: str | None = None,
+        passage: str | None = None,
+        passage_start: int | None = None,
     ) -> dict[str, Any]:
-        """Return memory nodes by exact context-field match, or knowledge by id.
+        """Match context fields exactly or read knowledge by id.
 
-        ``node_id``/``node_ids`` fetch full content, identity, and validity
-        without unrelated context or provenance history. Use ``context_key``
-        to include one original context field, or ``view="full"`` for the
-        complete stored node. These selectors apply only to id fetches and
-        cannot be combined. Missing ids are skipped and
-        listed under ``missing``; decayed nodes are returned with their
-        ``decayed`` flag set; ``level`` is ignored for id fetches. A ``scope``
-        passed alongside ids verifies instead of filtering: mismatching nodes
-        stay in ``results`` and are reported in ``scope_mismatches``.
-        ``superseded`` reports known replacement even without a readable
-        correction; ``superseded_by`` lists direct correction ids allowed by
-        scope (including decayed history). These fields accompany both views.
-        When following a map medoid, pass its recall_event_id as map_event_id.
-        Use the returned entry's feedback_ref for later used/irrelevant marks.
+        node_id/node_ids return full content and validity, including decayed
+        history. level is ignored. Unknown ids appear in missing. scope verifies
+        (see scope_mismatches) without filtering. Add context_key for one field
+        or view="full" for diagnostics. superseded reports replacement even
+        without readable links. superseded_by lists in-scope direct corrections.
+        For a map medoid pass its recall_event_id as map_event_id and use the
+        returned feedback_ref for later used/irrelevant marks.
+
+        To inspect a digest claim, pass only node_id, provenance.digest_version
+        as digest_version, and an exact passage. Repeat the read scope to filter
+        both ends. For repeats add passage_start (zero-based character offset
+        in full content). Returns one direct source with source_start and
+        validity, or no result if unverified. Judge which node to teach.
         """
 
         normalized_scope = normalize_scope(scope) if scope is not None else None
@@ -1963,6 +1966,24 @@ def _register_tools(
         requested_ids = list(dict.fromkeys(
             candidate for candidate in (node_id, *(node_ids or ())) if candidate
         ))
+
+        if passage is not None or digest_version is not None or passage_start is not None:
+            if (not node_id or node_ids is not None or filters or not digest_version
+                    or not passage or not passage.strip() or view != "knowledge"
+                    or context_key is not None or map_event_id is not None):
+                return {"error": "use node_id, digest_version and a literal passage",
+                        "count": 0, "results": []}
+            with runtime_lock, store.read_snapshot():
+                plan = resolve_scope(scope=normalized_scope, store=store)
+                match = passage_source(store, plan, node_id, digest_version, passage, passage_start)
+                if match is None:
+                    return {"count": 0, "results": []}
+                source, offset = match
+                entry = knowledge_node(source) | read_validity(store, [source.id], plan)[source.id]
+                # Stored correction bodies can come from outside the read scope.
+                entry["provenance"] = {key: entry["provenance"][key] for key in ("digest_version",)
+                                       if key in entry["provenance"]}
+                return {"count": 1, "results": [entry], "source_start": offset}
 
         identity = _with_transport_identity(None) or {}
         transport_session_id = identity.get(_TRANSPORT_SESSION_KEY)

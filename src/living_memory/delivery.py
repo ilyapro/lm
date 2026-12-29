@@ -560,8 +560,9 @@ def knowledge_node(node: Node | Mapping[str, Any]) -> dict[str, Any]:
             corrections, DEFAULT_PROVENANCE_VALUE_MAX_CHARS
         )
     }
-    if "supersedes" in provenance:
-        validity["supersedes"] = provenance["supersedes"]
+    for key in ("supersedes", "digest_version"):
+        if key in provenance:
+            validity[key] = provenance[key]
     return {
         "id": get("id"),
         "level": get("level"),
