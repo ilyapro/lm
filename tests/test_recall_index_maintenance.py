@@ -475,14 +475,31 @@ def test_repeated_mcp_recall_skips_empty_scan_until_writer_adds_work(mcp, monkey
             assert store.get_node(node_id).content == blank
             assert not store.count_node_chunks(node_id)
             with MemoryStore(store.db_path) as writer:
-                target = writer.create_node(level="concept", content=blank, context={"scope": SCOPE})
-                await recall(client, scope=scope)
-                assert scans
-                scans.clear()
-                await recall(client, scope=scope)
-                assert not scans
-                writer.update_node(target.id, content="\u3000zirconium\xa0")
+                target = writer.append_trace("A fresh " + QUERY, {"scope": SCOPE})
+                assert writer.count_node_chunks(target.id) == 0
+            await recall(client, scope=scope)
+            assert scans and store.node_chunks_are_current(target.id)
 
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("scope", [None, SCOPE])
+def test_recall_retries_an_edited_blank_then_reuses_the_empty_plan(mcp, monkeypatch, scope):
+    store = mcp.memory_store
+    scans = count_discovery(store, monkeypatch)
+    target = store.create_node(level="concept", content=CONTENT, context={"scope": SCOPE})
+    store.update_node(target.id, content="\u3000")
+    assert not store.refresh_pending_chunks(target.id, lambda _: pytest.fail("encoded a blank edit"))
+
+    async def scenario():
+        async with Client(mcp) as client:
+            await recall(client, scope=scope)
+            assert scans
+            scans.clear()
+            await recall(client, scope=scope)
+            assert not scans
+            with MemoryStore(store.db_path) as writer:
+                writer.update_node(target.id, content="\u3000zirconium\xa0")
             attempts = deny_index(store, target)
             await recall(client, scope=scope, query="zirconium")
             assert scans and attempts == [0]
