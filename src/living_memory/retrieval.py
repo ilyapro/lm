@@ -371,17 +371,20 @@ class _ResidualList(list["RecallResult"]):
         if self._full_hydrated:
             return
         raw = list(super().__iter__())
-        hydrated = self._service._hydrate_results(raw, self._plan)
+        hydrated = self._service._hydrate_results(raw, self._plan, delayed=True)
         super().__setitem__(slice(None), hydrated)
         self._full_hydrated = True
         self._map_cache = None
 
-    def for_recall_map(self) -> list[RecallResult]:
+    def for_recall_map(self, *, in_selection: bool = False) -> list[RecallResult]:
         if self._full_hydrated:
             return self
         if self._map_cache is None:
             raw = list(super().__iter__())
-            self._map_cache = self._service._prepare_residual_for_map(raw)
+            with self._service.store.read_snapshot():
+                if not in_selection:
+                    raw = self._service._current_candidates(raw, self._plan)
+                self._map_cache = self._service._prepare_residual_for_map(raw)
         return self._map_cache
 
     def __iter__(self) -> Iterator[RecallResult]:
@@ -1666,8 +1669,9 @@ class MemoryRecallService:
         Search, encoding and selection precede the transaction. The caller may
         read required metadata and shape the selected results before leaving
         this context; failure rolls back access and event/history together.
-        Optional work and transport belong after it. A repeatable read-only
-        selector observes one snapshot through passage and validity reads.
+        Optional work and transport belong after it. Ranking and initial
+        hydration share one snapshot. Ordinary callbacks run outside it.
+        A repeatable read-only selector extends it through passage and validity reads.
         A passage consumer can resolve just the scored rows needed for its
         response in that snapshot. A final projector takes responsibility for
         materializing lightweight results after selection and passage resolution.
@@ -1698,13 +1702,37 @@ class MemoryRecallService:
             repair_pending=repair_pending,
         )
 
-        with self.store.read_snapshot() if repeatable_selection else nullcontext():
-            plan, limited = self._select_recall(
-                prepared, scope=scope, ambient_context=ambient_context, depth=depth,
-                max_results=max_results, select_results=select_results,
-                hydrate_selector_prefix=hydrate_selector_prefix, defer_hydration=project_results is not None,
-                repeatable_selection=repeatable_selection, include_passages=include_passages,
-            )
+        callbacks = select_results is not None or resolve_passages is not None or project_results is not None
+        with self.store.read_snapshot() if repeatable_selection or not callbacks else nullcontext():
+            with self.store.read_snapshot():
+                plan, candidates, limited, residual = self._rank_recall(
+                    prepared, scope=scope, ambient_context=ambient_context, depth=depth, max_results=max_results,
+                )
+                if select_results is not None and hydrate_selector_prefix:
+                    prefix_len = min(len(residual), max_results)
+                    hydrated = self._hydrate_results([*limited, *residual[:prefix_len]], plan)
+                    limited = hydrated[:len(limited)]
+                    residual = hydrated[len(limited):] + residual[prefix_len:]
+                elif project_results is None:
+                    limited = self._hydrate_results(limited, plan)
+
+            if select_results is not None:
+                assert self.last_query_relevance is not None
+                limited, residual = select_results(limited, residual, max_results, self.last_query_relevance)
+                if project_results is None:
+                    limited = self._hydrate_results(limited, plan, delayed=not repeatable_selection)
+            if any(isinstance(result.node, RecallCandidateNode) for result in residual):
+                self.last_residual = _ResidualList(residual, self, plan)
+            else:
+                self.last_residual = residual
+            if include_passages:
+                limited = [
+                    replace(result, semantic_passage=None, scored_chunk_id=(
+                        candidates[result.node_id].chunk_id if not result.withheld and result.node.level != "schema" else None
+                    ))
+                    for result in limited
+                ]
+            del candidates
             if include_passages:
                 if resolve_passages is None:
                     ids = [result.scored_chunk_id for result in limited if result.scored_chunk_id]
@@ -1796,12 +1824,10 @@ class MemoryRecallService:
                     coverage.setdefault(seed.node.content, None)
         return replace(query, prompt_discovery=_PromptDiscovery(plan, groups, coverage, matcher))
 
-    def _select_recall(
+    def _rank_recall(
         self, prepared: _PreparedQuery, *, scope: str | None,
         ambient_context: dict[str, Any] | None, depth: int | str | None, max_results: int,
-        select_results: _ResultSelector | None, repeatable_selection: bool, include_passages: bool,
-        hydrate_selector_prefix: bool = True, defer_hydration: bool = False,
-    ) -> tuple[ScopePlan, list[RecallResult]]:
+    ) -> tuple[ScopePlan, dict[str, _Candidate], list[RecallResult], list[RecallResult]]:
         query, query_embedding = prepared.text, prepared.embedding
         plan = self.scope_resolver.resolve(
             scope=scope,
@@ -1881,7 +1907,6 @@ class MemoryRecallService:
                 demotions=demotions,
                 supersedes=supersedes,
                 named_query=query if by_name else None,
-                repeatable_selection=repeatable_selection,
             )
             # Precision stages (goal recall-precision), each behind its own env
             # valve and the identity while it is off: same-procedure schema
@@ -1897,39 +1922,9 @@ class MemoryRecallService:
             limited, residual = apply_score_gate(
                 ranked, max_results, relevance=self.last_query_relevance,
             )
-            # Selection belongs before access and event writes: their result ids
-            # must describe the answer that the caller actually delivers. Share
-            # the gate's evidence so replacements obey the same qualification,
-            # including relevance inherited by present corrections.
-            if select_results is not None:
-                if hydrate_selector_prefix:
-                    prefix_len = min(len(residual), max_results)
-                    hydrated = self._hydrate_results([*limited, *residual[:prefix_len]], plan)
-                    limited = hydrated[:len(limited)]
-                    residual = hydrated[len(limited):] + residual[prefix_len:]
-                elif not defer_hydration:
-                    limited = self._hydrate_results(limited, plan)
-                limited, residual = select_results(
-                    limited, residual, max_results, self.last_query_relevance
-                )
-            if not defer_hydration:
-                limited = self._hydrate_results(limited, plan)
-            if residual and any(isinstance(result.node, RecallCandidateNode) for result in residual):
-                self.last_residual = _ResidualList(residual, self, plan)
-            else:
-                self.last_residual = residual
+            return plan, candidates, limited, residual
         finally:
             self._use_lightweight_candidates = previous_lightweight
-        if not include_passages:
-            return plan, limited
-
-        limited = [
-            replace(result, semantic_passage=None, scored_chunk_id=(
-                candidates[result.node_id].chunk_id if not result.withheld and result.node.level != "schema" else None
-            ))
-            for result in limited
-        ]
-        return plan, limited
 
     def refresh_pending_chunks(
         self, *, scope: str | None = None,
@@ -2307,7 +2302,6 @@ class MemoryRecallService:
         demotions: Mapping[str, float] | None = None,
         supersedes: tuple[dict[str, tuple[str, ...]], set[str]] | None = None,
         named_query: str | None = None,
-        repeatable_selection: bool = False,
     ) -> list[RecallResult]:
         """Score and order candidates.
 
@@ -2487,7 +2481,7 @@ class MemoryRecallService:
         )
         if named_query is not None:
             ordered = self._named_schemas_first(
-                named_query, plan, ordered, repeatable_selection=repeatable_selection,
+                named_query, plan, ordered,
                 demotions=demotions, causal_mode=causal_mode,
             )
         return _enforce_correction_dominance(ordered, corrections_by_superseded)
@@ -2522,36 +2516,16 @@ class MemoryRecallService:
         self, nodes: Sequence[Any], plan: ScopePlan,
     ) -> dict[str, Node]:
         """Materialize full ``Node`` bodies for lightweight candidate nodes in one batch."""
-        needed_ids = list(dict.fromkeys(
-            node.id for node in nodes if isinstance(node, RecallCandidateNode)
-        ))
-        if not needed_ids:
-            return {}
-        hydrated = self.store.get_recall_nodes(
-            needed_ids, plan, include_embedding=self.include_candidate_embeddings,
+        return self.store.get_recall_nodes(
+            (node.id for node in nodes), plan, include_embedding=self.include_candidate_embeddings,
         )
-        missing = [node_id for node_id in needed_ids if node_id not in hydrated]
-        if missing:
-            hydrated.update(
-                self.store.get_nodes(missing, include_embedding=self.include_candidate_embeddings)
-            )
-        for node in nodes:
-            if isinstance(node, RecallCandidateNode) and node.id not in hydrated:
-                hydrated[node.id] = Node(
-                    id=node.id,
-                    level=node.level,
-                    content=node.content,
-                    scope=node.scope,
-                    task=node.task,
-                    decayed=node.decayed,
-                    access_count=node.access_count,
-                    usefulness_score=node.usefulness_score,
-                    confidence=node.confidence,
-                    context=dict(node.context),
-                    provenance=dict(node.provenance),
-                    source_traces=list(node.source_traces),
-                )
-        return hydrated
+
+    def _current_candidates(self, results: list[RecallResult], plan: ScopePlan) -> list[RecallResult]:
+        """Only deferred bodies need a source check. Full nodes already belong to selection."""
+        current = self.store.current_recall_ids(
+            (r.node for r in results if isinstance(r.node, RecallCandidateNode)), plan,
+        )
+        return [r for r in results if not isinstance(r.node, RecallCandidateNode) or r.node_id in current]
 
     def _hydrate_results(
         self,
@@ -2559,6 +2533,7 @@ class MemoryRecallService:
         plan: ScopePlan,
         *,
         predicate: Callable[[RecallResult], bool] | None = None,
+        delayed: bool = False,
     ) -> list[RecallResult]:
         """Materialize full ``Node`` bodies for lightweight results in one batch."""
         targets = [
@@ -2569,10 +2544,13 @@ class MemoryRecallService:
         ]
         if not targets:
             return results
+        if delayed:
+            with self.store.read_snapshot():
+                return self._hydrate_results(self._current_candidates(results, plan), plan)
         hydrated = self._hydrate_nodes(targets, plan)
         return [
-            result._with_node(hydrated[result.node.id])
-            if isinstance(result.node, RecallCandidateNode) and result.node.id in hydrated
+            result._with_node(hydrated[result.node_id])
+            if isinstance(result.node, RecallCandidateNode) and (predicate is None or predicate(result))
             else result
             for result in results
         ]
@@ -2596,22 +2574,7 @@ class MemoryRecallService:
                 if entry is not None:
                     ctx, prov = entry
                     if ctx or prov or node.context or node.provenance:
-                        node = RecallCandidateNode(
-                            id=node.id,
-                            level=node.level,
-                            content=node.content,
-                            scope=node.scope,
-                            task=node.task,
-                            decayed=node.decayed,
-                            access_count=node.access_count,
-                            usefulness_score=node.usefulness_score,
-                            confidence=node.confidence,
-                            is_rejected_alternative=node.is_rejected_alternative,
-                            context=ctx,
-                            provenance=prov,
-                            source_traces=node.source_traces,
-                        )
-                        result = result._with_node(node)
+                        result = result._with_node(replace(node, context=ctx, provenance=prov))
             prepared.append(result)
         return prepared
 
@@ -3145,7 +3108,6 @@ class MemoryRecallService:
         *,
         demotions: Mapping[str, float] | None,
         causal_mode: bool,
-        repeatable_selection: bool = False,
     ) -> list[RecallResult]:
         """``name`` mode: the schemas this query names, if they earned a slot, go first in the base order.
 
@@ -3161,10 +3123,9 @@ class MemoryRecallService:
         if not ranked or not tokenize(query, evidence=True):
             return ranked
         query_title = trigger_title(query)
-        # Only a repeatable selection can rule out a level change since ranking.
         ranked_ids = [
             result.node.id for result in ranked
-            if not repeatable_selection or result.node.level in ("schema", "concept")
+            if result.node.level in ("schema", "concept")
         ]
         if not ranked_ids:
             return ranked

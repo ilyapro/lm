@@ -1760,7 +1760,7 @@ def _register_tools(
                     map_view = getattr(recall_service.last_residual, "for_recall_map", None)
                     if map_view is not None:
                         try:
-                            map_view()
+                            map_view(in_selection=True)
                         except Exception as exc:
                             map_prepare_error = exc
                 return passages

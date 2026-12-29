@@ -252,7 +252,7 @@ def test_ranked_trigger_read_observes_selection_boundary(tmp_path, monkeypatch, 
             query, scope=SCOPE, depth=0, max_results=10, repeatable_selection=repeatable,
             log_access=False, repair_pending=False,
         ) as delivered:
-            expected = set(ids[1:]) if repeatable else {"promoted"}
+            expected = set(ids[1:])
             assert sorted(rows) == sorted((node_id, query) for node_id in expected)
             assert {r.node.id for r in delivered if "trigger" in r.methods} == expected
 
