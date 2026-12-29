@@ -273,6 +273,33 @@ def test_same_level_best_score_recheck_preserves_strongest_path(tmp_path):
         assert service.evidence["tail"][2] == ("root", "strong", "shared", "tail")
 
 
+def test_same_level_improvements_expand_in_arrival_order(tmp_path):
+    adjacency = {
+        "first": [("shared", 0.5)],
+        "middle": [("other", 1.0)],
+        "last": [("shared", 1.0)],
+        "shared": [("tail", 1.0)],
+        "other": [("side", 1.0), ("tail", 1.0)],
+    }
+    with MemoryStore(tmp_path / "graph.sqlite3") as store:
+        for name in ("shared", "other", "tail", "side"):
+            node(store, name)
+        candidates = {}
+        MemoryRecallService(store, embedder=Encoder())._walk_graph(
+            resolve_scope(scope="project:graph"), candidates,
+            [("first", 1.0), ("middle", 1.0), ("last", 1.0)],
+            max_depth=2, neighbors_for_nodes=lambda ids: {key: adjacency[key] for key in ids},
+            anchor_pass=False,
+        )
+
+        # The weaker visit discovers tail before side. The stronger visit
+        # ties the intervening route through other, so that route keeps tail.
+        assert list(candidates) == ["shared", "other", "tail", "side"]
+        assert candidates["shared"].path == ("last", "shared")
+        assert candidates["tail"].path == ("middle", "other", "tail")
+        assert candidates["tail"].graph_score == 0.72
+
+
 def test_frontier_dependent_ties_keep_the_bulk_readers_neighbors(tmp_path, monkeypatch):
     with MemoryStore(tmp_path / "graph.sqlite3") as store:
         for name in ("a", "c", "d"):
