@@ -5668,7 +5668,8 @@ class MemoryStore:
         }
         select = "SELECT rowid AS event_rowid, id, created_at FROM recall_events"
         order = "ORDER BY created_at DESC, event_rowid DESC LIMIT :limit"
-        query = f"{select} WHERE transport_session_id = :transport_session_id"
+        transport_match = "transport_session_id = :transport_session_id"
+        query = f"{select} WHERE {transport_match}"
         if params["session_id"] and params["session_id"].strip():
             params["scope"] = resolve_scope(ambient_context=context, store=self).requested_scope
             params["all_scopes"] = ALL_SCOPES
@@ -5678,15 +5679,15 @@ class MemoryStore:
             scope_match = f"""({_recall_scope_match_sql(params, allow_transport=False)}
                 OR EXISTS (SELECT 1 FROM json_each(resolved_scopes)
                            WHERE value = :all_scopes))"""
-            caller_match = " AND ".join([
-                "session_id = :session_id",
-                "COALESCE(transport_session_id, '') != :transport_session_id",
+            reconnect = " AND ".join([
                 scope_match,
                 *(_compatible_recall_identity_sql(field) for field in ("task", "agent")
                   if params[field]),
             ])
-            # Bound the caller probe before merging it with the ordered transport scan.
-            query += f" UNION ALL SELECT * FROM ({select} WHERE {caller_match} {order})"
+            # Let both ordered scans yield the same event immediately. UNION
+            # counts it once without searching ahead for a different transport.
+            query += f""" UNION {select} WHERE session_id = :session_id
+                AND ({transport_match} OR ({reconnect}))"""
         return closing(self._conn.execute(f"{query} {order}", params))
 
     def record_map_reads(
