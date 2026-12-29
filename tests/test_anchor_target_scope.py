@@ -157,7 +157,7 @@ def test_current_target_validity_survives_scope_selection(state):
 
 
 @pytest.mark.parametrize("change", ["scope", "decay", "delete"])
-def test_admission_rechecks_selected_targets_without_refilling(tmp_path, monkeypatch, change):
+def test_recall_keeps_selected_targets_and_later_admission_rechecks_them(tmp_path, monkeypatch, change):
     path = tmp_path / "concurrent.sqlite3"
     with MemoryStore(path) as store, MemoryStore(path) as writer:
         population(store, 50, scope="global")
@@ -176,10 +176,10 @@ def test_admission_rechecks_selected_targets_without_refilling(tmp_path, monkeyp
             return admit(plan, candidates, seeds)
 
         monkeypatch.setattr(service, "_admit_anchor_seeds", mutate_then_admit)
-        assert {row.node.id for row in recall(service, scope="global")} == {
-            f"strong-{i:03d}" for i in range(1, 50)
-        }
-        assert selected == [{f"strong-{i:03d}": 1.0 for i in range(50)}]
+        expected = {f"strong-{i:03d}": 1.0 for i in range(50)}
+        assert {row.node.id for row in recall(service, scope="global")} == set(expected)
+        assert selected == [expected]
+        assert set(admit(resolve_scope(scope="global"), {}, selected[0])) == set(expected) - {"strong-000"}
         monkeypatch.setattr(service, "_admit_anchor_seeds", admit)
         # A later recall performs a fresh selection and can fill the vacancy.
         assert {row.node.id for row in recall(service, scope="global")} == {
