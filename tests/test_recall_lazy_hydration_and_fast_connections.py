@@ -409,7 +409,7 @@ def test_fresh_residual_comparison_reads_each_tail_once(tmp_path, monkeypatch, s
 def test_residual_reads_filter_before_using_positions(tmp_path, first_read):
     with MemoryStore(tmp_path / "positions.db") as store:
         for i in range(5):
-            _seed_node(store, str(i), content=f"harbor alpha {i}", confidence=0.9 - i * 0.1)
+            _seed_node(store, str(i), level="concept", content=f"harbor alpha {i}", confidence=0.9 - i * 0.1)
         service = MemoryRecallService(store, embedder=_StaticEncoder(), anchor_seeding=False)
         delivered = service.memory_recall(
             "harbor alpha", scope=SCOPE, depth=0, max_results=1, log_access=False, repair_pending=False,
@@ -441,7 +441,7 @@ def test_failed_residual_read_rechecks_only_deferred_sources(tmp_path, monkeypat
     path = tmp_path / "retry.db"
     with MemoryStore(path) as store, MemoryStore(path) as writer:
         nodes = [
-            _seed_node(store, str(i), content=f"harbor alpha {i}", confidence=0.9 - i * 0.1)
+            _seed_node(store, str(i), level="concept", content=f"harbor alpha {i}", confidence=0.9 - i * 0.1)
             for i in range(4)
         ]
         service = MemoryRecallService(store, embedder=_StaticEncoder(), anchor_seeding=False)

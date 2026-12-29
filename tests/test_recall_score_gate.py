@@ -439,7 +439,7 @@ def test_trigger_found_schema_passes_through_the_live_path(
         delivered = service.memory_recall(
             "database migration rollback: rotate vault keys too",
             scope=SCOPE,
-            max_results=10,
+            max_results=2,
             log_access=False,
             log_event=False,
         )
