@@ -72,7 +72,7 @@ from living_memory.delivery import (
 )
 from living_memory.digest import passage_source
 from living_memory.edge_derivation import derive_edges_for_new_trace
-from living_memory.models import Node, SourcePassage, duplicate_bearers
+from living_memory.models import DuplicateBearers, Node, SourcePassage
 from living_memory.prompts import (
     DEFAULT_CONTEXT_CONCEPTS, DEFAULT_CONTEXT_SCHEMAS, MEMORY_GUIDANCE, retrieval_context_prompt,
 )
@@ -2361,32 +2361,23 @@ def _select_distinct_results(
     if pool is limited:
         return limited, residual
     selected: list[Any] = []
-    bearers = duplicate_bearers(
-        (result.node for result in pool if not result.withheld),
-        resolve=resolve_nodes,
-    )
-    selected_groups: dict[str, str] = {}
+    bearers = DuplicateBearers(resolve_nodes)
     recipe_bearers: set[str] = set()
     for index, result in enumerate(pool):
-        node = result.node
-        bearer = None if result.withheld else next(bearers)
         if index >= len(limited) and (
             result.withheld or (relevance is not None and relevance.threshold is not None
                                 and not relevance.passes(result))
         ):
             continue
-        # A group can start with a rejected candidate. Its first selected
-        # member bears every later twin, including any ranked filler.
-        first = selected_groups.get(bearer) if bearer is not None else None
-        if first is not None:
+        node = result.node
+        bearer = None if result.withheld else bearers.add(node)
+        if bearer is not None:
             if twins is not None:
-                twins[node.id] = first
+                twins[node.id] = bearer
             if not delivery_history.has_content(node):
                 if index < len(limited) and result.current_schema:
-                    recipe_bearers.add(first)
+                    recipe_bearers.add(bearer)
                 continue
-        elif not result.withheld:
-            selected_groups[bearer or node.id] = node.id
         selected.append(result)
         if len(selected) == max_results:
             break

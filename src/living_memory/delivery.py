@@ -107,7 +107,7 @@ from itertools import pairwise
 from typing import Any
 
 from .embeddings import _EVIDENCE_STOP_WORDS, surface_words
-from .models import Node, SourcePassage, duplicate_bearers
+from .models import DuplicateBearers, Node, SourcePassage
 from .resources import node_to_dict
 from .retrieval import RecallResult, _LexicalMatcher, _lexical_terms, _query_terms
 from .source_text import evidence_spans, passage_spans
@@ -365,9 +365,11 @@ def select_recall_bodies(
 ) -> tuple[list[RecallBody], dict[str, SourcePassage]]:
     """Choose ordered bodies and retain the resolved passages for legacy maintenance."""
     if twins is None:
-        eligible = [result for result in results if not result.withheld]
-        bearers = duplicate_bearers((r.node for r in eligible), resolve=resolve_nodes)
-        twins = {r.node_id: bearer for r, bearer in zip(eligible, bearers, strict=True) if bearer is not None}
+        bearers = DuplicateBearers(resolve_nodes)
+        twins = {
+            r.node_id: bearer for r in results
+            if not r.withheld and (bearer := bearers.add(r.node)) is not None
+        }
     recipe_bearers = set()
     for result in results:
         if result.withheld:

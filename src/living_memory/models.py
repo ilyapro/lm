@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 import re
@@ -48,47 +48,40 @@ def content_identity(node: Node) -> tuple[Any, ...] | None:
     return node.scope, node.content, source, node.trace_inputs
 
 
-def duplicate_bearers(
-    nodes: Iterable[Any],
-    *,
-    resolve: Callable[[Sequence[Any]], Sequence[Node]] | None = None,
-) -> Iterator[str | None]:
-    """Yield the first prior bearer only for exact scope/content/source twins.
+class DuplicateBearers:
+    """Track the first bearer of each exact scope/content/source identity."""
 
-    Compare source identities only when a second node with the same non-empty
-    scope and content is actually consumed. Empty content and unknown
-    derivations never share a bearer. Identity evaluation follows consumption
-    order, so callers can stop at their selected cut without loading or
-    serializing unused sources.
-    """
-    first_by_key: dict[tuple[str, str], Any] = {}
-    bearers: dict[tuple[str, str], dict[tuple[Any, ...], str]] = {}
-    for node in nodes:
+    def __init__(self, resolve: Callable[[Sequence[Any]], Sequence[Node]] | None = None):
+        self._resolve = resolve
+        self._pending: dict[tuple[str, str], Any] = {}
+        self._groups: dict[tuple[str, str], dict[tuple[Any, ...], str]] = {}
+
+    def add(self, node: Any) -> str | None:
+        """Return a prior bearer, resolving sources only on a content collision."""
         if not node.content:
-            yield None
-            continue
+            return None
         key = (node.scope, node.content)
-        first = first_by_key.get(key)
-        if first is None:
-            first_by_key[key] = node
-            yield None
-            continue
-        group_bearers = bearers.get(key)
-        if group_bearers is None:
-            group_bearers = {}
-            bearers[key] = group_bearers
-            if resolve is not None:
-                first, node = resolve((first, node))
+        group = self._groups.get(key)
+        if group is None:
+            first = self._pending.pop(key, None)
+            if first is None:
+                self._pending[key] = node
+                return None
+            if self._resolve is not None:
+                first, node = self._resolve((first, node))
+            group = self._groups[key] = {}
             first_identity = content_identity(first)
             if first_identity is not None:
-                group_bearers[first_identity] = first.id
-        elif resolve is not None:
-            (node,) = resolve((node,))
+                group[first_identity] = first.id
+        elif self._resolve is not None:
+            (node,) = self._resolve((node,))
         identity = content_identity(node)
-        bearer = group_bearers.get(identity) if identity is not None else None
-        if identity is not None and bearer is None:
-            group_bearers[identity] = node.id
-        yield bearer
+        if identity is None:
+            return None
+        bearer = group.get(identity)
+        if bearer is None:
+            group[identity] = node.id
+        return bearer
 
 
 _DERIVATION_GROUP_RE = re.compile(r"[\s_/-]+")

@@ -34,7 +34,6 @@ from living_memory.embeddings import (
 )
 from living_memory.models import (
     content_identity,
-    duplicate_bearers,
     node_derivation_identity,
     node_materializer,
     node_materializer_sources,
@@ -43,6 +42,7 @@ from living_memory.models import (
     REJECTED_ALTERNATIVE_KIND,
     Connection,
     ConnectionType,
+    DuplicateBearers,
     Node,
     NodeChunkEmbedding,
     NodeLevel,
@@ -2987,10 +2987,10 @@ class MemoryStore:
             # The generated owner id is unique to this batch. Repetition within
             # it keeps the last source. Cross-decision copies require the full
             # decision comparison, including the primary's pending feedback.
-            bearers = duplicate_bearers(reversed(rejected_nodes))
-            for index, bearer in enumerate(bearers, 1):
+            bearers = DuplicateBearers()
+            for index, old in enumerate(reversed(rejected_nodes), 1):
+                bearer = bearers.add(old)
                 if bearer is not None:
-                    old = rejected_nodes[-index]
                     self._retire_copy(bearer, old.id, _content_fingerprint(old.content))
                     refreshed = self.get_node(old.id)
                     if refreshed is None:
