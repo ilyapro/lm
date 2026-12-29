@@ -5135,9 +5135,8 @@ class MemoryStore:
                         full_lo = admitted_lo + list(recheck_hits)
                         full_lo_set = set(full_lo)
                         for v in recheck_targets:
-                            result[v] = []
-                            if lo_rowids:
-                                lo_rowids[v] = []
+                            result[v].clear()
+                            lo_rowids[v].clear()
                         _run_lo_sql(full_lo, recheck_targets)
                         for v in recheck_targets:
                             if len(result[v]) < limit:
