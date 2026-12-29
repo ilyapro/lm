@@ -26,6 +26,77 @@ def node(store, name, scope="project:focus"):
     )
 
 
+def test_recall_isolates_disconnected_corrections_across_revisions(tmp_path):
+    path = tmp_path / "pairs.sqlite3"
+    with MemoryStore(path) as store, MemoryStore(path) as writer:
+        with store.transaction():
+            for i in range(32):
+                node(store, f"n{i}")
+            for name in ("a", "b"):
+                node(store, name, "project:other")
+            store.create_connection("a", "b", "supersedes")
+            store.create_connection("n1", "n0", "supersedes")
+        service = MemoryRecallService(store, embedder=Encoder())
+
+        def recall():
+            return service.memory_recall(
+                "Harbor", scope="project:focus", depth=0, max_results=32,
+                log_access=False, log_event=False,
+            )
+
+        expected = recall()
+        assert len(expected) == 32
+        assert [r.node.id for r in expected if r.superseded] == ["n0"]
+        with writer.transaction():
+            writer.connection.execute("UPDATE connections SET metadata = '{' WHERE source_id = 'a'")
+        with store.transaction():
+            assert recall() == expected
+        assert recall() == expected
+        statements = []
+        store.connection.set_trace_callback(statements.append)
+        assert recall() == expected
+        store.connection.set_trace_callback(None)
+        assert not any("FROM connections" in sql for sql in statements)
+
+        for endpoint in ("a", "b"):
+            with pytest.raises(sqlite3.OperationalError, match="malformed JSON"):
+                store.list_supersedes_pairs([endpoint], for_recall=True)
+        with writer.transaction():
+            writer.connection.execute("UPDATE connections SET metadata = '{' WHERE source_id = 'n1'")
+        for _ in range(2):
+            with pytest.raises(sqlite3.OperationalError, match="malformed JSON"):
+                recall()
+
+
+def test_only_selected_directions_are_complete_in_the_read_snapshot(tmp_path):
+    path = tmp_path / "pairs.sqlite3"
+    with MemoryStore(path) as store, MemoryStore(path) as writer:
+        for name in ("a", "b", "c", "d"):
+            node(store, name)
+        for source, target in [("a", "b"), ("a", "c"), ("b", "d")]:
+            store.create_connection(source, target, "supersedes")
+
+        def deny_metadata(action, table, column, *_):
+            if action == sqlite3.SQLITE_READ and (table, column) == ("connections", "metadata"):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        pairs = store.list_supersedes_pairs
+        with store.read_snapshot():
+            assert pairs(["b"], incoming_only=True) == [("a", "b")]
+            writer.create_connection("c", "b", "supersedes")
+            store.connection.set_authorizer(deny_metadata)
+            try:
+                assert pairs(["b"], incoming_only=True) == [("a", "b")]
+                with pytest.raises(sqlite3.DatabaseError):
+                    pairs(["b"], for_recall=True)
+            finally:
+                store.connection.set_authorizer(None)
+            assert pairs(["b"], for_recall=True) == [("a", "b"), ("b", "d")]
+            assert pairs(["a"], for_recall=True) == [("a", "b"), ("a", "c")]
+        assert pairs(["b"], incoming_only=True) == [("a", "b"), ("c", "b")]
+
+
 def test_incident_pairs_keep_both_directions_across_batches_and_node_states(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "_ACTIVE_NODE_META_MIN_NODES", 0)
     with MemoryStore(tmp_path / "pairs.sqlite3") as store:
@@ -37,6 +108,8 @@ def test_incident_pairs_keep_both_directions_across_batches_and_node_states(tmp_
             store.create_connection(source, target, "supersedes")
         store.create_connection("n000", "outside", "related")
         store.soft_delete_node("outside")
+        with store.transaction():
+            store.connection.execute("UPDATE connections SET metadata = '{' WHERE source_id = 'unrelated-a'")
         store.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 64)
         with store.transaction():
             assert store.list_supersedes_pairs(iter(ids + ["n000", "missing"])) == expected
