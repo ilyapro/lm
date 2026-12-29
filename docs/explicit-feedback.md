@@ -48,14 +48,13 @@ validity reads. Optional receipt failure leaves the knowledge available.
 
 The named recall and the exact lookup must both fall within the caller's
 window. Resolution checks the receipt's scope and content fingerprint against
-the current node. The writer repeats that check without reading query text. A
-plain lookup or mark cannot select among maps. The receipt identifies the
-version read at lookup time. Old requests have no receipts. If the optional
-receipt-mark batch cannot confirm its write, the response reports
-`unconfirmed` for otherwise eligible marks. Map reads carry no retrieval rank
-or component scores. Under credit policy their explicit marks maintain query-
-relative negatives and the once-only positive anchor edge, without rank-
-weighted reinforcement.
+the current node. The writer repeats that check without reading query text.
+A plain lookup or mark cannot select among maps. The receipt identifies the
+version read at lookup time. If the optional receipt-mark batch cannot
+confirm its write, the response reports `unconfirmed` for otherwise eligible
+marks. Map reads carry no retrieval rank or component scores. Under credit
+policy their explicit marks maintain query-relative negatives and the
+once-only positive anchor edge, without rank-weighted reinforcement.
 
 ### Response
 
@@ -147,13 +146,14 @@ own snapshot, retaining ranks and full matching results for plain ids. The
 selector checks each candidate's time before reading its result array and
 stops reading arrays once all requested plain ids have a proven delivery.
 Older unnecessary result bodies do not affect that selection. Malformed JSON
-in a still-needed eligible event and required storage errors propagate. Non-
-array bodies and non-object elements provide no delivery evidence. A missing
-eligible result remains `not_delivered`. A `memory_recall` resolves its marks
-*before* it records its own event, so a mark can never name the delivery that
-carries it. If feedback preparation or delivery resolution fails, the recall
-returns its results and reports otherwise eligible marks as `unconfirmed`.
-These marks receive no credit.
+in a still-needed eligible event and required storage errors propagate.
+Non-array bodies and non-object elements provide no delivery evidence.
+A missing eligible result remains `not_delivered`.
+
+A `memory_recall` resolves its marks *before* it records its own event, so a
+mark can never name the delivery that carries it. If feedback preparation or
+delivery resolution fails, the recall returns its results and reports
+otherwise eligible marks as `unconfirmed`. These marks receive no credit.
 
 A dropped mark gets one reason, checked in this order:
 
