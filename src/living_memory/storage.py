@@ -1241,7 +1241,7 @@ def _recall_node_predicate(plan: ScopePlan) -> tuple[str, tuple[str, ...]]:
     return f"decayed = 0 AND scope IN ({placeholders})", scopes
 
 
-# Incident pairs bind each id twice. Both validity readers can serve this many ids directly.
+# Small validity selections can read directly without priming recall caches.
 _VALIDITY_BATCH_SIZE = 400
 
 
@@ -1998,18 +1998,12 @@ def _resort_tied_graph_edges(
     return out
 
 
+@dataclass(slots=True)
 class _SupersedesIndex:
-    """Compact revision-keyed adjacency index over ``supersedes`` correction pairs."""
+    """Complete correction lists per queried endpoint, including empty lists."""
 
-    __slots__ = ("targets_by_source", "sources_by_target")
-
-    def __init__(
-        self,
-        targets_by_source: dict[str, tuple[str, ...]],
-        sources_by_target: dict[str, tuple[str, ...]],
-    ) -> None:
-        self.targets_by_source = targets_by_source
-        self.sources_by_target = sources_by_target
+    by_target: dict[str, tuple[tuple[str, str], ...]] = field(default_factory=dict)
+    by_source: dict[str, tuple[tuple[str, str], ...]] = field(default_factory=dict)
 
 
 # (edges, tied_incoming_in_frontier, is_lo, rowids_if_hi_tied)
@@ -3216,36 +3210,9 @@ class MemoryStore:
             return self._supersedes_index
         if not build:
             return None
-        cursor = self._conn.cursor()
-        cursor.row_factory = None
-        by_src_lists: dict[str, list[str]] = {}
-        by_tgt_lists: dict[str, list[str]] = {}
-        try:
-            try:
-                # Include `type != 'related'` so SQLite selects partial idx_connections_type.
-                cursor.execute(
-                    f"SELECT source_id, target_id FROM connections"
-                    f" WHERE type != 'related' AND {correction_sql()}"
-                )
-                for raw_src, raw_tgt in cursor:
-                    src = raw_src if type(raw_src) is str else str(raw_src)
-                    tgt = raw_tgt if type(raw_tgt) is str else str(raw_tgt)
-                    by_src_lists.setdefault(src, []).append(tgt)
-                    by_tgt_lists.setdefault(tgt, []).append(src)
-            except sqlite3.DatabaseError as exc:
-                msg = str(exc)
-                if "is prohibited" in msg or "not authorized" in msg:
-                    return None
-                raise
-        finally:
-            cursor.close()
-        idx = _SupersedesIndex(
-            targets_by_source={k: tuple(v) for k, v in by_src_lists.items()},
-            sources_by_target={k: tuple(v) for k, v in by_tgt_lists.items()},
-        )
-        self._supersedes_index = idx
+        self._supersedes_index = _SupersedesIndex()
         self._supersedes_index_state = state
-        return idx
+        return self._supersedes_index
 
     def _get_graph_edge_cache(self) -> _RecallGraphEdgeCache | None:
         raw_state = self._read_cache_state()
@@ -4389,39 +4356,38 @@ class MemoryStore:
         id_set = set(node_ids)
         if not id_set:
             return []
-        # Selected originals can reuse a current index but never build the whole graph.
-        build = not incoming_only and (
-            len(id_set) > _VALIDITY_BATCH_SIZE
-            or (for_recall and (len(id_set) >= 16 or self._active_node_meta is not None))
-        )
-        idx = self._get_supersedes_index(build=build)
         pairs: set[tuple[str, str]] = set()
-        if idx is not None:
-            for nid in id_set:
-                for src in idx.sources_by_target.get(nid, ()):
-                    pairs.add((src, nid))
-                if not incoming_only:
-                    for tgt in idx.targets_by_source.get(nid, ()):
-                        pairs.add((nid, tgt))
-            return sorted(pairs)
-
-        predicate = correction_sql()
-        for batch in _node_read_batches(id_set, batch_size=_VALIDITY_BATCH_SIZE):
-            placeholders = ",".join("?" for _ in batch)
-            sql = f"""
-                SELECT source_id, target_id
-                FROM connections INDEXED BY idx_connections_target_type
-                WHERE target_id IN ({placeholders}) AND {predicate}
-            """
+        with self.read_snapshot():
+            build = not incoming_only and (for_recall or len(id_set) > _VALIDITY_BATCH_SIZE)
+            index = self._get_supersedes_index(build=build) or _SupersedesIndex()
+            directions = [("target", index.by_target)]
             if not incoming_only:
-                sql += f"""
-                    UNION ALL
-                    SELECT source_id, target_id
-                    FROM connections INDEXED BY idx_connections_source_type
-                    WHERE source_id IN ({placeholders}) AND {predicate}
-                """
-            rows = self._conn.execute(sql, batch if incoming_only else batch + batch)
-            pairs.update((str(row["source_id"]), str(row["target_id"])) for row in rows)
+                directions.append(("source", index.by_source))
+            for endpoint, cached in directions:
+                missing = []
+                for nid in id_set:
+                    hits = cached.get(nid)
+                    if hits is None:
+                        missing.append(nid)
+                    elif hits:
+                        pairs.update(hits)
+                if not missing:
+                    continue
+                column = f"{endpoint}_id"
+                predicate = correction_sql()
+                for batch in _node_read_batches(missing, batch_size=self._variable_batch_size()):
+                    placeholders = ",".join("?" for _ in batch)
+                    rows = self._conn.execute(
+                        f"SELECT source_id, target_id FROM connections INDEXED BY idx_connections_{endpoint}_type"
+                        f" WHERE {column} IN ({placeholders}) AND {predicate}", batch,
+                    )
+                    # Only this direction is complete, and only after exhausting the batch.
+                    found: dict[str, list[tuple[str, str]]] = {}
+                    for row in rows:
+                        pair = (str(row["source_id"]), str(row["target_id"]))
+                        found.setdefault(row[column], []).append(pair)
+                        pairs.add(pair)
+                    cached.update((nid, tuple(found.get(nid, ()))) for nid in batch)
         return sorted(pairs)
 
     def list_connections_for_endpoints(
