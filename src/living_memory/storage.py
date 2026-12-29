@@ -3407,7 +3407,7 @@ class MemoryStore:
             active = meta.scope_by_id
             scopes = {nid: active[nid] for nid in ids if nid in active}
             ids.difference_update(scopes)
-        for chunk in _node_read_batches(ids):
+        for chunk in _node_read_batches(ids, batch_size=self._variable_batch_size()):
             placeholders = ",".join("?" for _ in chunk)
             rows = self._conn.execute(
                 f"SELECT id, scope FROM nodes WHERE id IN ({placeholders}) ORDER BY id", chunk
