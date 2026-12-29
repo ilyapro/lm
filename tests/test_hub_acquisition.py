@@ -19,7 +19,7 @@ def read_evidence(request):
     return lambda conn: hubs._full(conn, 3, hubs.store_revision(conn)).hubs
 
 
-class GroupedCursor(sqlite3.Cursor):
+class ObservedCursor(sqlite3.Cursor):
     closed = False
     exhausted = False
     read = 0
@@ -43,12 +43,13 @@ class GroupedCursor(sqlite3.Cursor):
 class ObservedConnection(sqlite3.Connection):
     failure = None
     grouped = None
+    anchors = None
     anchor_reads = 0
     before_anchors = None
 
     def execute(self, sql, parameters=()):
         if "GROUP BY m.node_id, m.recall_event_id" in sql:
-            self.grouped = self.cursor(factory=GroupedCursor)
+            self.grouped = self.cursor(factory=ObservedCursor)
             return self.grouped.execute(sql, parameters)
         if "SELECT scope, fingerprint FROM query_anchors" in sql:
             assert self.grouped.closed and self.grouped.exhausted
@@ -57,6 +58,8 @@ class ObservedConnection(sqlite3.Connection):
                 self.before_anchors()
             if self.failure == "anchor":
                 raise sqlite3.OperationalError("anchor read failed")
+            self.anchors = self.cursor(factory=ObservedCursor)
+            return self.anchors.execute(sql, parameters)
         return super().execute(sql, parameters)
 
 
@@ -174,6 +177,7 @@ def test_batched_identities_and_legacy_node_keys(monkeypatch, size):
         # Only the first two questions have the same exact scoped identity.
         conn.execute("INSERT INTO query_anchors VALUES ('global', 'shared', 'a2')")
         conn.execute("INSERT INTO query_anchors VALUES ('project:other', 'other', 'a3')")
+
         def identity(query, scope):
             return query, "shared" if query in ("question 0", "question 1") else "other"
 
@@ -204,7 +208,7 @@ def test_exact_query_identity_bytes(query, collapsed, scope):
 
 
 def test_raw_values_reach_identity_after_anchors(monkeypatch):
-    values = [" Equal\té ", " Equal\té ", "Equal é", "equal é", "Equal e\u0301", 17, 2.5, b"bytes", None]
+    values = [" Equal\té ", " Equal\té ", "Equal é", "equal é", "Equal e\u0301", 17, 2.5, b"bytes", "Equal é\0", None]
     with closing(sqlite3.connect(":memory:", factory=ObservedConnection)) as conn:
         seed(conn, empty=True)
         conn.execute("DELETE FROM recall_events")
@@ -217,12 +221,13 @@ def test_raw_values_reach_identity_after_anchors(monkeypatch):
 
         def identity(query, scope):
             assert conn.anchor_reads == 1 and conn.grouped.closed
+            assert conn.anchors.exhausted and conn.anchors.closed
             seen.append(query)
             assert scope == "global"
             return original(query, scope)
 
         monkeypatch.setattr(hubs, "recall_query_identity", identity)
-        assert hubs.hub_counts(conn) == [hubs.HubCount("n", 7, 7, 9, "stamp", 0, 0, True)]
+        assert hubs.hub_counts(conn) == [hubs.HubCount("n", 8, 8, 10, "stamp", 0, 0, True)]
         assert seen == values[:-1]
         assert [type(value) for value in seen] == [type(value) for value in values[:-1]]
         assert seen[0] is seen[1]
