@@ -1651,6 +1651,50 @@ def _json_each_after_parse_sql(column: str, *, text_only: bool) -> str:
     return f"json_each({source})"
 
 
+def _knowledge_fields_sql(
+    column: str, keys: tuple[str, ...], params: list[Any], *, strict: bool,
+) -> str:
+    """Return one raw JSON value per key and a shared ambiguity fallback."""
+    # Full readers require Python JSON. Exact lookup also accepts SQLite
+    # JSONB, but legacy bytes can be Python input in a different encoding.
+    project = f"typeof({column}) = 'text'"
+    fallback = ""
+    if strict:
+        project += f" AND json_valid({column})"
+        fallback = f" WHEN json_type({column}) != 'object' OR _lm_needs_python_json({column}) THEN {column}"
+    elif sqlite3.sqlite_version_info >= (3, 45):
+        project += f" OR json_valid({column}, 8)"
+
+    source = f"CASE WHEN {project} THEN {column} END"
+    values = ", ".join(f"({source}) -> ? AS {column}_{i}" for i in range(len(keys)))
+    params.extend(None if "\x00" in key else _json_member_path(key) for key in keys)
+    # Paths take the first match and can alias a key at NUL. Count
+    # requested decoded names together before trusting any of the paths.
+    members = _json_each_after_parse_sql(column, text_only=strict)
+    names = ", ".join("?" for _ in keys)
+    params.extend(keys)
+    return (
+        f"{values}, CASE WHEN {column} = '{{}}' THEN NULL"
+        f" WHEN NOT ({project}) THEN {column}{fallback}"
+        " WHEN (SELECT count(*) > count(DISTINCT key) OR max(instr(key, char(0)))"
+        f" FROM {members} WHERE key IN ({names}) OR instr(key, char(0)))"
+        f" THEN {column} END AS raw_{column}"
+    )
+
+
+def _knowledge_fields(row: sqlite3.Row, column: str, keys: tuple[str, ...]) -> dict[str, Any]:
+    raw = row[f"raw_{column}"]
+    if raw is not None:
+        obj = _json_loads(raw, {})
+        if not isinstance(obj, dict):
+            raise TypeError(f"{column} must be a JSON object")
+        return {key: obj[key] for key in keys if key in obj}
+    return {
+        key: _json_loads(value, None) for i, key in enumerate(keys)
+        if (value := row[f"{column}_{i}"]) is not None
+    }
+
+
 def _json_object_projection_sql(
     column: str, keys: tuple[str, ...], *, has_nul: bool | None = None,
 ) -> str:
@@ -3399,7 +3443,7 @@ class MemoryStore:
         and identity from the same snapshot. Its selected records must still
         reject malformed sources and vectors before recording consumption.
         """
-        fields = {"provenance": "supersedes"}
+        fields = {"provenance": ("supersedes", "digest_version")}
         if for_recall:
             vector = "embedding" if self._node_embedding_column_present() else "NULL"
             columns = (
@@ -3409,34 +3453,12 @@ class MemoryStore:
         else:
             columns = "level, content, scope, decayed"
         if context_key is not None:
-            fields["context"] = context_key
+            fields["context"] = (context_key,)
 
         params = []
-        for column, key in fields.items():
-            source = column
-            fallback = ""
-            recall_provenance = for_recall and column == "provenance"
-            if recall_provenance:
-                # Recall requires a Python-readable object before recording access.
-                # Keep JSON5, malformed text and legacy bytes out of SQLite paths.
-                valid = "typeof(provenance) = 'text' AND json_valid(provenance)"
-                source = f"CASE WHEN {valid} THEN provenance END"
-                fallback = (
-                    f" WHEN NOT ({valid}) THEN provenance"
-                    " WHEN json_type(provenance) != 'object' OR _lm_needs_python_json(provenance) THEN provenance"
-                )
-            if column == "provenance":
-                columns += f", ({source}) ->> '$.digest_version' AS digest_version"
-            # SQLite paths take the first match and can alias a key at NUL.
-            # Check decoded names together and let json.loads resolve ambiguity.
-            members = _json_each_after_parse_sql(column, text_only=recall_provenance)
-            params.extend((None if "\x00" in key else _json_member_path(key), key))
-            columns += (
-                f", ({source}) -> ? AS {column}_value"
-                f", CASE WHEN {column} = '{{}}' THEN NULL{fallback}"
-                " WHEN (SELECT count(*) FILTER (WHERE key = ?) > 1"
-                f" OR max(instr(key, char(0))) FROM {members})"
-                f" THEN {column} END AS raw_{column}"
+        for column, keys in fields.items():
+            columns += ", " + _knowledge_fields_sql(
+                column, keys, params, strict=for_recall and column == "provenance",
             )
         nodes: dict[str, dict[str, Any]] = {}
         for chunk in _node_read_batches(node_ids):
@@ -3456,18 +3478,8 @@ class MemoryStore:
                 else:
                     node.update(level=row["level"], content=str(row["content"]),
                                 scope=str(row["scope"]), decayed=bool(row["decayed"]))
-                for column, key in fields.items():
-                    raw = row[f"raw_{column}"]
-                    if raw is not None:
-                        obj = _json_loads(raw, {})
-                        if isinstance(obj, dict):
-                            obj = {key: obj[key]} if key in obj else {}
-                        node[column] = obj
-                    else:
-                        value = row[f"{column}_value"]
-                        node[column] = {key: _json_loads(value, None)} if value is not None else {}
-                if row["digest_version"] is not None:
-                    node["provenance"]["digest_version"] = row["digest_version"]
+                for column, keys in fields.items():
+                    node[column] = _knowledge_fields(row, column, keys)
                 corrections = row["corrections"]
                 node["provenance"]["corrections"] = [] if corrections == "[]" else _json_loads(corrections, [])
                 nodes[node["id"]] = node
