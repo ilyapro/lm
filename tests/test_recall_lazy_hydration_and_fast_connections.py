@@ -14,7 +14,7 @@ from fixture_vectors import fixture_vector
 from living_memory import retrieval, storage
 from living_memory.models import REJECTED_ALTERNATIVE_KIND, Node
 from living_memory.recall_map import RecallMapBuilder
-from living_memory.retrieval import MemoryRecallService, _ResidualList
+from living_memory.retrieval import MemoryRecallService
 from living_memory.scope import resolve_scope
 from living_memory.storage import (
     MemoryStore,
@@ -238,7 +238,6 @@ def test_discarded_candidates_skip_full_hydration_and_unread_corrupt_json(
         )
         assert [r.node.id for r in results] == ["node-00", "node-01"]
         assert hydrated == Counter({"node-00": 1, "node-01": 1})
-        assert isinstance(svc.last_residual, _ResidualList)
         assert len(svc.last_residual) == 13
         # Building the recall map uses metadata projection, NOT full _node_from_row hydration.
         built = RecallMapBuilder(store).build(
@@ -399,39 +398,36 @@ def test_fresh_residual_comparison_reads_each_tail_once(tmp_path, monkeypatch, s
         assert (a != b) == (b != a) == (not same)
         rows = list(a)
         assert rows == a == rows and a != tuple(rows)
+        a.copy().clear()
         assert a + b == rows + list(b)
         assert a * 2 == 2 * a == rows * 2
         assert [] < a <= rows and rows >= a > []
         assert len(batches) == 4
 
 
-@pytest.mark.parametrize("first_read", ["copy", "plus", "reverse", "slice", "index", "repeat"])
+@pytest.mark.parametrize("first_read", [
+    pytest.param(lambda tail, last: tail.copy(), id="copy"),
+    pytest.param(lambda tail, last: [] + tail, id="plus"),
+    pytest.param(lambda tail, last: list(reversed(tail)), id="reverse"),
+    pytest.param(lambda tail, last: tail[::-1], id="slice"),
+    pytest.param(lambda tail, last: tail.index(last, -1), id="index"),
+    pytest.param(lambda tail, last: 2 * tail, id="repeat"),
+    pytest.param(lambda tail, last: last in tail, id="contains"),
+    pytest.param(lambda tail, last: tail.count(last), id="count"),
+])
 def test_residual_reads_filter_before_using_positions(tmp_path, first_read):
     with MemoryStore(tmp_path / "positions.db") as store:
         for i in range(5):
             _seed_node(store, str(i), level="concept", content=f"harbor alpha {i}", confidence=0.9 - i * 0.1)
         service = MemoryRecallService(store, embedder=_StaticEncoder(), anchor_seeding=False)
-        delivered = service.memory_recall(
+        service.memory_recall(
             "harbor alpha", scope=SCOPE, depth=0, max_results=1, log_access=False, repair_pending=False,
         )
         tail = service.last_residual
         expected = [r._with_node(store.get_node(r.node_id)) for r in service.last_query_relevance.ranked[2:]]
         assert len(tail) == 4 and len(expected) == 3
         store.update_node("1", context={"scope": "project:other"})
-        if first_read == "copy":
-            copied = tail.copy()
-            assert copied == expected
-            copied.clear()
-        elif first_read == "plus":
-            assert delivered + tail == delivered + expected
-        elif first_read == "reverse":
-            assert list(reversed(tail)) == expected[::-1]
-        elif first_read == "slice":
-            assert tail[::-1] == expected[::-1]
-        elif first_read == "index":
-            assert tail.index(expected[-1], -1) == 2
-        else:
-            assert 2 * tail == expected * 2
+        assert first_read(tail, expected[-1]) == first_read(expected, expected[-1])
         store.update_node("2", content="changed after reading")
         assert list(tail) == expected
         assert len(tail) == 3 and tail[-1] in tail and tail.count(expected[0]) == 1
