@@ -880,6 +880,35 @@ def test_distinct_query_pairs_break_word_ties_in_source_order(evidence) -> None:
     assert entry["node"]["content"] == expected
 
 
+@pytest.mark.parametrize("query,other,winner", [
+    ("cache/v2.conf", "old/cache/v2.conf", "CACHE/v2.conf"),
+    ("deploy-42", "deploy-42.example", "deploy-42"),
+    ("поле_ё-７", "поле ё ７", "ПОЛЕ_Ё-７"),
+    ("straße_id", "straße id", "STRASSE_ID"),
+    ("id 42", "id 43", "ID 42"),
+    ("если не готово", "если готово", "если не готово"),
+    ("postgres timeout", "mysql timeout", "postgres timeout"),
+    ("logging", "login", "logging"),
+    ("миграция", "archive", "миграции"),
+    ("database", "archive", "postgres"),
+    ("amber hatch", "amber and hatch", "amber hatch"),
+    ("ae", "field", "aeroplane"),
+    ("v2", "field", "v20"),
+    ("the", "field", "the"),
+])
+def test_lexical_excerpt_evidence(query, other, winner):
+    first = other + " example"
+    second = winner + " constraint"
+    if query in {"ae", "v2", "the"}:
+        # Neither passage supplies evidence, so the first keeps the tie.
+        expected = first
+    else:
+        expected = second
+    content = first + "\n\n" + second
+    expected += "\n[Context omitted]"
+    assert delivery._relevant_excerpt(content, len(expected), query) == expected
+
+
 def test_scored_paragraph_fits_after_picking_bridge() -> None:
     # The first attempt at "Alpha beta. Later." would repeat the source label.
     # Picking "Beta." joins the runs before "Later." gets its scored turn.

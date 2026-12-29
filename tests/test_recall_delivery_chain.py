@@ -469,6 +469,55 @@ def test_same_session_delivers_current_content_and_preserves_feedback(tmp_path, 
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("first", [False, True])
+@pytest.mark.parametrize("query,example", [
+    ("AE_ID", "AE ID"), ("ae", "task"), ("quota_pair.json", "quota pair json"),
+    ("deploy-42", "deploy 42"), ("model_id", "model id"),
+])
+def test_mcp_lexical_excerpt(tmp_path, monkeypatch, recall_selections, query, example, first):
+    from test_delivery_shaping import expected_receipt
+    from test_recall_lexical_support import FrozenEncoder, SCOPE, add
+
+    monkeypatch.setenv("LIVING_MEMORY_CHUNK_TOKENIZER", "regex")
+    monkeypatch.setenv("LM_RECALL_MIN_SCORE", "0.35")
+    monkeypatch.setenv("LM_RECALL_GATE_FORM", "drop")
+    monkeypatch.delenv("LM_DELIVERY_SNIPPET_LADDER", raising=False)
+    monkeypatch.delenv("LM_DELIVERY_SNIPPET_CHARS", raising=False)
+    encoder = FrozenEncoder(query)
+    monkeypatch.setattr("living_memory.server.MemoryRecallService", lambda store: MemoryRecallService(
+        store, embedder=encoder, anchor_seeding=False,
+    ))
+    filler = " background" * 120 + "."
+    target = query + ": never overwrite this field." + filler
+    other = example + ": example only." + filler
+    content = "\n\n".join([target, other] if first else [other, target])
+    mcp = create_mcp_server(tmp_path / "memory.sqlite3")
+    store = mcp.memory_store
+
+    async def scenario():
+        async with Client(mcp) as client:
+            args = {"query": query, "scope": SCOPE, "depth": 0, "max_results": 1}
+            response = _structured(await client.call_tool("memory_recall", args))
+            evidence, _ = recall_selections[-1]
+            hit, = evidence.ranked
+            assert hit.lexical_score == 1 and hit.semantic_passage is None
+            entry, = response["results"]
+            assert entry["delivery"] == "snippet"
+            body = entry["content"]
+            event = store.get_recall_event(response["recall_event_id"])
+            assert event.results[0]["delivery"] == expected_receipt("snippet", content, body)
+            assert body == target + "\n[Context omitted]"
+            repeated = _structured(await client.call_tool("memory_recall", args))
+            assert repeated["results"][0]["delivery"] == "session_duplicate"
+
+    try:
+        add(store, encoder, "target", content)
+        asyncio.run(scenario())
+    finally:
+        mcp.auto_consolidation.close()
+        store.close()
+
+
 def test_new_query_can_deliver_a_previously_unseen_excerpt(tmp_path, monkeypatch):
     class LexicalEmbedder:
         def embed(self, text):
