@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import sqlite3
 import time
 from datetime import UTC, datetime
@@ -38,13 +37,13 @@ def test_native_health_staleness_matches_frozen_oracle(
         clock_env.setenv("TZ", timezone)
         time.tzset()
         try:
-            _check_native_health(tmp_path, monkeypatch, naive_age, reverse_scan)
+            _check_native_health(tmp_path, naive_age, reverse_scan)
         finally:
             clock_env.undo()
             time.tzset()
 
 
-def _check_native_health(tmp_path, monkeypatch, naive_age, reverse_scan):
+def _check_native_health(tmp_path, naive_age, reverse_scan):
     server = create_mcp_server(
         config=MemoryConfig(db_path=tmp_path / "native.sqlite3"), expose_operator_tools=True,
     )
@@ -81,18 +80,6 @@ def _check_native_health(tmp_path, monkeypatch, naive_age, reverse_scan):
         before = list(conn.iterdump())
         changes = conn.total_changes
         conn.execute("PRAGMA query_only = ON")
-        hydration = []
-
-        class Connection:
-            def __getattr__(self, name):
-                return getattr(conn, name)
-
-            def execute(self, sql, params=()):
-                if "JOIN nodes ON nodes.id = selected.value" in sql:
-                    hydration.append(json.loads(params[0]))
-                return conn.execute(sql, params)
-
-        monkeypatch.setattr(MemoryStore, "connection", property(lambda self: Connection()))
 
         async def check():
             async with Client(server) as client:
@@ -110,7 +97,6 @@ def _check_native_health(tmp_path, monkeypatch, naive_age, reverse_scan):
                     expected_p50 = ages[round((len(ages) - 1) / 2)] if ages else None
                     expected_p90 = ages[round(9 * (len(ages) - 1) / 10)] if ages else None
                     for limit in (0, 1, 2, 5, 6, 100):
-                        hydration.clear()
                         response = await client.call_tool("memory_health", {"scope": scope, "top_stale": limit})
                         assert not response.is_error
                         stale = response.data["staleness"]
@@ -123,7 +109,6 @@ def _check_native_health(tmp_path, monkeypatch, naive_age, reverse_scan):
                              "last_accessed": facts[node_id][2] or None}
                             for node_id in selected
                         ]
-                        assert hydration == ([selected] if selected else [])
                 error = await client.call_tool("memory_health", {"top_stale": -1}, raise_on_error=False)
                 assert error.is_error
                 assert "top_stale must be >= 0" in error.content[0].text
@@ -133,6 +118,38 @@ def _check_native_health(tmp_path, monkeypatch, naive_age, reverse_scan):
         assert list(conn.iterdump()) == before
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("bad_count, error", [
+    ("'invalid'", ValueError),
+    ("CAST(x'ff' AS TEXT)", sqlite3.OperationalError),
+    ("x'ff'", ValueError),
+])
+def test_health_previews_and_only_selected_counts(tmp_path, frozen_clock, bad_count, error):
+    with MemoryStore(tmp_path / "previews.sqlite3") as store:
+        text = "я" * 50 + "\0" + "🙂" * 100
+        blob = b"abc\x00\xff" * 100 + b"'"
+        conn = store.connection
+        with conn:
+            conn.executemany(
+                """
+                INSERT INTO nodes(id, level, content, timestamp, created_at, updated_at)
+                VALUES (?, 'trace', ?, ?, '', '')
+                """,
+                [("young", "young", "2026-10-28"), ("text", text, "2026-10-27"),
+                 ("blob", blob, "2026-10-26")],
+            )
+            conn.execute(f"UPDATE nodes SET access_count = {bad_count} WHERE id = 'young'")
+            conn.execute("UPDATE nodes SET access_count = '٣' WHERE id = 'text'")
+        conn.execute("PRAGMA query_only = ON")
+        assert resources.memory_health(store, top_stale=0)["staleness"]["top_stale"] == []
+        rows = resources.memory_health(store, top_stale=2)["staleness"]["top_stale"]
+        assert [(r["id"], r["content_preview"], r["access_count"]) for r in rows] == [
+            ("blob", str(blob)[:120], 0), ("text", text[:120], 3),
+        ]
+        with pytest.raises(error):
+            resources.memory_health(store, top_stale=3)
+        assert not conn.in_transaction
 
 
 @pytest.mark.parametrize("limit", [0, 2])
@@ -178,7 +195,7 @@ def test_health_date_cursor_closes_on_success_and_failure(
 
         monkeypatch.setattr(MemoryStore, "connection", property(lambda self: Connection()))
         if limit == 0:
-            monkeypatch.setattr(resources.heapq, "nlargest", lambda *a, **kw: pytest.fail("zero must not rank IDs"))
+            monkeypatch.setattr(resources.heapq, "heappush", lambda *a, **kw: pytest.fail("zero must not rank IDs"))
         if failure in {"parse", "timestamp"}:
             class BrokenDate:
                 def timestamp(self):
@@ -219,7 +236,7 @@ def test_native_health_reads_one_trace_population(tmp_path, monkeypatch, frozen_
         storage_transactions = []
 
         def interleave(sql):
-            if "SELECT id, timestamp, last_accessed, rowid, content FROM nodes" in sql and not committed:
+            if "SELECT id, timestamp, last_accessed, rowid, content" in sql and not committed:
                 node = writer.create_node(node_id="second", content="second", timestamp="2026-10-27T12:00:00Z", **args)
                 committed.append(node.id)
             if sql == "PRAGMA page_count":

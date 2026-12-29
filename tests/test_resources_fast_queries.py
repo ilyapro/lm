@@ -511,8 +511,7 @@ def test_consolidated_node_query_counts(tmp_path, fixed_now):
                 "UPDATE nodes SET level = 'schema' WHERE id = 'unknown-level'"
             )
         for scope in ("project:alpha", None, "project:absent"):
-            for top_stale in (0, 5):
-                details = top_stale > 0 and scope != "project:absent"
+            for top_stale in (0, 5, 512):
                 queries = [
                     " ".join(statement.lower().split())
                     for statement in _queries(
@@ -521,18 +520,13 @@ def test_consolidated_node_query_counts(tmp_path, fixed_now):
                     )
                 ]
                 nodes = [query for query in queries if _NODES_READ.search(query)]
-                assert len(nodes) == 2 + details
+                assert len(nodes) == 2
                 assert sum("as remember_window" in query for query in nodes) == 1
                 assert not any("confidence" in query for query in queries)
                 assert sum(
                     "from recall_events" in query and "created_at" in query for query in queries
                 ) == 1
-                assert sum(
-                    "last_accessed, rowid, content from nodes" in query for query in nodes
-                ) == 1
-                assert sum(
-                    "join nodes on nodes.id = selected.value" in query for query in nodes
-                ) == int(details)
+                assert sum("last_accessed, rowid, content" in query for query in nodes) == 1
         assert len(_nodes_queries(
             store, lambda: memory_status(store, "project:alpha")
         )) == 2
