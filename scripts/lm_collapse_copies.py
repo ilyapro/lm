@@ -36,7 +36,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from living_memory.storage import decision_inputs  # noqa: E402
+from living_memory.storage import trace_inputs  # noqa: E402
 from living_memory.models import Node, content_identity  # noqa: E402
 from living_memory.relations import correction_sql  # noqa: E402
 
@@ -119,32 +119,35 @@ def find_groups(connection: sqlite3.Connection) -> list[dict]:
         updatable = not _json(row["corrections"], []) and node_id not in superseded
         return (updatable, int(row["access_count"] or 0), row["updated_at"] or "", node_id)
 
-    inputs = decision_inputs(connection, (
+    inputs = trace_inputs(connection, (
         key for (level, _), members in buckets.items() if level == "trace" and len(members) > 1
         for key in members
     ))
     groups = []
+
+    def add_group(ordered):
+        groups.append({
+            "keep": by_id[ordered[0]],
+            "copies": [by_id[key] for key in ordered[1:]],
+            "basis": ["content"],
+            "fingerprints": fingerprints,
+        })
+
     for members in buckets.values():
-        partitions = {}
-        for key in members:
-            partitions.setdefault(inputs.get(key, ()), []).append(key)
-        for group in partitions.values():
-            if len(group) > 1:
-                groups.append(group)
-    members_by_group, groups = groups, []
-    for members in members_by_group:
         if len(members) < 2:
             continue
-        ordered = sorted(members, key=rank, reverse=True)
-        keep = by_id[ordered[0]]
-        groups.append(
-            {
-                "keep": keep,
-                "copies": [by_id[node_id] for node_id in ordered[1:]],
-                "basis": ["content"],
-                "fingerprints": fingerprints,
-            }
-        )
+        partitions = {}
+        for key in members:
+            partitions.setdefault(inputs.get(key), []).append(key)
+        for facts, group in partitions.items():
+            if len(group) < 2:
+                continue
+            ordered = sorted(group, key=rank, reverse=True)
+            add_group(ordered)
+            if facts:
+                for items in zip(*(inputs[key].alternatives for key in ordered), strict=True):
+                    if items[0].source_id != items[1].source_id:
+                        add_group([item.source_id for item in items])
     groups.sort(key=lambda group: (-len(group["copies"]), group["keep"]["scope"], group["keep"]["id"]))
     return groups
 
@@ -269,6 +272,7 @@ def main(argv=None) -> int:
         return 2
     connection = connect(args.database, read_only=not args.apply)
     try:
+        connection.execute("BEGIN IMMEDIATE" if args.apply else "BEGIN")
         groups = find_groups(connection)
         summary = report(groups, limit=args.show)
         if args.apply:
