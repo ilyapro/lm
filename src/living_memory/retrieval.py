@@ -3397,16 +3397,20 @@ class MemoryRecallService:
              if max(candidate.lexical_score, candidate.vector_score) > 0.0),
             key=lambda item: (-item[1], item[0]),
         )[:GRAPH_SEED_LIMIT]
+        # Only roots can have a propagation threshold without an incoming
+        # path. Keep their relation evidence separately for a shared walk.
+        shared_roots = source_roots == roots and all(score >= 0.05 for _, score in roots)
+        incoming = dict.fromkeys((node_id for node_id, _ in roots), 0.0) if shared_roots else {}
         shared_missing: set[str] = set()
         self._walk_graph(
             plan, candidates, roots,
             max_depth=max_depth,
             neighbors_for_nodes=neighbors_for_nodes,
             anchor_pass=False,
-            missing_nodes=shared_missing,
+            missing_nodes=shared_missing, root_support=incoming,
         )
 
-        if historical_edges or source_roots != roots or any(score < 0.05 for _, score in roots):
+        if historical_edges or not shared_roots:
             # Reuse the bounded walk with independent roots and best-path
             # state: discovery strength must not hide a source path.
             # Extra source-only discoveries do not change ranking membership.
@@ -3418,7 +3422,7 @@ class MemoryRecallService:
             )
         else:
             for candidate in candidates.values():
-                candidate.source_graph_score = candidate.graph_score
+                candidate.source_graph_score = max(candidate.graph_score, incoming.get(candidate.node.id, 0.0))
 
         # An anchor's targets are admitted only now, so they cannot compete
         # for a slot in the walk above or perturb a single one of its numbers.
@@ -3458,6 +3462,7 @@ class MemoryRecallService:
         anchor_pass: bool,
         source_pass: bool = False,
         missing_nodes: set[str] | None = None,
+        root_support: dict[str, float] | None = None,
     ) -> None:
         """One breadth-first activation spread from ``roots``.
 
@@ -3506,13 +3511,13 @@ class MemoryRecallService:
                         continue
 
                     next_score = activation * relation_score * decay
-                    if next_score <= best_seen.get(neighbor_id, 0.0):
-                        continue
-
-                    if final_source_level:
-                        candidate = candidates.get(neighbor_id)
-                        if candidate is not None and not candidate.node.decayed and plan.allows(candidate.node.scope):
-                            candidate.source_graph_score = max(candidate.source_graph_score, min(1.5, next_score))
+                    if final_source_level or next_score <= best_seen.get(neighbor_id, 0.0):
+                        if source_pass:
+                            candidate = candidates.get(neighbor_id)
+                            if candidate is not None and not candidate.node.decayed and plan.allows(candidate.node.scope):
+                                candidate.source_graph_score = max(candidate.source_graph_score, min(1.5, next_score))
+                        elif root_support and neighbor_id in root_support:
+                            root_support[neighbor_id] = max(root_support[neighbor_id], min(1.5, next_score))
                         continue
 
                     transitions.append((neighbor_id, next_score, path))
