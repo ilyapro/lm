@@ -1414,9 +1414,12 @@ def _materialize_procedural_schemas(
     # node (recall's dedup reads the title instead). The oldest node of
     # a group is its node, a later one a duplicate. A taught or superseded node
     # is historical; updating it would resurrect corrected content.
+    assigned: set[str] = set()
+
     def discover() -> tuple[list[Node], dict[tuple[str, str], list[Node]]]:
         triggered = store.get_nodes([
             node_id for node_id, _trigger in store.schema_triggers(None, strategy="procedural")
+            if node_id not in assigned
         ])
         trigger_observation = _SourceObservation(store, ())
         if _can_prime(trigger_observation):
@@ -1436,8 +1439,9 @@ def _materialize_procedural_schemas(
         return owners, nodes
 
     with step():
-        owners, nodes = discover()
         revision = _store_revision(store)
+        owners, nodes = discover()
+        assigned.update(node.id for node in owners)
         # Repair a legacy owner even when no visited trace reaches its group.
         legacy = {group: owned[0] for group, owned in nodes.items() if owned[0].level == "schema"}
         legacy_sources = {source for node in legacy.values() for source in node.source_traces}
@@ -1516,6 +1520,8 @@ def _materialize_procedural_schemas(
                 # decision. Supersedes edges can also change independently.
                 if current == duplicate and not _is_superseded(store, duplicate.id):
                     store.soft_delete_node(duplicate.id, "procedural: duplicate group")
+            if created:
+                assigned.add(schema.id)
             if created or schema is not existing:
                 schemas.append((schema, created))
 
@@ -1526,15 +1532,17 @@ def _materialize_procedural_schemas(
                     nested = store.connection.in_transaction
                     with store.transaction():
                         # A concurrent pass can claim a new group while its
-                        # windows are being encoded. Join the live owner.
+                        # windows are being encoded. A repaired legacy owner
+                        # already assigned to another group cannot claim it.
                         if existing is None and _store_revision(store) != revision:
-                            _, current = discover()
+                            revision = _store_revision(store)
+                            found, current = discover()
+                            assigned.update(node.id for node in found)
                             nodes = current | nodes
                             existing, *duplicates = nodes.get((group_scope, group_id)) or [None]
-                            revision = _store_revision(store)
                         write(existing, None if nested else preparation)
-                    if existing is None:
-                        revision = _store_revision(store)
+                        if existing is None:
+                            revision = _store_revision(store)
                 break
             except _ProcedureIndexRequired as needed:
                 needed.prepare(store, preparation)
