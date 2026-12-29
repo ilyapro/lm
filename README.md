@@ -468,8 +468,22 @@ that apparent boundaries may be quotes. A repeated label makes the grouping
 ambiguous, so delivery quotes the text without assigning sources. Check the
 original traces before relying on unverified labels.
 
-Semantic retrieval
-carries the winning chunk's verified source address into delivery. All conservative
+Search windows stay within a paragraph. With the MiniLM tokenizer each
+window fits 128 IDs including the two special tokens. The splitter counts
+the exact source slice independently, since cutting a word can change its
+encoding and multiple IDs can share a character. Token coordinates index
+non-overlapping source spans. The heuristic fallback estimates length and
+can exceed MiniLM's budget.
+
+This limit applies when building or rebuilding an index. An existing index
+with current content and encoder identity can still contain truncated vectors.
+Opening the store, editing metadata or repairing missing indexes leaves those
+rows in place. Affected records need their windows rebuilt to gain coverage.
+Unchanged slices can reuse matching vectors. The whole-node vector can still
+be truncated for long inputs and serves as a search window only when the
+entire input fits one window.
+
+Semantic retrieval carries the winning chunk's verified source address into delivery. All conservative
 passages overlapping that address are budgeted together before optional enclosing
 paragraphs and adjacent context. Further optional matches retain their whole
 paragraph within the source record or are omitted when that group cannot fit.
