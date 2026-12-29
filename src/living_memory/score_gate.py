@@ -142,17 +142,22 @@ def gate_score(
 
     retrieval = _retrieval_module()
     by_name = retrieval.schema_trigger_by_name() if _trigger_by_name is None else _trigger_by_name
-    score = retrieval._blend_candidate_score(
-        result,
-        getattr(result, "source_graph_score", 0.0),
-        REFERENCE_WEIGHTS,
-        trigger_score=0.0 if by_name else result.trigger_score,
-        plan=plan,
-        causal_mode=causal_mode,
-        superseded=bool(result.superseded),
-        superseding=False,
-        qualification=True,
-    )
+
+    def blend(graph: float) -> float:
+        return retrieval._blend_candidate_score(
+            result, graph, REFERENCE_WEIGHTS,
+            trigger_score=0.0 if by_name else result.trigger_score,
+            plan=plan, causal_mode=causal_mode,
+            superseded=bool(result.superseded), superseding=False,
+            qualification=True,
+        )
+
+    graph = getattr(result, "source_graph_score", 0.0)
+    score = blend(graph)
+    # The graph weight floor takes weight from direct matches. A weak
+    # relation must not invalidate sufficient evidence in the source itself.
+    if graph > 0.0 and getattr(result, "source_root", False):
+        score = max(score, blend(0.0))
     return score * _demotion(result, demotions)
 
 

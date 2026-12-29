@@ -225,6 +225,8 @@ class RecallResult:
 
     # An admitted exact schema twin released its slot during distinct selection.
     has_recipe_twin: bool = False
+    # A source seed has a direct qualification claim independent of any path.
+    source_root: bool = False
 
     @property
     def current_schema(self) -> bool:
@@ -254,6 +256,7 @@ class RecallResult:
             semantic_passage=self.semantic_passage,
             scored_chunk_id=self.scored_chunk_id,
             source_graph_score=self.source_graph_score,
+            source_root=self.source_root,
             lexical_score=self.lexical_score,
             has_recipe_twin=self.has_recipe_twin,
         )
@@ -296,6 +299,7 @@ class _Candidate:
     #: Activation from the separate query-anchor walk.
     anchor_score: float = 0.0
     source_graph_score: float = 0.0
+    source_root: bool = False
     lexical_score: float = 0.0
     # A prepared zero is valid content evidence, including task-only matches.
     lexical_score_prepared: bool = False
@@ -2447,6 +2451,7 @@ class MemoryRecallService:
                     vector_score=candidate.vector_score,
                     graph_score=effective_graph,
                     source_graph_score=candidate.source_graph_score,
+                    source_root=candidate.source_root,
                     trigger_score=candidate.trigger_score,
                     trigger_coverage=candidate.trigger_coverage,
                     scope_rank=plan.rank(node.scope),
@@ -3397,6 +3402,8 @@ class MemoryRecallService:
              if max(candidate.lexical_score, candidate.vector_score) > 0.0),
             key=lambda item: (-item[1], item[0]),
         )[:GRAPH_SEED_LIMIT]
+        for node_id, _ in source_roots:
+            candidates[node_id].source_root = True
         shared_missing: set[str] = set()
         self._walk_graph(
             plan, candidates, roots,
@@ -3407,8 +3414,10 @@ class MemoryRecallService:
         )
 
         if historical_edges or source_roots != roots or any(score < 0.05 for _, score in roots):
-            # Reuse the bounded walk with independent roots and best-path
-            # state: discovery strength must not hide a source path.
+            # Discard provisional incoming evidence from discovery. Only
+            # roots can have support below their propagation threshold.
+            for node_id, _ in source_roots:
+                candidates[node_id].source_graph_score = 0.0
             # Extra source-only discoveries do not change ranking membership.
             self._walk_graph(
                 plan, candidates, source_roots,
@@ -3418,7 +3427,7 @@ class MemoryRecallService:
             )
         else:
             for candidate in candidates.values():
-                candidate.source_graph_score = candidate.graph_score
+                candidate.source_graph_score = max(candidate.source_graph_score, candidate.graph_score)
 
         # An anchor's targets are admitted only now, so they cannot compete
         # for a slot in the walk above or perturb a single one of its numbers.
@@ -3506,13 +3515,14 @@ class MemoryRecallService:
                         continue
 
                     next_score = activation * relation_score * decay
-                    if next_score <= best_seen.get(neighbor_id, 0.0):
-                        continue
-
-                    if final_source_level:
-                        candidate = candidates.get(neighbor_id)
-                        if candidate is not None and not candidate.node.decayed and plan.allows(candidate.node.scope):
-                            candidate.source_graph_score = max(candidate.source_graph_score, min(1.5, next_score))
+                    # A seed can propagate more strongly than every path
+                    # reaching it. It still has independent incoming evidence.
+                    if final_source_level or next_score <= best_seen.get(neighbor_id, 0.0):
+                        if not anchor_pass:
+                            candidate = candidates.get(neighbor_id)
+                            if (candidate is not None and (source_pass or candidate.source_root)
+                                    and not candidate.node.decayed and plan.allows(candidate.node.scope)):
+                                candidate.source_graph_score = max(candidate.source_graph_score, min(1.5, next_score))
                         continue
 
                     transitions.append((neighbor_id, next_score, path))

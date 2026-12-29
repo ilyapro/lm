@@ -10,7 +10,7 @@ from living_memory.models import REJECTED_ALTERNATIVE_KIND
 from living_memory.retrieval import MemoryRecallService, _Candidate
 from living_memory.scope import resolve_scope
 from living_memory.storage import MemoryStore
-from test_recall_graph_preparation import Encoder, anchor, node
+from test_recall_graph_preparation import Encoder, GraphViews, anchor, node
 
 
 PLAN = resolve_scope(scope="project:graph")
@@ -135,6 +135,35 @@ def test_full_ordered_recall_and_reads_match_source_oracle(tmp_path, monkeypatch
             assert target["path"] == ("discovery", "history-a", "history-b", "target")
         if depth == "decision":
             assert actual["candidates"]["target"]["source_graph_score"] == pytest.approx(0.6)
+
+
+@pytest.mark.parametrize("history", [False, True])
+@pytest.mark.parametrize("leaf_score", [0.8 * 0.85, 0.9])
+def test_root_support_does_not_reopen_the_frontier(tmp_path, history, leaf_score):
+    with MemoryStore(tmp_path / "roots.sqlite3") as store:
+        for name in ("root", "leaf", "tail"):
+            node(store, name)
+        store.create_connection("root", "leaf", "requires")
+        store.create_connection("leaf", "tail", "requires")
+        if history:
+            store.create_connection("root", "leaf", "related", metadata={"basis": "co_access"})
+
+        candidates = {
+            name: _Candidate(node=store.get_node(name), bm25_score=score, lexical_score=score)
+            for name, score in (("root", 0.8), ("leaf", leaf_score))
+        }
+        service = GraphViews(store)
+        service._collect_graph(PLAN, candidates, max_depth=3, causal_mode=False,
+                               anchor_seeds={"root": 1})
+        # Both directions supply evidence, even on a tie. Neither beats
+        # the receiving seed. The anchor walk has its own frontier.
+        ordinary = [["leaf", "root"], ["tail"]]
+        assert [ids for ids, _ in service.views] == ordinary * (1 + history) + [["root"], ["leaf"], ["tail"]]
+        assert candidates["root"].source_graph_score == pytest.approx(leaf_score * 0.45)
+        assert candidates["leaf"].source_graph_score == pytest.approx(0.8 * 0.85)
+        assert candidates["leaf"].graph_score == 0
+        assert candidates["leaf"].anchor_score == pytest.approx(0.85)
+        assert candidates["tail"].source_graph_score == pytest.approx(leaf_score * 0.85)
 
 
 @pytest.mark.parametrize("depth", range(5))

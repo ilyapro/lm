@@ -298,6 +298,13 @@ exact content with matching scope and recorded source identity. A different
 condition, prohibition, source or derivation remains independent. The bounded
 top-k may still omit a candidate by rank; its omission is not a duplicate claim.
 
+Recall and the map qualify a source that seeds graph traversal on the
+stronger of its direct match and its match with incoming relation evidence.
+Only a path from another seed can supply that evidence. It counts even when
+the source already matches strongly enough to make another traversal
+unnecessary. Query anchors and historical reinforcement affect discovery
+and ranking but cannot supply this evidence.
+
 Ordinary remembered text and context labels are data, including correction
 wording, negations and quotations. ULID mentions can create content references;
 supersession requires `memory_teach` or an explicit typed connection. Shared
