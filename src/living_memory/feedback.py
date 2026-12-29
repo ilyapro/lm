@@ -830,8 +830,7 @@ class ExplicitMark:
     mark: str
     accepted: bool
     reject_reason: str | None = None
-    #: The delivering event header (newest eligible caller event within the window
-    #: naming the node), retained when its source version has changed.
+    #: The delivering event header, retained on a ranked source mismatch.
     event: RecallEventHeader | None = None
     #: 0-based position in the delivering event's results.
     rank: int | None = None
@@ -895,8 +894,8 @@ def resolve_explicit_marks(
     lookup-credit window and event limit delivered it). Context may identify
     a previous transport's delivery by equal session and compatible task,
     agent, and matching scope unless that delivery was a broad read. An
-    accepted mark resolves to the *newest* delivery using the same bounded
-    join as lookup credit.
+    accepted plain id resolves to the newest delivery. A map reference
+    selects its named event within the same bounded caller window.
     """
 
     if _explicit_feedback_policy() == "off":
@@ -910,8 +909,7 @@ def resolve_explicit_marks(
         if mark.reject_reason is not None:
             continue
         hit = hits.get(mark.node_id)
-        event = events[hit["event_id"]] if hit is not None else None
-        if event is None:
+        if hit is None or (event := events[hit["event_id"]]) is None:
             mark.reject_reason = "not_delivered"
             continue
         mark.accepted = True

@@ -46,9 +46,9 @@ mark list in place of its node id. The named event must have shown that medoid
 on the lookup transport. The lookup still performs its ordinary content and
 validity reads. Optional receipt failure leaves the knowledge available.
 
-Mark resolution checks the receipt's query event within the usual caller
-window and checks the returned content fingerprint and scope against the
-current node. A plain lookup or mark cannot select among maps. The receipt
+The named recall and the exact lookup must both fall within the caller's
+window. Resolution checks the receipt's scope and content fingerprint against
+the current node. The writer repeats that check without reading query text. A plain lookup or mark cannot select among maps. The receipt
 identifies the version read at lookup time. Old requests have no receipts.
 If the optional receipt-mark batch cannot confirm its write, the response
 reports `unconfirmed` for otherwise eligible marks. Map reads carry no retrieval rank or component scores. Under credit policy
@@ -138,11 +138,12 @@ independent of learning.
 
 Each preparation, guarded revalidation and application reads current facts.
 Preparation reads query and scope once per selected event in a single batch
-within the same snapshot as candidate identity and membership. Lookup preparation
-skips already credited hits. Application selects event id, rank and matching
-result, then independently reads the current event header. The selector checks each
-candidate's time before reading its membership and stops once all
-requested ids have a proven delivery. Older unnecessary result bodies do not
+within the same snapshot as candidate identity and membership. Plain ids and
+map references share that batch. Lookup preparation skips already credited hits.
+Explicit resolution reads one current header per selected event in its own
+snapshot, retaining ranks and full matching results for plain ids. The selector
+checks each candidate's time before reading its result array and stops reading
+arrays once all requested plain ids have a proven delivery. Older unnecessary result bodies do not
 affect that selection. Malformed JSON in a still-needed eligible event and
 required storage errors propagate; non-array bodies and non-object elements
 provide no delivery evidence. A missing eligible result remains `not_delivered`.
