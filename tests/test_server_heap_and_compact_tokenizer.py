@@ -129,8 +129,13 @@ def test_encoder_segments_only_needed_words_per_batch(compact_tokenizer, monkeyp
     assert not calls
     tok.encode_for_encoder(texts, max_length=3)
     assert calls == ["▁" + word]
-    with pytest.raises(UnicodeEncodeError):
-        tok.encode_for_encoder(["<mask> \udfff"], max_length=3)
+
+
+def test_encoder_validates_segments_after_budget(compact_tokenizer, monkeypatch) -> None:
+    for normalizer in (compact_tokenizer._precompiled, None):
+        monkeypatch.setattr(compact_tokenizer, "_precompiled", normalizer)
+        with pytest.raises(UnicodeEncodeError):
+            compact_tokenizer.encode_for_encoder(["<mask> \udfff"], max_length=3)
 
 
 def test_direct_bert_encoder_shares_compact_tokenizer_without_importing_transformers() -> None:
