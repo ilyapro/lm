@@ -312,19 +312,43 @@ def test_recall_provenance_matches_full_reader(runtime):
         assert type(actual.get("supersedes")) is type(expected.get("supersedes"))
 
 
-def test_recall_rejects_oversized_integer_in_unselected_member(runtime):
-    limit = sys.get_int_max_str_digits()
-    if not limit:
-        pytest.skip("Python integer conversion is unlimited")
+def test_strict_reads_check_unselected_integers_and_nesting(runtime):
     mcp, _ = runtime
     store = mcp.memory_store
-    node = store.create_node(level="trace", content="Malformed history")
+    node = store.create_node(level="trace", content="Stored history")
+    cases = ["[" * depth + "]" * depth for depth in (600, 2000)]
+    if limit := sys.get_int_max_str_digits():
+        cases.extend(["9" * limit, "9" * (limit + 1), "1" + "0" * limit + ".0"])
+    for value in cases:
+        raw = '{"unused":"⚓","other":' + value + ',"digest_version":false}'
+        with store.transaction():
+            store.connection.execute("UPDATE nodes SET provenance=? WHERE id=?", (raw, node.id))
+        for recall in (True, False):
+            try:
+                json.loads(raw)
+            except (ValueError, RecursionError) as error:
+                with pytest.raises(type(error)):
+                    store.get_node_knowledge([node.id], for_recall=recall, history=recall)
+            else:
+                result = store.get_node_knowledge([node.id], for_recall=recall, history=recall)
+                assert result[node.id]["provenance"]["digest_version"] is False
+
+
+@pytest.mark.parametrize("column", ["provenance", "context", "corrections", "source_traces", "embedding"])
+def test_strict_reads_reject_invalid_utf8_in_unselected_text(runtime, column):
+    mcp, _ = runtime
+    store = mcp.memory_store
+    node = store.create_node(level="trace", content="Unreadable history")
     with store.transaction():
         store.connection.execute(
-            "UPDATE nodes SET provenance = ? WHERE id = ?", ('{"other":' + "9" * (limit + 1) + "}", node.id),
+            f"UPDATE nodes SET {column}=CAST(? AS TEXT) WHERE id=?",
+            (b'{"unused":"' + b"x" * 65536 + b'\xff"}', node.id),
         )
-    with pytest.raises(ValueError):
-        store.get_node_knowledge([node.id], for_recall=True)
+    with pytest.raises(storage.sqlite3.OperationalError):
+        store.get_node_knowledge([node.id], history=False)
+    if column in ("provenance", "corrections"):
+        with pytest.raises(storage.sqlite3.OperationalError):
+            store.get_node_knowledge([node.id], for_recall=True)
 
 
 def test_projection_uses_stored_corrections_and_shared_shaping(runtime):
