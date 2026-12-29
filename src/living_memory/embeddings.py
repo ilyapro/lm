@@ -2173,7 +2173,7 @@ def _canonical_token_cached(token: str, cyrillic: bool) -> str:
     stemmed = _stem(token, cyrillic=cyrillic)
     canonical = _TERM_FORMS.get(stemmed)
     if canonical is None and cyrillic:
-        canonical = _CYRILLIC_STEM_TERM_FORMS.get(stemmed)
+        canonical = _CYRILLIC_STEM_FORMS.get(stemmed)
     return stemmed if canonical is None else canonical
 
 
