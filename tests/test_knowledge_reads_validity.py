@@ -232,14 +232,18 @@ def test_prompt_projects_validity_for_schemas_and_decision_history(tmp_path, mon
     monkeypatch.setenv("LIVING_MEMORY_EMBEDDING_BACKEND", "hash")
     with MemoryStore(tmp_path / "memory.sqlite3") as store:
         schema = store.create_node(level="schema", content="Hatch recipe", context={"trigger": "hatch"})
-        decision = store.append_trace("Hatch decision")
+        decision, (source,) = store.append_trace_with_rejected_alternatives(
+            "Hatch decision", {}, alternatives_considered=[{"approach": "Skip checks", "reason": "Unsafe"}],
+        )
+        alternatives = store.rejected_alternative_reasons([decision.id], resolve_scope())
         correction = store.append_trace("Corrected hatch recipe")
         store.create_connection(correction.id, schema.id, "supersedes")
+        store.create_connection(correction.id, source.id, "supersedes")
         store.soft_delete_node(correction.id, "historical correction")
         before = list(store.connection.iterdump())
         block = format_retrieval_context(
             [], schemas=[ContextSchema(schema, 0.5)],
-            decision_history=[DecisionHistory(decision, ("Rejected approach",), 0.5)],
+            decision_history=[DecisionHistory(decision, tuple(alternatives[decision.id]), 0.5)],
             task="hatch", plan=resolve_scope(), store=store,
             min_confidence=0.0, retrieval_policy="balanced",
         )
@@ -247,6 +251,10 @@ def test_prompt_projects_validity_for_schemas_and_decision_history(tmp_path, mon
         decision_line = next(line for line in block.splitlines() if f"id={decision.id} " in line)
         assert f'superseded=true superseded_by=["{correction.id}"]' in schema_line
         assert "superseded=false superseded_by=[]" in decision_line
+        assert json.loads(block.splitlines()[-2]) == {
+            "approach": "Skip checks", "reason": "Unsafe", "content_ref": {"node_id": source.id},
+            "superseded": True, "superseded_by": [correction.id],
+        }
         assert list(store.connection.iterdump()) == before
 
 

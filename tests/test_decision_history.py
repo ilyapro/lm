@@ -11,7 +11,7 @@ from living_memory.prompts import retrieval_context_prompt
 from living_memory.retrieval import _parse_depth, memory_connect, memory_recall
 from living_memory.scope import resolve_scope
 from living_memory.server import create_mcp_server
-from living_memory.storage import MemoryStore
+from living_memory.storage import MemoryStore, RejectedAlternative
 
 
 class FakeMCP:
@@ -324,8 +324,8 @@ def test_batched_reasons_keep_edge_order_and_source_marker_semantics(tmp_path: P
             ('{"is_rejected_alternative":"false"}', sources[3].id),
         ])
         assert store.rejected_alternative_reasons([other.id, primary.id, other.id], resolve_scope()) == {
-            primary.id: ["Reason 1", "Reason 3", "Reason 0"],
-            other.id: ["['shared']"],
+            primary.id: [RejectedAlternative(sources[i].id, str(i), f"Reason {i}") for i in (1, 3, 0)],
+            other.id: [RejectedAlternative(sources[1].id, None, "['shared']")],
         }
 
 

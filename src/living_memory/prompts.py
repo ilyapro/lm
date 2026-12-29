@@ -12,7 +12,7 @@ import re
 from living_memory.models import Node
 from living_memory.retrieval import SCOPE_RANK_BOOST_STEP, MemoryRecallService, _PreparedQuery
 from living_memory.scope import ScopePlan, resolve_scope
-from living_memory.storage import ConceptBrowseFields, MemoryStore
+from living_memory.storage import ConceptBrowseFields, MemoryStore, RejectedAlternative
 from living_memory.validity import read_validity
 
 MEMORY_GUIDANCE = (
@@ -49,10 +49,10 @@ class ContextSchema:
 
 @dataclass(frozen=True, slots=True)
 class DecisionHistory:
-    """Primary source with applicable reasons only when recall did not withhold it."""
+    """Primary source with linked alternatives only when recall qualified it."""
 
     primary: Node
-    reasons: tuple[str, ...]
+    alternatives: tuple[RejectedAlternative, ...]
     score: float
     withheld: str | None = None
 
@@ -319,11 +319,11 @@ def select_decision_history(
     selected: dict[str, DecisionHistory] = {}
     for result in candidates:
         node = result.node
-        reasons = by_primary.get(node.id)
-        if not reasons:
+        alternatives = by_primary.get(node.id)
+        if not alternatives:
             continue
         selected[node.id] = DecisionHistory(
-            primary=node, reasons=() if result.withheld else tuple(reasons),
+            primary=node, alternatives=() if result.withheld else tuple(alternatives),
             score=result.score, withheld=result.withheld,
         )
     return sorted(selected.values(), key=lambda item: bool(item.withheld))[:limit]
@@ -340,9 +340,12 @@ def format_retrieval_context(
     min_confidence: float,
     retrieval_policy: str,
 ) -> str:
-    nodes = [item.node for item in (*concepts, *(schemas or []))]
-    nodes.extend(item.primary for item in (decision_history or []))
-    validity = read_validity(store, (node.id for node in nodes), plan)
+    ids = [item.node.id for item in (*concepts, *(schemas or []))]
+    for decision in decision_history or ():
+        ids.append(decision.primary.id)
+        if not decision.withheld:
+            ids.extend(item.source_id for item in decision.alternatives)
+    validity = read_validity(store, ids, plan)
 
     def validity_text(node: Node) -> str:
         fields = validity[node.id]
@@ -415,7 +418,6 @@ def format_retrieval_context(
             if decision.withheld:
                 lines.extend(reference_lines(index, node, decision.withheld))
                 continue
-            reasons = "; ".join(_single_line(reason) for reason in decision.reasons)
             lines.append(
                 (
                     f"{index}. id={node.id} scope={node.scope} "
@@ -423,7 +425,16 @@ def format_retrieval_context(
                 )
             )
             lines.append(f"   {_single_line(node.content)}")
-            lines.append(f"   Alternatives rejected: {len(decision.reasons)} ({reasons})")
+            lines.append(f"   Alternatives rejected: {len(decision.alternatives)}")
+            for item in decision.alternatives:
+                evidence: dict[str, Any] = {"approach": item.approach, "reason": item.reason}
+                fields = validity[item.source_id]
+                if item.approach is None or fields["superseded"]:
+                    evidence["content_ref"] = {"node_id": item.source_id}
+                if fields["superseded"]:
+                    evidence.update(fields)
+                text = json.dumps(evidence, ensure_ascii=False, separators=(",", ":"))
+                lines.append("   " + text.translate(_JSON_LINE_BREAKS))
     lines.append("END ACTIVE MEMORY CONTEXT")
     return "\n".join(lines)
 
@@ -458,6 +469,10 @@ def _browse_score(
     elif policy_name in {"recent", "fresh"}:
         weighted += 0.02 * min(10, node.access_count)
     return weighted * scope_boost * confidence_boost * usefulness_boost
+
+
+# JSON escapes ASCII controls but leaves these Unicode line breaks literal.
+_JSON_LINE_BREAKS = str.maketrans({"\x85": r"\u0085", "\u2028": r"\u2028", "\u2029": r"\u2029"})
 
 
 def _single_line(value: str) -> str:

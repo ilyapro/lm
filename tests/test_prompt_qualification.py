@@ -237,7 +237,7 @@ def test_all_selectors_keep_qualification_and_do_not_expose_withheld_reasons(tmp
         for item in (*concepts, *schemas, *decisions):
             node = item.primary if isinstance(item, prompts.DecisionHistory) else item.node
             assert item.withheld == raw[node.id].withheld
-        assert next(item for item in decisions if item.primary.id == weak_primary.id).reasons == ()
+        assert next(item for item in decisions if item.primary.id == weak_primary.id).alternatives == ()
         block = prompts.retrieval_context_prompt(store, task=prepared, scope=SCOPE)
         for node in (strong, schema, primary):
             assert node.content in block

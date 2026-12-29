@@ -138,7 +138,9 @@ def test_native_prompt_matches_independent_selectors_and_encodes_once(runtime, m
     assert r.encoded == [TASK] * 3
     assert r.concept.id in expected and r.schema.id in expected and r.primary.id in expected
     assert 'trigger="cobalt release rollback"' in expected
-    assert "Alternatives rejected: 1 (manual reconstruction loses migration ordering)" in expected
+    assert "Alternatives rejected: 1" in expected
+    assert ('{"approach":"Rebuild the cobalt release rollback state by hand",'
+            '"reason":"manual reconstruction loses migration ordering"}') in expected
     assert f'superseded=true superseded_by=["{r.correction.id}"]' in expected
     assert r.decayed.id not in expected and r.foreign.id not in expected
     assert r.untriggered.id not in expected
