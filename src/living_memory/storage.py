@@ -1247,8 +1247,6 @@ def _recall_node_predicate(plan: ScopePlan) -> tuple[str, tuple[str, ...]]:
 
 
 _VALIDITY_BATCH_SIZE = 400
-
-
 _ID_BATCH_SIZE = 999
 _NodeKey = TypeVar("_NodeKey", str, int)
 
@@ -2525,12 +2523,13 @@ class MemoryStore:
         """
 
         result: dict[str, list[Node]] = {}
-        for batch in _node_read_batches(source_ids, batch_size=64):
+        for batch in _node_read_batches(source_ids, self._conn, batch_size=64):
             result.update(self._nodes_referencing_source_batch(batch))
         return result
 
     def _nodes_referencing_source_batch(self, source_ids: list[str]) -> dict[str, list[Node]]:
-        placeholders = ",".join("?" for _ in source_ids)
+        # The three citation predicates share one binding per source.
+        placeholders = ",".join(f"?{i}" for i in range(1, len(source_ids) + 1))
         derived_from = exact_metadata_sql(
             "metadata", lambda m: f"json_extract({m}, '$.kind') = 'derived_from'",
         )
@@ -2559,7 +2558,7 @@ class MemoryStore:
             )
             ORDER BY n.level, n.scope, n.id
             """,
-            source_ids * 3,
+            source_ids,
         )
         admitted: dict[str, list[str]] = {source: [] for source in source_ids}
         for row in rows:
@@ -3344,14 +3343,14 @@ class MemoryStore:
         missing_ids: Iterable[str] = node_ids
         if meta is not None:
             rowid_by_id = meta.rowid_by_id
-            active_rowids: list[int] = []
-            fallback_ids: list[str] = []
+            active_rowids: set[int] = set()
+            fallback_ids: set[str] = set()
             for nid in node_ids:
                 rid = rowid_by_id.get(nid)
                 if rid is not None:
-                    active_rowids.append(rid)
+                    active_rowids.add(rid)
                 else:
-                    fallback_ids.append(nid)
+                    fallback_ids.add(nid)
             for chunk in _node_read_batches(active_rowids, self._conn):
                 placeholders = ",".join("?" for _ in chunk)
                 cursor = self._conn.cursor()
@@ -4428,7 +4427,9 @@ class MemoryStore:
             predicate = semantic_relation_sql()
             weight_expr = checked_weight_sql()
             filter_checked = True
-        for batch in _node_read_batches(ids, self._conn, batch_size=900, reserved=int(relation_type is not None)):
+        for batch in _node_read_batches(
+            ids, self._conn, batch_size=900, reserved=int(relation_type is not None),
+        ):
             placeholders = ",".join("?" for _ in batch)
             clauses = [predicate, f"{column} IN ({placeholders})"]
             params: list[Any] = list(batch)

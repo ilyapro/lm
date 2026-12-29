@@ -89,7 +89,7 @@ def find_groups(connection: sqlite3.Connection) -> list[dict]:
     inputs = trace_inputs(connection, (key for key in collisions if by_id[key]["level"] == "trace"))
     buckets = {}
     corrected = set()
-    for batch in _node_read_batches(collisions):
+    for batch in _node_read_batches(collisions, connection):
         placeholders = ",".join("?" for _ in batch)
         corrected.update(row[0] for row in connection.execute(
             f"SELECT target_id FROM connections WHERE target_id IN ({placeholders}) AND {correction_sql()}",
