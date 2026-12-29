@@ -1,11 +1,15 @@
 """Public passage lookup follows one recorded copy at a time."""
 
 import asyncio
+import sys
 
 from fastmcp import Client
+from fastmcp.exceptions import ToolError
 import pytest
 
 from living_memory import consolidation as c
+from living_memory import storage
+from living_memory.delivery import knowledge_node
 from living_memory.server import create_mcp_server
 
 
@@ -263,5 +267,147 @@ def test_refresh_nested_claim_with_unchanged_promotion(mcp, same_text):
             before = store.connection.total_changes
             consolidate()
             assert store.connection.total_changes == before
+
+    asyncio.run(scenario())
+
+
+def test_passage_projects_only_the_source_version(mcp, monkeypatch):
+    store = mcp.memory_store
+    source = store.append_trace(CLAIM, {"scope": SCOPE})
+    digest = cluster(store, source)
+    decode, hydrate = storage._json_loads, storage._node_from_row
+    reads, nodes = [], []
+
+    def counted(raw, default):
+        reads.append(len(raw or ""))
+        return decode(raw, default)
+
+    def materialized(row, **kwargs):
+        nodes.append(row["id"])
+        return hydrate(row, **kwargs)
+
+    async def scenario():
+        async with Client(mcp) as client:
+            work = []
+            for size in (1, 2 * 1024 * 1024):
+                other = "x" * size
+                store.update_node(source.id, context={"scope": SCOPE, "procedure": other},
+                                  provenance={"supersedes": other, "corrections": [{"reason": other}]})
+                full = store.get_nodes([source.id], include_embedding=False)[source.id]
+                expected = knowledge_node(full, history=False) | {"superseded": False, "superseded_by": []}
+                reads.clear()
+                nodes.clear()
+                before = store.connection.total_changes
+                with monkeypatch.context() as capture:
+                    capture.setattr(storage, "_json_loads", counted)
+                    capture.setattr(storage, "_node_from_row", materialized)
+                    result = await lookup(client, scope=SCOPE, **ref(digest))
+                assert result == {"results": [expected], "count": 1, "source_start": 0}
+                assert before == store.connection.total_changes
+                assert nodes == [digest.id]
+                work.append(sum(reads))
+            assert work[0] == work[1]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("level", ["trace", "schema", "concept"])
+def test_source_version_uses_stored_value_even_if_hidden(mcp, level):
+    store = mcp.memory_store
+    source = store.create_node(level=level, content=CLAIM, context={"scope": SCOPE})
+    raw = r'{"digest_version":"old","digest_version\u0000suffix":0,"dig\u0065st_version":[true,null]}'
+    with store.transaction():
+        store.connection.execute("UPDATE nodes SET provenance=? WHERE id=?", (raw.encode(), source.id))
+    current = store.get_node(source.id)
+    digest = cluster(store, current)
+
+    async def scenario():
+        async with Client(mcp) as client:
+            result = await lookup(client, **ref(digest))
+            expected = knowledge_node(current, history=False) | {"superseded": False, "superseded_by": []}
+            assert result == {"results": [expected], "count": 1, "source_start": 0}
+            store.update_node(source.id, provenance={"digest_version": [1, None]})
+            assert await lookup(client, **ref(digest)) == {"count": 0, "results": []}
+
+    asyncio.run(scenario())
+
+
+def test_passage_keeps_source_and_validity_in_the_digest_snapshot(mcp, monkeypatch):
+    store = mcp.memory_store
+    source = store.append_trace(CLAIM, {"scope": SCOPE})
+    correction = store.append_trace("Updated lamp.", {"scope": SCOPE})
+    digest = cluster(store, source)
+    read = store.get_node_knowledge
+
+    def change_then_read(*args, **kwargs):
+        assert store.connection.in_transaction
+        with storage.MemoryStore(store.db_path) as writer:
+            writer.create_connection(correction.id, source.id, "supersedes")
+            writer.soft_delete_node(source.id, reason="retired")
+        return read(*args, **kwargs)
+
+    async def scenario():
+        async with Client(mcp) as client:
+            with monkeypatch.context() as capture:
+                capture.setattr(store, "get_node_knowledge", change_then_read)
+                old = await lookup(client, scope=SCOPE, **ref(digest))
+            new = await lookup(client, scope=SCOPE, **ref(digest))
+            for result, node, links in [(old, source, []), (new, store.get_node(source.id), [correction.id])]:
+                entry = knowledge_node(node, history=False) | {"superseded": bool(links), "superseded_by": links}
+                assert result == {"results": [entry], "count": 1, "source_start": 0}
+
+    asyncio.run(scenario())
+
+
+def test_passage_scope_precedes_each_body(mcp):
+    store = mcp.memory_store
+    source = store.append_trace(CLAIM, {"scope": SCOPE})
+    digest = cluster(store, source)
+
+    async def scenario():
+        async with Client(mcp) as client:
+            for node in (source, digest):
+                with store.transaction():
+                    store.connection.execute(
+                        "UPDATE nodes SET scope='project:other', provenance='{' WHERE id=?", (node.id,),
+                    )
+                assert await lookup(client, scope=SCOPE, **ref(digest)) == {"count": 0, "results": []}
+                with pytest.raises(ToolError, match="Expecting"):
+                    await lookup(client, **ref(digest))
+
+    asyncio.run(scenario())
+
+
+def test_passage_requires_readable_source(mcp):
+    store = mcp.memory_store
+    source = store.append_trace(CLAIM, {"scope": SCOPE})
+    digest = cluster(store, source)
+    cases = [
+        ("context", '{"task":1}\x00bad'), ("corrections", "{"), ("embedding", "bad"),
+        ("source_traces", b"["), ("provenance", "[]"), ("provenance", "{bad:true}"),
+        ("access_count", "bad"),
+    ]
+    if limit := sys.get_int_max_str_digits():
+        cases.append(("context", '{"other":' + "9" * (limit + 1) + "}"))
+
+    async def scenario():
+        async with Client(mcp) as client:
+            for column, value in cases:
+                original = store.connection.execute(
+                    f"SELECT {column} FROM nodes WHERE id=?", (source.id,),
+                ).fetchone()[0]
+                sql = f"UPDATE nodes SET {column}=? WHERE id=?"
+                with store.transaction():
+                    store.connection.execute(sql, (value, source.id))
+                with pytest.raises((ValueError, TypeError)) as full:
+                    store.get_nodes([source.id], include_embedding=False)
+                with pytest.raises(type(full.value)):
+                    store.get_node_knowledge([source.id], history=False)
+                before = store.connection.total_changes
+                with pytest.raises(ToolError):
+                    await lookup(client, **ref(digest))
+                assert store.connection.total_changes == before
+                with store.transaction():
+                    store.connection.execute(sql, (original, source.id))
 
     asyncio.run(scenario())
