@@ -1936,11 +1936,7 @@ def _trace_embeddings(
     for start in range(0, len(missing), _CACHE_READ_BATCH):
         batch = missing[start:start + _CACHE_READ_BATCH]
         with step():
-            reused = store.get_single_chunk_embeddings(batch, encoder)
-            vectors.update(reused)
-            still_missing = [node for node in batch if node.id not in reused]
-            if still_missing:
-                vectors.update(store.get_consolidation_embeddings(still_missing, encoder))
+            vectors.update(store.get_whole_content_embeddings(batch, encoder))
 
     fresh = {}
     pending = [node for node in missing if node.id not in vectors]

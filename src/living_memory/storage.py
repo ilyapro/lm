@@ -11897,73 +11897,55 @@ class MemoryStore:
     def get_single_chunk_embeddings(
         self, nodes: Sequence[Node], encoder: str
     ) -> dict[str, list[float]]:
-        """Whole-content vectors directly reusable from single-chunk ``node_chunk_embeddings``.
-
-        A chunk is reused only when the invariant of exact text identity holds:
-        exactly one chunk (``chunk_index = 0``), matching ``content_fingerprint``
-        and ``encoder_id``, and full-content span ``char_start = 0`` ..
-        ``char_end = len(node.content)`` verified at chunk write time.
-        """
-
-        if not nodes or not self._chunk_table_present():
-            return {}
-        wanted = {
-            node.id: (_content_fingerprint(node.content), len(node.content))
-            for node in nodes
-        }
-        found: dict[str, list[float]] = {}
-        ids = list(wanted)
-        for start in range(0, len(ids), 500):
-            batch = ids[start : start + 500]
-            rows = self._conn.execute(
-                f"""
-                SELECT c.node_id, c.content_fingerprint, c.dimensions, c.embedding, c.char_end
-                FROM {CHUNK_EMBEDDING_TABLE} c
-                WHERE c.encoder_id = ?
-                  AND c.chunk_index = 0
-                  AND c.char_start = 0
-                  AND c.node_id IN ({",".join("?" * len(batch))})
-                  AND NOT EXISTS (
-                      SELECT 1
-                      FROM {CHUNK_EMBEDDING_TABLE} c2
-                      WHERE c2.node_id = c.node_id
-                        AND c2.chunk_index != 0
-                  )
-                """,
-                (encoder, *batch),
-            ).fetchall()
-            for row in rows:
-                node_id = str(row["node_id"])
-                expected = wanted.get(node_id)
-                if expected is None:
-                    continue
-                expected_fp, expected_len = expected
-                if row["content_fingerprint"] != expected_fp or row["char_end"] != expected_len:
-                    continue
-                dims = int(row["dimensions"])
-                raw = bytes(row["embedding"])
-                if dims <= 0 or len(raw) != dims * CHUNK_EMBEDDING_ITEMSIZE:
-                    continue
-                found[node_id] = EncodedVector(unpack_chunk_embedding(raw, dims), encoder)
-        return found
+        """Vectors from a single chunk spanning the exact source text."""
+        return self.get_whole_content_embeddings(nodes, encoder, consolidation=False)
 
     def get_consolidation_embeddings(
         self, nodes: Sequence[Node], encoder: str
     ) -> dict[str, list[float]]:
-        """Cached whole-content vectors for ``nodes`` under ``encoder``.
+        """Whole-content cache rows, including legacy float64 vectors."""
+        return self.get_whole_content_embeddings(nodes, encoder, chunks=False)
 
-        A row counts only when its fingerprint matches the node's current
-        content; anything else is a miss for the caller to encode. Reads both
-        float32 (current) and legacy float64 blobs transparently by byte length.
-        """
+    def get_whole_content_embeddings(
+        self, nodes: Sequence[Node], encoder: str, *, chunks: bool = True, consolidation: bool = True,
+    ) -> dict[str, list[float]]:
+        """Prefer exact single chunks, then look up only misses in the consolidation cache."""
 
-        if not nodes or not self._consolidation_embedding_table_present():
-            return {}
-        wanted = {node.id: _content_fingerprint(node.content) for node in nodes}
+        wanted = {node.id: (_content_fingerprint(node.content), len(node.content)) for node in nodes}
         found: dict[str, list[float]] = {}
-        ids = list(wanted)
-        for start in range(0, len(ids), 500):
-            batch = ids[start : start + 500]
+        if wanted and chunks and self._chunk_table_present():
+            for batch in _node_read_batches(wanted, self._conn, reserved=1):
+                rows = self._conn.execute(
+                    f"""
+                    SELECT c.node_id, c.content_fingerprint, c.dimensions, c.embedding, c.char_end
+                    FROM {CHUNK_EMBEDDING_TABLE} c
+                    WHERE c.encoder_id = ?
+                      AND c.chunk_index = 0
+                      AND c.char_start = 0
+                      AND c.node_id IN ({",".join("?" * len(batch))})
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM {CHUNK_EMBEDDING_TABLE} c2
+                          WHERE c2.node_id = c.node_id
+                            AND c2.chunk_index != 0
+                      )
+                    """,
+                    (encoder, *batch),
+                )
+                for row in rows:
+                    node_id = str(row["node_id"])
+                    if (row["content_fingerprint"], row["char_end"]) != wanted[node_id]:
+                        continue
+                    dims = int(row["dimensions"])
+                    raw = bytes(row["embedding"])
+                    if dims <= 0 or len(raw) != dims * CHUNK_EMBEDDING_ITEMSIZE:
+                        continue
+                    found[node_id] = EncodedVector(unpack_chunk_embedding(raw, dims), encoder)
+                    del wanted[node_id]
+
+        if not wanted or not consolidation or not self._consolidation_embedding_table_present():
+            return found
+        for batch in _node_read_batches(wanted, self._conn, reserved=1):
             rows = self._conn.execute(
                 f"""
                 SELECT node_id, content_fingerprint, dimensions, embedding
@@ -11971,10 +11953,10 @@ class MemoryStore:
                 WHERE encoder = ? AND node_id IN ({",".join("?" * len(batch))})
                 """,
                 (encoder, *batch),
-            ).fetchall()
+            )
             for row in rows:
                 node_id = str(row["node_id"])
-                if row["content_fingerprint"] != wanted.get(node_id):
+                if row["content_fingerprint"] != wanted[node_id][0]:
                     continue
                 dims = int(row["dimensions"])
                 if dims <= 0:
