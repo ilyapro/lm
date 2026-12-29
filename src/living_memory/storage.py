@@ -2986,7 +2986,10 @@ class MemoryStore:
                 if bearer is not None:
                     old = rejected_nodes[-index]
                     self._retire_copy(bearer, old.id, _content_fingerprint(old.content))
-                    rejected_nodes[-index] = self.get_node(old.id)
+                    refreshed = self.get_node(old.id)
+                    if refreshed is None:
+                        raise RuntimeError("trace insert disappeared before return")
+                    rejected_nodes[-index] = refreshed
             self._stage_trace_copy(primary)
         return primary, rejected_nodes
 
@@ -12861,16 +12864,17 @@ def trace_inputs(
                 superseded.setdefault(target, []).append(source)
 
         rows = connection.execute(
-            f"""SELECT c.target_id, c.metadata, n.*,
+            f"""SELECT c.target_id, c.source_id, c.metadata, n.*,
                    EXISTS (SELECT 1 FROM connections e
                            WHERE e.source_id = n.id AND e.type IN ('contradicts', 'supersedes')
                              AND (e.type <> 'contradicts' OR e.target_id <> c.target_id)) AS shared,
                    EXISTS (SELECT 1 FROM connections e
                            WHERE e.target_id = n.id AND e.type IN ('contradicts', 'supersedes')) AS referenced
-                FROM connections c INDEXED BY idx_connections_target_type JOIN nodes n ON n.id = c.source_id
+                FROM connections c INDEXED BY idx_connections_target_type
+                JOIN nodes p ON p.id = c.target_id
+                LEFT JOIN nodes n ON n.id = c.source_id AND n.scope = p.scope
                 WHERE c.target_id IN ({placeholders}) AND c.type = 'contradicts'
-                  AND (n.decayed = 0 OR (n.decay_reason = 'duplicate_content' AND EXISTS (
-                      SELECT 1 FROM nodes p WHERE p.id = c.target_id AND p.decayed = 1)))
+                  AND (n.id IS NULL OR n.decayed = 0 OR (n.decay_reason = 'duplicate_content' AND p.decayed = 1))
                 ORDER BY c.target_id, c.weight DESC, c.created_at DESC, c.rowid""",
             batch,
         )
@@ -12879,15 +12883,17 @@ def trace_inputs(
             if metadata.get("kind") != REJECTED_ALTERNATIVE_KIND:
                 continue
             owner = row["target_id"]
-            source = _node_for_output(row)
-            key = source.id
-            if (source.level == "trace" and source.context.get("is_rejected_alternative") is True
-                    and source.context.get("rejected_for") == owner
-                    and not row["shared"] and not row["referenced"]):
-                del source.context["rejected_for"]
-                key = content_identity(source)
+            source_id = row["source_id"]
+            key, fingerprint = source_id, ""
+            if row["level"] == "trace" and not row["shared"] and not row["referenced"]:
+                source = _node_for_output(row)
+                if (source.context.get("is_rejected_alternative") is True
+                        and source.context.get("rejected_for") == owner):
+                    del source.context["rejected_for"]
+                    key = content_identity(source)
+                    fingerprint = _content_fingerprint(source.content)
             alternatives.setdefault(owner, []).append(_DecisionInput(
-                _json_dumps(metadata), key, source.id, _content_fingerprint(source.content),
+                _json_dumps(metadata), key, source_id, fingerprint,
             ))
     return {
         owner: TraceInputs(

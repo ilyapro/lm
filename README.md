@@ -341,9 +341,13 @@ unmarked explicit writes overwritten by inferred markers cannot be reconstructed
 from timestamps or work context. The stored rows remain available for inspection.
 
 Exact-copy lifecycle bookkeeping uses `related(kind=duplicate_content)` rather
-than correction semantics. Copy retirement follows both insertion and the
-required recall feedback that completes identity in the same write. Known
-historical `supersedes` rows from the drain (`kind=drain_near_duplicate`),
+than correction semantics. A trace replaces older copies only once its
+source is complete, including required recall feedback, in the same transaction.
+Correction targets and the ordered alternatives with their reasons distinguish
+otherwise identical decisions. Omitting alternatives preserves earlier decisions.
+An exact repeat replaces the decision and its matching private alternatives
+together. Shared and corrected evidence keeps its own identity. Each original
+ID remains available through lookup. Known historical `supersedes` rows from the drain (`kind=drain_near_duplicate`),
 offline cosine collapse (`by=lm_collapse_near_dups.py`,
 `reason=near-duplicate collapse`) and technical copies
 (`kind=duplicate_content`), and inferred text corrections
