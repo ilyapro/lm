@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import array
 import base64
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass
-from functools import lru_cache, wraps
+from functools import cache, lru_cache, wraps
 import gc
 from hashlib import blake2b
 import importlib.util
@@ -783,7 +783,11 @@ class _CompactUnigramTokenizer:
                 merged.append((tid, s, e))
         return merged
 
-    def _encode_core(self, text: str, *, need_offsets: bool) -> tuple[list[int], list[tuple[int, int]]]:
+    def _encode_core(
+        self, text: str, *, need_offsets: bool,
+        split_word: Callable[[str], list[tuple[int, int, int]]] | None = None,
+    ) -> tuple[list[int], list[tuple[int, int]]]:
+        segment = split_word or self._viterbi
         ids: list[int] = []
         offs: list[tuple[int, int]] = []
         if not text:
@@ -795,7 +799,7 @@ class _CompactUnigramTokenizer:
             norm = self._normalize_str(seg)
             if not need_offsets:
                 for word in norm.split():
-                    for tid, _, _ in self._viterbi("\u2581" + word):
+                    for tid, _, _ in segment("\u2581" + word):
                         ids.append(tid)
                 return
             # Use the normalizer's own source alignment. Replaying normalization
@@ -811,7 +815,7 @@ class _CompactUnigramTokenizer:
                 alignment = [offset for _, offset, _ in aligned.get_splits()]
 
             for match in _WS_NONEMPTY_RE.finditer(norm):
-                for tid, s, e in self._viterbi("\u2581" + match.group()):
+                for tid, s, e in segment("\u2581" + match.group()):
                     ids.append(tid)
                     # A standalone metaspace shares the first character.
                     start = match.start() + max(0, s - 1)
@@ -843,6 +847,18 @@ class _CompactUnigramTokenizer:
             ids = [self.bos_id, *ids, self.eos_id]
             offs = [(0, 0), *offs, (0, 0)]
         return _CompactEncoding(ids=ids, offsets=offs)
+
+    def encode_for_windows(self, text: str) -> tuple[_CompactEncoding, Callable[[str], int]]:
+        # Share only identical normalized words within this split. Each slice
+        # still tokenizes independently, including new fragments at both ends.
+        split_word = cache(self._viterbi)
+        ids, offsets = self._encode_core(text, need_offsets=True, split_word=split_word)
+
+        def count(part: str) -> int:
+            ids, _ = self._encode_core(part, need_offsets=False, split_word=split_word)
+            return len(ids)
+
+        return _CompactEncoding(ids, offsets), count
 
     def encode_for_encoder(
         self, texts: Sequence[str], *, max_length: int | None = None

@@ -18,7 +18,7 @@ pipeline must use the same backend when it backfills and when it queries.
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import logging
 import os
@@ -31,6 +31,7 @@ from typing import Protocol
 # is in play", so both facts come from embeddings.py instead of being restated.
 from living_memory.embeddings import (
     DEFAULT_EMBEDDING_MODEL,
+    _CompactUnigramTokenizer,
     _HASH_BACKENDS as _EMBEDDING_HASH_BACKENDS,
     _load_shared_tokenizer,
     _resolve_local_model_source,
@@ -187,6 +188,22 @@ class ModelTokenizer:
     def _encode(self, text: str):
         return self._tokenizer.encode(text, add_special_tokens=False)  # type: ignore[attr-defined]
 
+    def _window_tokens(
+        self, text: str,
+    ) -> tuple[list[TokenSpan], list[int], Callable[[str], int]]:
+        if isinstance(self._tokenizer, _CompactUnigramTokenizer):
+            encoding, count = self._tokenizer.encode_for_windows(text)
+        else:
+            encoding = self._encode(text)
+
+            def count(part: str) -> int:
+                return len(self._encode(part).ids)
+
+        positions = []
+        spans = self._spans(encoding.offsets, positions)
+        positions.append(len(encoding.ids))
+        return spans, positions, count
+
     @staticmethod
     def _spans(offsets, positions: list[int] | None = None) -> list[TokenSpan]:
         # Encoding.offsets is a detached list; writes never overtake reads.
@@ -281,56 +298,50 @@ def chunk_text(
 
     window = _validated_window(max_tokens, overlap_tokens, special_tokens)
     active = tokenizer if tokenizer is not None else get_tokenizer()
-    model = active if isinstance(active, ModelTokenizer) else None
-    if model is not None:
-        encoding = model._encode(text)
-        positions = []
-        tokens = model._spans(encoding.offsets, positions)
-        positions.append(len(encoding.ids))
+    if isinstance(active, ModelTokenizer):
+        tokens, positions, count = active._window_tokens(text)
     else:
         tokens = active.token_spans(text)
         positions = range(len(tokens) + 1)
+        count = None
     if not tokens:
         return []
 
     breaks = _break_indices(text, tokens)
+    if not breaks.paragraph and positions[-1] <= window:
+        return [TextChunk(text, 0, 0, len(tokens), 0, len(text))]
+
     boundaries = (0, *breaks.paragraph, len(tokens))
     chunks: list[TextChunk] = []
     for start, end in zip(boundaries, boundaries[1:]):
         cursor = covered = start
-        while cursor < end:
+        while covered < end:
             # Raw ID positions include repeated offsets. They predict a cut,
             # but only the exact standalone slice can confirm it.
             limit = bisect_right(positions, positions[cursor] + window, cursor, end + 1) - 1
             limit = max(cursor + 1, limit)
             char_start = 0 if cursor == 0 else tokens[cursor].start
             while limit > covered:
-                cut = limit if limit == end else _choose_cut(cursor, limit, breaks)
-                if cut <= covered:
-                    cut = limit
-                if cut == len(tokens):
-                    char_end = len(text)
-                else:
+                cut = limit if limit == end else _choose_cut(cursor, covered, limit, breaks)
+                char_end = len(text)
+                if cut < len(tokens):
                     # Normalization can leave combining marks outside offsets.
                     last = tokens[cut - 1].end
                     char_end = last + len(text[last:tokens[cut].start].rstrip())
                 part = text[char_start:char_end]
-                if model is not None:
-                    size = positions[-1] if part == text else count_tokens(part, tokenizer=model)
-                    if size > window:
-                        limit = max(cursor + 1, cut - (size - window)) if cut > cursor + 1 else cursor
-                        continue
-                chunks.append(TextChunk(part, len(chunks), cursor, cut, char_start, char_end))
-                covered = cut
-                overlap = cut - bisect_left(positions, positions[cut] - overlap_tokens)
-                cursor = _next_cursor(cursor, cut, overlap, breaks)
-                break
+                size = count(part) if count else cut - cursor
+                if size <= window:
+                    chunks.append(TextChunk(part, len(chunks), cursor, cut, char_start, char_end))
+                    covered = cut
+                    overlap = cut - bisect_left(positions, positions[cut] - overlap_tokens)
+                    cursor = _next_cursor(cursor, cut, overlap, breaks)
+                    break
+                limit = max(covered + 1, cut - (size - window)) if cut > covered + 1 else covered
             else:
+                # The overlap can consume the budget after re-tokenization.
                 if cursor == covered:
                     raise ValueError("one source span exceeds the content window")
                 cursor = covered
-            if covered == end:
-                break
     return chunks
 
 
@@ -400,13 +411,12 @@ def _break_indices(text: str, tokens: Sequence[TokenSpan]) -> _Breaks:
     )
 
 
-def _choose_cut(cursor: int, limit: int, breaks: _Breaks) -> int:
+def _choose_cut(cursor: int, covered: int, limit: int, breaks: _Breaks) -> int:
     min_fill = max(1, int((limit - cursor) * _MIN_FILL_RATIO))
-    lowest = cursor + min_fill
-    if lowest <= limit:
-        cut = _largest_in_range(breaks.sentence, lowest, limit)
-        if cut is not None:
-            return cut
+    lowest = max(covered + 1, cursor + min_fill)
+    cut = _largest_in_range(breaks.sentence, lowest, limit)
+    if cut is not None:
+        return cut
 
     # Prefer a nearby word boundary.
     slack = max(1, min(_HARD_CUT_WORD_SLACK, (limit - cursor) // 4))
