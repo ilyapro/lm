@@ -608,7 +608,8 @@ def test_rejected_replacements_never_load_colliding_sources(tmp_path, monkeypatc
                     content=f"Cobalt routing requires {fact}.", context={"scope": SCOPE},
                 )
 
-    calls = [{"query": "cobalt routing approval", "scope": SCOPE, "depth": 0, "max_results": 2}]
+    calls = [{"query": "cobalt routing approval", "scope": SCOPE, "depth": 0, "max_results": 2,
+              "ambient_context": {"transport_session_id": "sess-twins"}}]
     lazy, stats = _run_mcp_recall(seed, tmp_path, monkeypatch, calls=calls, eager_prefix=False, tag="twins")
     eager, _ = _run_mcp_recall(seed, tmp_path, monkeypatch, calls=calls, eager_prefix=True, tag="twins")
 
