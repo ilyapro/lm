@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
+from threading import Event
 import json
 import sqlite3
 import subprocess
@@ -12,7 +14,7 @@ import sys
 
 import pytest
 
-from living_memory import decay, hubs, maintenance, server
+from living_memory import decay, hubs, maintenance, server, storage
 from living_memory.config import MemoryConfig, load_config
 from living_memory.health_audit import ReadOnlyAuditStore, open_read_only_store
 from living_memory.resources import memory_health
@@ -860,6 +862,131 @@ def test_prune_recall_telemetry_cleans_orphan_child_tables_preserving_invariants
         assert delay is not None and delay > 10 * 86400
 
 
+def test_rejected_mark_expiry_tracks_the_first_unprotected_timestamp(tmp_path: Path) -> None:
+    start = datetime(2026, 12, 16, tzinfo=UTC)
+    boundary = start + timedelta(days=14)
+    with MemoryStore(tmp_path / "marks.sqlite3") as store:
+        conn = store.connection
+        for node in ("first", "last"):
+            store.record_feedback_marks([{
+                "node_id": node, "mark": "used", "accepted": False, "marked_at": _iso(start),
+            }])
+
+        def check(now, delay, count):
+            kw = dict(max_age_days=14, now=now)
+            assert store.next_recall_telemetry_prune_delay(**kw) == delay
+            assert store.recall_telemetry_prune_summary(**kw)["counts"]["recall_feedback_marks"] == count
+            assert store.prune_recall_telemetry(**kw)["recall_feedback_marks"] == count
+            assert store.next_recall_telemetry_prune_delay(**kw, check_due=False) == (None if count else delay)
+
+        _, sql = _record_sql(conn, lambda: check(boundary - timedelta(days=1), 86401, 0))
+        assert not any(map(_is_write_sql, sql))
+        probes = [q for q in sql if "FROM recall_feedback_marks" in q and "accepted = 0" in q]
+        assert probes
+        for query in probes:
+            plan = [r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + query)]
+            assert any("idx_recall_feedback_marks_rejected_time" in line for line in plan), plan
+            assert not any("TEMP B-TREE" in line or "MATERIALIZE" in line for line in plan)
+        check(boundary, 1, 0)
+        check(boundary + timedelta(seconds=1), 0, 1)
+        assert [r[0] for r in conn.execute("SELECT node_id FROM recall_feedback_marks")] == ["last"]
+        _, idle = _record_sql(conn, lambda: check(boundary + timedelta(days=1), None, 0))
+        assert not any(map(_is_write_sql, idle))
+
+
+def test_rejected_marks_recheck_acceptance_time_and_max_id(tmp_path: Path, monkeypatch) -> None:
+    now = datetime(2026, 12, 29, tzinfo=UTC)
+    path = tmp_path / "race.sqlite3"
+    with MemoryStore(path) as store:
+        store.record_feedback_marks([
+            {"node_id": n, "mark": "irrelevant", "marked_at": _iso(now - timedelta(days=20))}
+            for n in ("expired", "accepted", "fresh", "protected", "tail")
+        ])
+        transaction = store.transaction
+
+        def before_write(*, immediate=False):
+            if immediate:
+                with closing(sqlite3.connect(path, isolation_level=None)) as writer:
+                    writer.execute("UPDATE recall_feedback_marks SET accepted = 1 WHERE node_id = 'accepted'")
+                    writer.execute("UPDATE recall_feedback_marks SET marked_at = ? WHERE node_id = 'fresh'", (_iso(now),))
+                    writer.execute("DELETE FROM recall_feedback_marks WHERE node_id = 'tail'")
+            return transaction(immediate=immediate)
+
+        monkeypatch.setattr(store, "transaction", before_write)
+        assert store.prune_recall_telemetry(max_age_days=14, now=now)["recall_feedback_marks"] == 1
+        assert {r[0] for r in store.connection.execute("SELECT node_id FROM recall_feedback_marks")} == {
+            "accepted", "fresh", "protected",
+        }
+        assert store.next_recall_telemetry_prune_delay(max_age_days=14, now=now) == 14 * 86400 + 1
+
+
+@pytest.mark.parametrize("source", ["startup", "sleeping", "finishing"])
+def test_worker_expires_rejections_without_another_request(tmp_path: Path, monkeypatch, source) -> None:
+    monkeypatch.setenv("LIVING_MEMORY_EMBEDDING_BACKEND", "hash")
+    monkeypatch.setenv("LM_AUTO_CONSOLIDATE_POLICY", "off")
+    monkeypatch.setenv("LM_DECAY_SWEEP_INTERVAL_SEC", "0")
+    monkeypatch.setenv("LM_RECALL_TELEMETRY_RETENTION_DAYS", "14")
+    start = datetime(2026, 12, 16, tzinfo=UTC)
+    elapsed = 0
+    monkeypatch.setattr(storage, "_utc_now", lambda: _iso(start + timedelta(seconds=elapsed)))
+    monkeypatch.setattr(server, "AutoConsolidationScheduler", partial(
+        server.AutoConsolidationScheduler, clock=lambda: elapsed,
+    ))
+    path = tmp_path / "scheduler.sqlite3"
+    if source == "startup":
+        with MemoryStore(path) as seed:
+            seed.record_feedback_marks([{"mark": "used", "node_id": n} for n in ("first", "last")])
+
+    mcp = server.create_mcp_server(path, mcp_factory=FakeMCP)
+    store, scheduler = mcp.memory_store, mcp.auto_consolidation
+    task = scheduler._drain_tasks["recall_telemetry"]
+    release = Event()
+    try:
+        if source != "startup":
+            if source == "finishing":
+                computed = Event()
+                step = task.step
+
+                def paused_step():
+                    result = step()
+                    computed.set()
+                    assert release.wait(5)
+                    return result
+
+                monkeypatch.setattr(task, "step", paused_step)
+            scheduler.request_recall_telemetry_prune()
+            if source == "finishing":
+                assert computed.wait(5)
+            else:
+                with scheduler._cond:
+                    assert scheduler._cond.wait_for(task.is_idle, timeout=5)
+            with pytest.raises(ValueError), store.transaction():
+                store.record_feedback_marks([{"mark": "used", "node_id": str(i)} for i in range(2)])
+                raise ValueError
+            assert task.scheduled_at is None
+            for node in ("first", "last"):
+                result = mcp.tools["memory_remember"](f"synthetic {node}", used=[node])
+                assert result["feedback_marks"]["dropped"] == 1
+                if node == "first":
+                    assert task.scheduled_at is None
+                    elapsed += 86400
+            release.set()
+
+        with scheduler._cond:
+            assert scheduler._cond.wait_for(task.is_idle, timeout=5)
+            assert task.scheduled_at == 14 * 86400 + 1
+            batches = task.batches
+            elapsed = task.scheduled_at
+            scheduler._cond.notify_all()
+            assert scheduler._cond.wait_for(lambda: task.batches > batches, timeout=5)
+            assert task.batches == batches + 1 and task.is_idle() and task.next_wake_at() is None
+        assert [r[0] for r in store.connection.execute("SELECT node_id FROM recall_feedback_marks")] == ["last"]
+    finally:
+        release.set()
+        scheduler.close()
+        store.close()
+
+
 @pytest.mark.parametrize("indexed", [True, False])
 def test_orphan_credits_recheck_each_source_before_deletion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, indexed: bool,
@@ -1107,12 +1234,6 @@ def test_recall_telemetry_prune_queries_avoid_temp_btree_and_match_fallback_pari
                 "history_events",
                 "SELECT recall_event_id FROM recall_history_events WHERE occurred_at < ? LIMIT 10",
                 (cutoff_hist_event,),
-            ),
-            (
-                "dropped_marks",
-                "SELECT id FROM recall_feedback_marks WHERE accepted = 0 AND marked_at < ? "
-                "AND id < COALESCE((SELECT MAX(id) FROM recall_feedback_marks), 0) LIMIT 10",
-                (cutoff_iso,),
             ),
             (
                 "orphan_used_marks",
