@@ -79,6 +79,60 @@ def test_compact_unigram_tokenizer_matches_hf_tokenizers_ids_and_spans() -> None
         )
 
 
+@pytest.fixture
+def compact_tokenizer() -> _CompactUnigramTokenizer:
+    model_dir = _local_model_dir()
+    if model_dir is None:
+        pytest.skip("local MiniLM snapshot not installed")
+    tokenizer = _load_shared_tokenizer(model_dir / "tokenizer.json")
+    assert isinstance(tokenizer, _CompactUnigramTokenizer)
+    return tokenizer
+
+
+def test_encoder_batch_matches_full_token_prefixes(compact_tokenizer) -> None:
+    tok = compact_tokenizer
+    texts = [
+        "", " \t", "<pad>", "ﬁle  e\u0301 <mask>Ёлка<s>🚀</s>",
+        "<s><unk><pad><mask>", "漢字\u00a0Ｆｏｏ " * 100, "unbroken" * 100,
+    ]
+    full = [tok.encode(text).ids for text in texts]
+    assert tok.encode_for_encoder([]) == ([], [])
+    for length in (-1, 0, 1, 2, 3, 4, 9, 128, None):
+        budget = max(0, (tok.max_length if length is None else length) - 2)
+        rows = [[tok.bos_id, *ids[:budget], tok.eos_id] for ids in full]
+        width = max(map(len, rows))
+        ids, masks = tok.encode_for_encoder(texts, max_length=length)
+        assert ids == [row + [tok.pad_id] * (width - len(row)) for row in rows]
+        assert masks == [[1] * len(row) + [0] * (width - len(row)) for row in rows]
+
+
+def test_encoder_segments_only_needed_words_per_batch(compact_tokenizer, monkeypatch) -> None:
+    tok = compact_tokenizer
+    word = "encyclopaedia"
+    size = len(tok.encode(word).ids)
+    assert size > 1
+    calls = []
+    viterbi = type(tok)._viterbi
+
+    def segment(self, piece):
+        calls.append(piece)
+        return viterbi(self, piece)
+
+    monkeypatch.setattr(type(tok), "_viterbi", segment)
+    texts = [word + " tail <mask> end", "ｅncyclopaedia suffix"]
+    for _ in range(2):
+        tok.encode_for_encoder(texts, max_length=2 + size)
+        assert calls == ["▁" + word]
+        calls.clear()
+    tok.encode_for_encoder(["<mask> extra"], max_length=3)
+    tok.encode_for_encoder(["extra"], max_length=2)
+    assert not calls
+    tok.encode_for_encoder(texts, max_length=3)
+    assert calls == ["▁" + word]
+    with pytest.raises(UnicodeEncodeError):
+        tok.encode_for_encoder(["<mask> \udfff"], max_length=3)
+
+
 def test_direct_bert_encoder_shares_compact_tokenizer_without_importing_transformers() -> None:
     model_dir = _local_model_dir()
     if model_dir is None:
