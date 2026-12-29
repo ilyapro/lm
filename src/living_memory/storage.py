@@ -11820,10 +11820,9 @@ class MemoryStore:
         with self.transaction(immediate=True):
             for name in to_drop:
                 self._conn.execute(f"DROP INDEX IF EXISTS {name}")
+            # Another opener may have installed the index before our write lock.
             for name, ddl in to_recreate:
-                if name in existing:
-                    self._conn.execute(f"DROP INDEX IF EXISTS {name}")
-                self._conn.execute(ddl)
+                self._ensure_index_sql(name, ddl)
 
     def _ensure_recall_history_events(self) -> None:
         """Create and populate normalized event headers in one writer transaction."""
