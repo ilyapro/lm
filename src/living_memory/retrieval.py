@@ -2439,7 +2439,10 @@ class MemoryRecallService:
                     if anchor_free_score > adjusted:
                         adjusted = anchor_free_score
                         effective_graph = candidate.graph_score
-            if adjusted <= 0.0:
+            # A schema found only by word overlap can have no ranking
+            # evidence (including a zero graph weight). Keep it available
+            # behind scored results, subject to the same gate.
+            if adjusted <= 0.0 and not (admissible and node.level == "schema" and candidate.trigger_score):
                 continue
             if demotions:
                 adjusted *= demotions.get(node.id, 1.0)
@@ -3099,11 +3102,16 @@ class MemoryRecallService:
                 if overlap < SCHEMA_TRIGGER_OVERLAP_THRESHOLD:
                     continue
                 scores[schema_id] = SCHEMA_TRIGGER_BASE_SCORE + 0.05 * overlap
-                # Word overlap discovers candidates. Full applicability
-                # requires the ordered title, including repeated steps.
-                coverage = len(matching) / len(query_tokens)
-                if matching == query_tokens and _trigger_title(trigger) != query_title:
-                    coverage = 0.0
+                # Word overlap discovers candidates. Only shared terms in
+                # order support applicability. For equal bags compare the
+                # whole title, including operands and direction words.
+                title = _trigger_title(trigger)
+                if trigger_tokens == query_tokens:
+                    aligned = title == query_title
+                else:
+                    aligned = ([word for word in title if word in matching]
+                               == [word for word in query_title if word in matching])
+                coverage = len(matching) / len(query_tokens) if aligned else 0.0
                 coverages[schema_id] = max(coverages.get(schema_id, 0.0), coverage)
         if not scores:
             return
