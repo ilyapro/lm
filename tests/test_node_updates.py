@@ -1,10 +1,12 @@
 """Node metadata preserves source storage and depends only on required indexes."""
 
+import json
 import sqlite3
 
 import pytest
 
 from living_memory import storage
+from living_memory.scope import resolve_scope
 from living_memory.storage import MemoryStore
 
 
@@ -42,6 +44,7 @@ def test_metadata_and_equal_inputs_preserve_source_bytes_without_encoding(node_s
     try:
         with monkeypatch.context() as guarded:
             guarded.setattr(storage, "_json_dumps", unexpected)
+            guarded.setattr(storage, "_context_json", unexpected)
             updated = store.update_node(node.id, stats={"usefulness_score": 0.4})
             assert store.update_node(node.id) == updated
         same = store.update_node(node.id, content=updated.content, context=updated.context,
@@ -231,3 +234,82 @@ def test_correction_preserves_unrelated_json_and_rolls_back_with_outer_write(nod
             assert stored_json() == before
             raise RuntimeError("abort")
     assert store.get_node(node.id) == original
+
+
+def test_unicode_context_keeps_ordinary_candidates_lightweight(monkeypatch):
+    with MemoryStore(":memory:") as store:
+        key = 'ключ.["🌍"]'
+        plain = store.append_trace("plain", {"task": "заметка", key: "путь\\файл"})
+        marked = store.append_trace("marked", {"is_rejected_alternative": ["да"]})
+        legacy = store.append_trace("legacy")
+        with store.transaction():
+            store.connection.execute(
+                "UPDATE nodes SET context = ? WHERE id = ?",
+                (r'{"is_rejected_alternativ\u0065":false,"is_rejected_alternative":"да"}', legacy.id),
+            )
+        raw = store.connection.execute("SELECT context FROM nodes WHERE id = ?", (plain.id,)).fetchone()[0]
+        assert raw == json.dumps(plain.context, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        assert store.get_node_knowledge([plain.id], context_key=key)[plain.id]["context"] == {
+            key: plain.context[key],
+        }
+        assert [node.id for node, _ in store.search_content("заметка")] == [plain.id]
+        decoded = []
+        loads = storage._json_loads
+
+        def observe(value, default):
+            decoded.append(value)
+            return loads(value, default)
+
+        monkeypatch.setattr(storage, "_json_loads", observe)
+        ids = [legacy.id, marked.id, plain.id]
+        candidates = store.get_recall_candidates(ids, resolve_scope(scope=plain.scope))
+        assert list(candidates) == sorted(ids)
+        assert raw not in decoded
+        assert candidates[plain.id].is_rejected_alternative is False
+        assert candidates[marked.id].is_rejected_alternative is True
+        assert candidates[legacy.id].is_rejected_alternative is True
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_equal_context_preserves_stored_json_and_schema_revision(node_store, legacy):
+    store, node = node_store
+    context = {**node.context, "ключ": ["мир", 1], "trigger": "поиск"}
+    raw = json.dumps(context, ensure_ascii=legacy, sort_keys=True, separators=(",", ":"))
+    if not legacy:
+        raw = raw.replace("мир", r"м\u0438р")
+    with store.transaction():
+        store.connection.execute("UPDATE nodes SET context = ? WHERE id = ?", (raw, node.id))
+
+    def stored():
+        return tuple(store.connection.execute(
+            "SELECT context, value FROM nodes, metadata WHERE key = 'schema_node_meta_revision'",
+        ).fetchone())
+
+    before = stored()
+    store.update_node(node.id, context=context)
+    assert stored() == before
+    updated = store.update_node(node.id, context={**context, "ключ": ["мир", True]})
+    assert updated.context["ключ"][1] is True
+    assert '"ключ":["мир",true]' in stored()[0]
+    assert stored()[1] != before[1]
+
+
+def test_context_escapes_surrogates_controls_and_literal_backslashes(node_store):
+    store, node = node_store
+    fields = {"ключ\udfff": ["\ud800", "\0", r"\u0000", '🌍"\\']}
+    with store.transaction():
+        store.connection.execute("UPDATE nodes SET context = ?", (json.dumps(fields),))
+    store.update_usefulness(store.get_node_feedback_stats(node.id), 0.1)
+    raw = store.connection.execute("SELECT context FROM nodes").fetchone()[0]
+    assert r'"ключ\udfff":["\ud800","\u0000","\\u0000","🌍\"\\"]' in raw
+    assert store.get_node(node.id).context == {**fields, "scope": node.scope, "timestamp": node.timestamp}
+    with pytest.raises(TypeError):
+        store.update_node(node.id, context={"bad": object()})
+    assert store.connection.execute("SELECT context FROM nodes").fetchone()[0] == raw
+
+
+def test_composite_trigger_preserves_sqlite_text(node_store):
+    store, node = node_store
+    trigger = [{"ключ": "значение"}]
+    store.update_node(node.id, context={"trigger": trigger})
+    assert store.schema_triggers(node.scope) == [(node.id, json.dumps(trigger, separators=(",", ":")))]
