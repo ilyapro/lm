@@ -661,16 +661,24 @@ def test_repeated_initialize_does_not_rewrite_existing_fingerprints(
         trace = store.append_trace(
             "stable content fixture", {"scope": "project:demo"}
         )
-        original_fp = store.connection.execute(
-            "SELECT content_fingerprint FROM nodes WHERE id = ?", (trace.id,)
-        ).fetchone()["content_fingerprint"]
+        store.connection.execute(
+            """CREATE TRIGGER reject_rewrite BEFORE UPDATE OF content_fingerprint ON nodes
+               BEGIN SELECT RAISE(ABORT, 'unexpected rewrite'); END"""
+        )
 
-    # Reopening triggers _initialize_schema again; backfill must be a no-op.
     with MemoryStore(db) as store:
         row = store.connection.execute(
             "SELECT content_fingerprint FROM nodes WHERE id = ?", (trace.id,)
         ).fetchone()
-        assert row["content_fingerprint"] == original_fp
+        assert row["content_fingerprint"] == _content_fingerprint(trace.content)
+
+        statements = []
+        store.connection.set_trace_callback(statements.append)
+        store._backfill_missing_content_fingerprints()
+        store.connection.set_trace_callback(None)
+        query, = statements
+        plan = store.connection.execute("EXPLAIN QUERY PLAN " + query)
+        assert any("idx_nodes_missing_fingerprint" in step["detail"] for step in plan)
 
 
 def _record_event_at(
