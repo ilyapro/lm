@@ -9,6 +9,7 @@ import pytest
 import living_memory.retrieval as retrieval
 import living_memory.storage as storage
 from fixture_vectors import fixture_vector
+from living_memory.health_audit import ReadOnlyAuditStore
 from living_memory.retrieval import MemoryRecallService
 from living_memory.scope import resolve_scope
 from living_memory.storage import MemoryStore
@@ -54,6 +55,84 @@ class RecordingService(MemoryRecallService):
             for key, value in candidates.items()
         }
         return super().rank_candidates(candidates, *args, **kwargs)
+
+
+@pytest.mark.parametrize("readonly", [False, True])
+def test_search_graph_and_recall_share_connection_with_chunk_stream(tmp_path, monkeypatch, readonly):
+    path = tmp_path / "graph.sqlite3"
+    monkeypatch.setattr(storage, "_ACTIVE_NODE_META_MIN_NODES", 0)
+    ids = ["root", "leaf", "other", "shared", "gone"]
+    with MemoryStore(path) as writer, writer.transaction():
+        for name, scope in zip(ids, ("project:graph", "project:graph", "project:other", "global", "global")):
+            node(writer, name, content=f"needle {name}", scope=scope)
+        for name in ids[1:]:
+            writer.create_connection("root", name, "related")
+        writer.soft_delete_node("gone", "inactive")
+
+    def read(store):
+        service = MemoryRecallService(store, embedder=Encoder())
+        results = [recall(service)]
+        for scope in ("project:graph", "project:other", None):
+            plan = resolve_scope(scope=scope)
+            results.append(store.search_content_ids("needle", scope=scope))
+            results.append(store.recall_content_ids_by_limit("needle", plan, (1, 5)))
+            for frontier in (ids, ids + [f"missing{i}" for i in range(400)]):
+                results.append(store._list_recall_graph_edges(frontier, limit=1, plan=plan))
+        return results
+
+    with ReadOnlyAuditStore.open_path(path) as oracle:
+        monkeypatch.setattr(oracle, "_get_active_node_meta", lambda **kw: None)
+        expected = read(oracle)
+        with oracle.iter_node_chunk_vectors(ids) as rows:
+            vectors = list(rows)
+    with (ReadOnlyAuditStore.open_path(path) if readonly else MemoryStore(path)) as reader:
+        assert read(reader) == expected
+        changes = reader.connection.total_changes
+        with reader.iter_node_chunk_vectors(ids) as rows:
+            assert next(rows) == vectors[0]
+            with ReadOnlyAuditStore.from_store(reader) as borrowed:
+                assert read(borrowed) == expected
+            assert read(reader) == expected
+            assert list(rows) == vectors[1:]
+        assert reader.connection.total_changes == changes
+
+
+def test_nested_sql_filters_restore_outer_plan_and_clear_after_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "_ACTIVE_NODE_META_MIN_NODES", 0)
+    scope = "project:graph"
+    other = "project:other"
+    with MemoryStore(tmp_path / "nested.sqlite3") as store:
+        node(store, "root", scope="global", content="needle root")
+        for name, project in (("visible", scope), ("hidden", other)):
+            node(store, name, scope=project, content=f"needle {name}")
+            store.create_connection("root", name, "related")
+        plan = resolve_scope(scope=scope)
+        expected = store.list_recall_connections(["root"], limit=1, plan=plan)
+        assert [edge.target_id for edge in expected["root"]] == ["visible"]
+        calls = []
+
+        def nested(sql):
+            if "_lm_node_ok" in sql and not calls:
+                calls.append(store.search_content_ids("needle", scope=other))
+                calls.append(store.list_recall_connections(["root"], limit=1, plan=resolve_scope(scope=other)))
+
+        store.connection.set_trace_callback(nested)
+        try:
+            assert store.list_recall_connections(["root"], limit=1, plan=plan) == expected
+        finally:
+            store.connection.set_trace_callback(None)
+        assert [key for key, _ in calls[0]] == ["hidden"]
+        assert [edge.target_id for edge in calls[1]["root"]] == ["hidden"]
+
+        def fail(*args):
+            raise ValueError("decode failure")
+
+        monkeypatch.setattr(store, "_decode_recall_connection", fail)
+        with pytest.raises(ValueError, match="decode failure"):
+            store.list_recall_connections(["root"], limit=1, plan=plan)
+        assert tuple(store.connection.execute(
+            "SELECT _lm_node_ok('visible'), _lm_fts_ok(rowid) FROM nodes WHERE id='hidden'"
+        ).fetchone()) == (0, 0)
 
 
 @pytest.mark.parametrize("size", [12, 430])
