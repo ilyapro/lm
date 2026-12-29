@@ -203,12 +203,14 @@ def test_mixed_marks_read_only_the_winning_event_per_pass(runtime, monkeypatch, 
     asyncio.run(scenario())
 
 
-@pytest.fixture
-def receipts(runtime):
+READER = {"session_id": "session", "scope": SCOPE, "agent": "agent", "task": "task"}
+
+
+def issue(runtime, query, texts):
     _, store, clock = runtime
-    nodes = [store.append_trace(text, {"scope": SCOPE}) for text in ("first", "second")]
+    nodes = [store.append_trace(text, {"scope": SCOPE}) for text in texts]
     event = store.record_recall_event(
-        query="  shared query  ", scope=SCOPE, ambient_context={"transport_session_id": "reader"},
+        query=query, scope=SCOPE, ambient_context={**READER, "transport_session_id": "reader"},
         recall_map={"clusters": [{"medoid": {"node_id": node.id}} for node in nodes]},
     )
     ids = [node.id for node in nodes]
@@ -218,6 +220,128 @@ def receipts(runtime):
         [{"id": n.id, "scope": SCOPE, "content": n.content} for n in nodes], "reader", clock[0],
     )
     return event, dict.fromkeys(ids, lookup), list(refs.values())
+
+
+@pytest.fixture
+def receipts(runtime):
+    return issue(runtime, "  shared query  ", ["first", "second"])
+
+
+def check_selection(runtime, monkeypatch, used, irrelevant, expected, prefix, transport="reader"):
+    """Check both readers and the audit against facts from the issuing calls."""
+    _, store, clock = runtime
+    options = dict(used=used, irrelevant=irrelevant, transport_session_id=transport, context=READER)
+    visited = []
+
+    def observe(cursor, values):
+        row = sqlite3.Row(cursor, values)
+        if "event_rowid" in row.keys():
+            visited.append(row["id"])
+        return row
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store.connection, "row_factory", observe)
+        queries = feedback._feedback_queries(
+            store, **options, occurred_at=clock[0], lookup_ids=None, trace_content=None, trace_context=None,
+        )
+        assert visited == prefix
+        visited.clear()
+        marks = feedback.resolve_explicit_marks(store, **options)
+        assert visited == prefix
+
+    texts = {}
+    for i, (mark, (node, event, rank, reason)) in enumerate(zip(marks, expected, strict=True)):
+        assert (mark.node_id, mark.accepted, mark.reject_reason, mark.rank) == (node, bool(event), reason, rank)
+        assert mark.result == (event.results[rank] if rank is not None else {})
+        if event:
+            assert (mark.event.id, mark.event.scope, mark.event.query) == (event.id, event.scope, event.query)
+            texts.setdefault(event.id, event.query if i < len(used) else event.query.strip())
+        else:
+            assert mark.event is None
+    assert list(queries.values()) == list(texts.values())
+    applied = feedback.apply_explicit_marks(
+        store, **options, via_tool="memory_recall", source_id="carrier", resolved=marks,
+        preparation={key: [1., 0.] for key in queries},
+    )
+    assert len(applied.mark_ids) == len(expected)
+    audit = store.connection.execute(
+        "SELECT node_id, recall_event_id, rank, reject_reason FROM recall_feedback_marks ORDER BY id"
+    )
+    assert [tuple(row) for row in audit] == [
+        (node, event.id if event else "", rank, reason) for node, event, rank, reason in expected
+    ]
+
+
+@pytest.mark.parametrize("ranked_first", [False, True])
+def test_one_scan_until_both_kinds_of_delivery_are_settled(runtime, monkeypatch, ranked_first):
+    _, store, _ = runtime
+    store.record_recall_event(query="unused", scope=SCOPE, ambient_context={"transport_session_id": "reader"})
+    node = store.append_trace("ranked", READER)
+
+    def ranked():
+        return store.record_recall_event(
+            query="ranked", scope=SCOPE, ambient_context={**READER, "transport_session_id": "previous"},
+            results=[{"node_id": "other"}, {"node_id": node.id, "graph_score": .4}],
+        )
+
+    if ranked_first:
+        item = ranked()
+    shared, (a, b), (first, second) = issue(runtime, "  shared  ", ["first", "second"])
+    if not ranked_first:
+        item = ranked()
+    newest, (c,), (third,) = issue(runtime, "newest", ["third"])
+    prefix = [item.id, shared.id] if ranked_first else [shared.id, item.id]
+    check_selection(runtime, monkeypatch, [second, node.id, third, third], [first], [
+        (b, shared, None, None), (node.id, item, 1, None), (c, newest, None, None),
+        (c, None, None, "duplicate"), (a, shared, None, None),
+    ], [newest.id, *reversed(prefix)])
+
+
+@pytest.mark.parametrize("case", ["missing", "content", "scope", "lookup", "event", "conflict"])
+def test_unusable_references_do_not_extend_the_scan(runtime, receipts, monkeypatch, case):
+    _, store, _ = runtime
+    old, (a, b), (first, second) = receipts
+    new, (c,), (third,) = issue(runtime, "new", ["third"])
+    db = store.connection
+    if case == "missing":
+        first = f"map-read:missing:{a}"
+    elif case == "content":
+        store.update_node(a, content="replaced")
+    elif case == "scope":
+        db.execute("UPDATE recall_map_reads SET scope = 'project:other' WHERE node_id = ?", (a,))
+    elif case == "lookup":
+        db.execute("UPDATE recall_lookup_events SET occurred_at = '2020-01-01' WHERE node_id = ?", (a,))
+    elif case == "event":
+        db.execute("UPDATE recall_events SET created_at = '2020-01-01' WHERE id = ?", (old.id,))
+    conflict = case == "conflict"
+    reason = "conflict" if conflict else "not_delivered"
+    expected = [(a, None, None, reason), (c, new, None, None)]
+    if conflict:
+        expected.append((a, None, None, reason))
+    check_selection(runtime, monkeypatch, [first, third], [a] if conflict else [], expected,
+                    [new.id, old.id] if case == "event" else [new.id])
+
+
+@pytest.mark.parametrize("newer", [199, 200])
+def test_map_window_counts_unique_caller_events_before_time(runtime, receipts, monkeypatch, newer):
+    _, store, clock = runtime
+    event, (a, b), refs = receipts
+    # Same-second ties, overlapping transports, closed and future events count.
+    with store.transaction():
+        store.connection.executemany(
+            """INSERT INTO recall_events(id, query, created_at, transport_session_id, session_id, feedback_applied)
+               VALUES (?, 'other', ?, 'next', 'session', 1)""",
+            ((str(i), clock[0] if i < 198 else "2027-01-01") for i in range(newer)),
+        )
+    store.record_recall_event(query="foreign", scope=SCOPE,
+                              ambient_context={**READER, "transport_session_id": "other", "agent": "other"})
+    prefix = [str(i) for i in reversed(range(newer))]
+    if newer == 199:
+        prefix.append(event.id)
+        expected = [(node, event, None, None) for node in (a, b)]
+    else:
+        expected = [(node, None, None, "not_delivered") for node in (a, b)]
+    check_selection(runtime, monkeypatch, refs, [], expected, prefix, transport="next")
 
 
 def test_resolution_keeps_one_snapshot_and_writer_rechecks(runtime, receipts, monkeypatch):
