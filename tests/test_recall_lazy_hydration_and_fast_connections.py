@@ -373,7 +373,7 @@ def test_late_map_and_full_tail_only_read_matching_sources(tmp_path, monkeypatch
         ids = ["first", "move", "text", "decay", "delete", "global", "keep"]
         nodes = {
             key: _seed_node(
-                store, key, content=f"harbor alpha diagnostic {key}", confidence=0.95 - i * 0.1,
+                store, key, level="concept", content=f"harbor alpha diagnostic {key}", confidence=0.95 - i * 0.1,
                 scope="global" if key == "global" else SCOPE,
                 context={"procedure_id": key, "extra": "x" * 8192},
             )
@@ -424,7 +424,7 @@ def test_late_map_and_full_tail_only_read_matching_sources(tmp_path, monkeypatch
 def test_direct_selector_cannot_promote_a_replaced_body(tmp_path):
     with MemoryStore(tmp_path / "promotion.db") as store:
         for i in range(4):
-            _seed_node(store, str(i), content=f"harbor alpha {i}", confidence=0.9 - i * 0.1)
+            _seed_node(store, str(i), level="concept", content=f"harbor alpha {i}", confidence=0.9 - i * 0.1)
 
         def promote(limited, residual, limit, relevance):
             assert not store.connection.in_transaction
