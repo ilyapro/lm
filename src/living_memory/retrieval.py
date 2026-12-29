@@ -21,7 +21,7 @@ import re
 from bisect import bisect_left, bisect_right
 from collections import ChainMap, Counter, OrderedDict, defaultdict
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import cache
 from heapq import heappush, heapreplace, nlargest, nsmallest
@@ -345,6 +345,8 @@ class _ResidualList(list["RecallResult"]):
     """Ranked tail that defers full Node hydration until full elements are read.
 
     ``bool()`` and ``len()`` inspect the underlying list without SQL.
+    Delayed reads omit candidates that left the plan or changed source
+    since ranking. Each projection checks and reads in one short snapshot.
     :meth:`for_recall_map` fetches only the structural, path, and
     journal-classification metadata that
     :class:`living_memory.recall_map.RecallMapBuilder` consumes, leaving
@@ -1702,20 +1704,23 @@ class MemoryRecallService:
             repair_pending=repair_pending,
         )
 
-        callbacks = select_results is not None or resolve_passages is not None or project_results is not None
-        with self.store.read_snapshot() if repeatable_selection or not callbacks else nullcontext():
-            with self.store.read_snapshot():
-                plan, candidates, limited, residual = self._rank_recall(
-                    prepared, scope=scope, ambient_context=ambient_context, depth=depth, max_results=max_results,
-                )
-                if select_results is not None and hydrate_selector_prefix:
-                    prefix_len = min(len(residual), max_results)
-                    hydrated = self._hydrate_results([*limited, *residual[:prefix_len]], plan)
-                    limited = hydrated[:len(limited)]
-                    residual = hydrated[len(limited):] + residual[prefix_len:]
-                elif project_results is None:
-                    limited = self._hydrate_results(limited, plan)
+        with ExitStack() as reads:
+            reads.enter_context(self.store.read_snapshot())
+            plan, candidates, limited, residual = self._rank_recall(
+                prepared, scope=scope, ambient_context=ambient_context, depth=depth, max_results=max_results,
+            )
+            if select_results is not None and hydrate_selector_prefix:
+                prefix_len = min(len(residual), max_results)
+                hydrated = self._hydrate_results([*limited, *residual[:prefix_len]], plan)
+                limited = hydrated[:len(limited)]
+                residual = hydrated[len(limited):] + residual[prefix_len:]
+            elif project_results is None:
+                limited = self._hydrate_results(limited, plan)
 
+            if not repeatable_selection and any(
+                callback is not None for callback in (select_results, resolve_passages, project_results)
+            ):
+                reads.close()
             if select_results is not None:
                 assert self.last_query_relevance is not None
                 limited, residual = select_results(limited, residual, max_results, self.last_query_relevance)
@@ -2512,11 +2517,11 @@ class MemoryRecallService:
         return shared_nodes
 
     def _hydrate_nodes(
-        self, nodes: Sequence[Any], plan: ScopePlan,
+        self, nodes: Iterable[RecallCandidateNode], plan: ScopePlan,
     ) -> dict[str, Node]:
         """Materialize full ``Node`` bodies for lightweight candidate nodes in one batch."""
         return self.store.get_recall_nodes(
-            dict.fromkeys(node.id for node in nodes), plan, include_embedding=self.include_candidate_embeddings,
+            (node.id for node in nodes), plan, include_embedding=self.include_candidate_embeddings,
         )
 
     def _current_sources(
@@ -2551,18 +2556,14 @@ class MemoryRecallService:
         with self.store.read_snapshot() if delayed else nullcontext():
             if delayed:
                 results = self._current_sources(results, plan, deferred_only=True)
-            targets = [
-                r.node for r in results
+            targets = {
+                r.node_id: r.node for r in results
                 if isinstance(r.node, RecallCandidateNode) and (predicate is None or predicate(r))
-            ]
+            }
             if not targets:
                 return results
-            hydrated = self._hydrate_nodes(targets, plan)
-            return [
-                r._with_node(hydrated[r.node_id])
-                if isinstance(r.node, RecallCandidateNode) and (predicate is None or predicate(r))
-                else r for r in results
-            ]
+            hydrated = self._hydrate_nodes(targets.values(), plan)
+            return [r._with_node(hydrated[r.node_id]) if r.node_id in targets else r for r in results]
 
     def _prepare_residual_for_map(self, results: list[RecallResult]) -> list[RecallResult]:
         """Populate only the structural, path, and journal-classification keys needed by RecallMapBuilder."""
