@@ -33,7 +33,6 @@ from typing import Any, Callable
 from living_memory import embeddings as _embeddings
 from living_memory import storage as _storage
 from living_memory.consolidation import memory_connect
-from living_memory.edge_derivation import CONTENT_REFERENCE_KIND, DERIVED_FROM_KIND
 from living_memory.embeddings import (
     _CYRILLIC_STEM_SYNONYMS,
     _DEFAULT_CANONICAL_TOKEN,
@@ -59,7 +58,6 @@ from living_memory.feedback import (
 from living_memory.hubs import hub_demotions
 from living_memory.irrelevance import has_active_irrelevance, query_demotions, query_irrelevance_factor
 from living_memory.models import (
-    REJECTED_ALTERNATIVE_KIND,
     Connection,
     ConnectionType,
     Node,
@@ -80,6 +78,7 @@ from living_memory.relations import (
     EDGE_KIND_CONTENT_REFERENCE,
     EDGE_KIND_DERIVED_FROM,
     EDGE_KIND_REJECTED_ALTERNATIVE,
+    edge_kind_code,
     has_file_evidence,
     is_semantic_relation,
     needs_source_projection,
@@ -3330,15 +3329,15 @@ class MemoryRecallService:
                     fetched[node_id] = node_fetched
                     if use_fast_graph_reader:
                         for edge in edges:
-                            src, tgt, ctype, weight, _, _, file_ev, forced, cap = edge
+                            src, tgt, ctype, weight, _, kind_code, file_ev, forced, cap = edge
                             if not source_only and needs_source_projection_from_summary(
                                 ctype, weight, forced, cap,
                             ):
                                 node_needs_projection = True
                                 if ctype == "related" and file_ev:
                                     node_has_file_evidence = True
-                            traversal = _traversal_from_graph_edge(
-                                edge, node_id, causal_mode=causal_mode, decision_mode=decision_mode,
+                            traversal = _edge_traversal(
+                                src, tgt, ctype, weight, kind_code, node_id, causal_mode, decision_mode,
                             )
                             if traversal is not None:
                                 node_fetched.append(traversal)
@@ -4109,56 +4108,10 @@ def _traversal(
 ) -> tuple[str, float] | None:
     if not is_semantic_relation(connection.type, connection.metadata):
         return None
-    rejected_alternative = _is_rejected_alternative_connection(connection)
-    if decision_mode:
-        if not rejected_alternative:
-            return None
-    elif rejected_alternative:
-        return None
-
-    if causal_mode and connection.type not in {"caused", "requires"}:
-        return None
-
-    if connection.source_id == current_id:
-        neighbor = connection.target_id
-        forward = True
-    elif connection.target_id == current_id:
-        neighbor = connection.source_id
-        forward = False
-    else:
-        return None
-
-    base = max(0.0, connection.weight)
-    if rejected_alternative:
-        factor = 1.0
-    elif connection.type == "related" and connection.metadata.get("kind") == DERIVED_FROM_KIND:
-        # Schema→source-trace provenance: an instance strongly surfaces the
-        # distilled schema (backward), drilling schema→exemplar is weaker.
-        factor = 0.5 if forward else 0.95
-    elif connection.type == "related" and connection.metadata.get("kind") == CONTENT_REFERENCE_KIND:
-        # Explicit citation: a matched referee prefers the newer trace that
-        # built on it; the referee is context for the referrer.
-        factor = 0.75 if forward else 0.9
-    elif connection.type == "related":
-        factor = 0.65
-    elif connection.type == "contradicts":
-        factor = 0.35
-    elif connection.type == "caused":
-        if causal_mode:
-            factor = 0.25 if forward else 1.0
-        else:
-            factor = 0.75 if forward else 0.85
-    elif connection.type == "requires":
-        factor = 0.85 if forward else 0.45
-    elif connection.type == "supersedes":
-        factor = 0.35 if forward else 1.15
-    else:
-        factor = 0.0
-
-    score = base * factor
-    if score <= 0.0:
-        return None
-    return neighbor, score
+    return _edge_traversal(
+        connection.source_id, connection.target_id, connection.type, connection.weight,
+        edge_kind_code(connection.metadata.get("kind")), current_id, causal_mode, decision_mode,
+    )
 
 
 _DEFAULT_TRAVERSAL = _traversal
@@ -4175,8 +4128,24 @@ def _traversal_from_graph_edge(
     decision_mode: bool = False,
     weight_override: float | None = None,
 ) -> tuple[str, float] | None:
-    """Fast equivalent of ``_traversal`` for SQL-validated lightweight graph edges."""
+    """Traverse a SQL-validated edge with its stored or projected weight."""
     src, tgt, ctype, weight, _ca, kind_code, _fe, _fpf, _sc = edge
+    return _edge_traversal(
+        src, tgt, ctype, weight if weight_override is None else weight_override,
+        kind_code, current_id, causal_mode, decision_mode,
+    )
+
+
+def _edge_traversal(
+    src: str,
+    tgt: str,
+    ctype: str,
+    weight: float,
+    kind_code: int,
+    current_id: str,
+    causal_mode: bool,
+    decision_mode: bool,
+) -> tuple[str, float] | None:
     rejected_alternative = (
         ctype == "contradicts" and kind_code == EDGE_KIND_REJECTED_ALTERNATIVE
     )
@@ -4198,13 +4167,15 @@ def _traversal_from_graph_edge(
     else:
         return None
 
-    base = max(0.0, weight if weight_override is None else weight_override)
+    base = max(0.0, weight)
     if rejected_alternative:
         factor = 1.0
     elif ctype == "related":
         if kind_code == EDGE_KIND_DERIVED_FROM:
+            # An exemplar points more strongly back to its schema.
             factor = 0.5 if forward else 0.95
         elif kind_code == EDGE_KIND_CONTENT_REFERENCE:
+            # A cited trace favors the newer trace that built on it.
             factor = 0.75 if forward else 0.9
         else:
             factor = 0.65
@@ -4417,13 +4388,6 @@ def _cross_scope_admissible(
     return (
         best_narrow_vector > 0.0
         and candidate.vector_score >= CROSS_SCOPE_RELATIVE_VECTOR * best_narrow_vector
-    )
-
-
-def _is_rejected_alternative_connection(connection: Connection) -> bool:
-    return (
-        connection.type == "contradicts"
-        and connection.metadata.get("kind") == REJECTED_ALTERNATIVE_KIND
     )
 
 

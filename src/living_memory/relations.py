@@ -52,6 +52,16 @@ def _cache_meta_summary(raw_metadata: str, summary: ConnectionMetaSummary) -> Co
     return summary
 
 
+def edge_kind_code(kind: Any) -> int:
+    if kind == "derived_from":
+        return EDGE_KIND_DERIVED_FROM
+    if kind == "content_reference":
+        return EDGE_KIND_CONTENT_REFERENCE
+    if kind == "rejected_alternative":
+        return EDGE_KIND_REJECTED_ALTERNATIVE
+    return EDGE_KIND_OTHER
+
+
 def summarize_connection_metadata(raw_metadata: Any) -> ConnectionMetaSummary:
     """Extract the compact traversal/projection flags needed by recall graph walks.
 
@@ -105,14 +115,7 @@ def summarize_connection_metadata(raw_metadata: Any) -> ConnectionMetaSummary:
     basis = parsed.get("basis")
     kind = parsed.get("kind")
     rule = parsed.get("rule")
-    if kind == "derived_from":
-        kind_code = EDGE_KIND_DERIVED_FROM
-    elif kind == "content_reference":
-        kind_code = EDGE_KIND_CONTENT_REFERENCE
-    elif kind == "rejected_alternative":
-        kind_code = EDGE_KIND_REJECTED_ALTERNATIVE
-    else:
-        kind_code = EDGE_KIND_OTHER
+    kind_code = edge_kind_code(kind)
 
     files = parsed.get("files")
     files_is_list = isinstance(files, list)
