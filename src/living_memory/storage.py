@@ -5100,9 +5100,7 @@ class MemoryStore:
                         )
                         u_list.append(connection)
 
-            lo_rowids: dict[str, list[int]] | None = (
-                {u: [] for u in admitted_lo} if (edge_lru is not None and lightweight) else None
-            )
+            lo_rowids: dict[str, list[int]] = {u: [] for u in admitted_lo} if edge_lru is not None else {}
 
             def _run_lo_sql(lo_nodes: list[str], target_nodes: set[str]) -> None:
                 sql_lo = _recall_type_index_sql(
@@ -5136,11 +5134,11 @@ class MemoryStore:
                         )
                     if take_src:
                         src_list.append(edge_item)
-                        if lo_rowids is not None:
+                        if lo_rowids:
                             lo_rowids[src].append(int(rid))
                     if take_tgt:
                         tgt_list.append(edge_item)
-                        if lo_rowids is not None:
+                        if lo_rowids:
                             lo_rowids[tgt].append(int(rid))
 
             if admitted_lo:
@@ -5175,11 +5173,12 @@ class MemoryStore:
                         full_lo_set = set(full_lo)
                         for v in recheck_targets:
                             result[v] = []
-                            if lo_rowids is not None:
+                            if lo_rowids:
                                 lo_rowids[v] = []
                         _run_lo_sql(full_lo, recheck_targets)
-                        for v in recheck_targets.intersection(lo_tied_map):
-                            lo_tied_map[v] = _tied_incoming_frontier(v, result[v], full_lo_set)
+                        for v in recheck_targets:
+                            if len(result[v]) < limit:
+                                lo_tied_map[v] = _tied_incoming_frontier(v, result[v], full_lo_set)
                 for u in admitted_lo:
                     u_list = result[u]
                     if len(u_list) < limit:
@@ -5190,7 +5189,7 @@ class MemoryStore:
                                 tuple(u_list),
                                 u_tied,
                                 True,
-                                tuple(lo_rowids[u]) if (u_tied and lo_rowids is not None) else None,
+                                tuple(lo_rowids[u]) if u_tied else None,
                             ),
                         )
         finally:
