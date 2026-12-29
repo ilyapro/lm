@@ -1215,12 +1215,12 @@ _TASK_PATTERN_BACKFILL_PREDICATE = f"""
 
 # One binding for a whole logical frontier and its scope or relation filter,
 # shared across both endpoint scans. Earlier batches win cross-batch edges.
-_GRAPH_REQUEST = "WITH requested(id) AS (SELECT value FROM json_each(?1, '$[0]'))"
-_GRAPH_FILTER = "SELECT value FROM json_each(?1, '$[1]')"
+_GRAPH_REQUEST = "WITH requested(id) AS (SELECT value FROM json_each(:frontier, '$[0]'))"
+_GRAPH_FILTER = "SELECT value FROM json_each(:frontier, '$[1]')"
 
 
-def _graph_params(ids: Sequence[str], filters: tuple[str, ...] = ()) -> tuple[str]:
-    return (_json_dumps((ids, filters)),)
+def _graph_params(ids: Sequence[str], filters: tuple[str, ...] = ()) -> dict[str, str]:
+    return {"frontier": _json_dumps((ids, filters))}
 
 
 def _recall_type_index_sql(
@@ -1231,13 +1231,13 @@ def _recall_type_index_sql(
         {_GRAPH_REQUEST},
         source_rows AS (
             SELECT {columns} FROM connections INDEXED BY idx_connections_source_type
-            WHERE source_id IN (SELECT id FROM requested)
+            WHERE source_id IN requested
             {filters}{adm_src}
         ),
         target_rows AS (
             SELECT {columns} FROM connections INDEXED BY idx_connections_target_type
-            WHERE target_id IN (SELECT id FROM requested)
-            AND source_id NOT IN (SELECT id FROM requested)
+            WHERE target_id IN requested
+            AND source_id NOT IN requested
             {filters}{adm_tgt}
         )
         SELECT * FROM source_rows UNION ALL SELECT * FROM target_rows
@@ -4972,7 +4972,7 @@ class MemoryStore:
                 admitted = {
                     row[0] for row in cursor.execute(
                         f"{_GRAPH_REQUEST} SELECT id FROM nodes WHERE id IN requested AND {predicate}",
-                        params,
+                        params if len(is_hub) == len(misses) else _graph_params(list(is_hub), scopes),
                     )
                 }
             admitted_lo = lo
