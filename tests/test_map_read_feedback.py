@@ -7,7 +7,7 @@ from fastmcp import Client
 from fastmcp.exceptions import ToolError
 import pytest
 
-from living_memory import storage as storage_module
+from living_memory import feedback, storage as storage_module
 from living_memory.irrelevance import list_query_irrelevance
 from living_memory.server import create_mcp_server
 from living_memory.storage import RecallWork
@@ -138,6 +138,124 @@ def test_mixed_lookup_selects_work_per_request_and_returned_medoid(runtime):
             assert lookups("B") == sorted(ids)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("corrupt", [None, "foreign", "required"])
+def test_mixed_marks_read_only_the_winning_event_per_pass(runtime, monkeypatch, corrupt):
+    mcp, store, _ = runtime
+
+    async def read(client, query):
+        shown = await recall(client, query)
+        target = member(shown)
+        event = shown["recall_event_id"]
+        lookup = await call(client, "memory_lookup", node_id=target, map_event_id=event)
+        entry, = lookup["results"]
+        assert entry["content"] == store.get_node(target).content
+        return event, shown["results"][0]["id"], target, entry["feedback_ref"]
+
+    async def scenario():
+        async with Client(mcp) as client, Client(mcp) as other:
+            event, ranked, medoid, ref = await read(client, "cobalt")
+            foreign, _, rejected, wrong = await read(other, "amber")
+            if corrupt:
+                with store.transaction():
+                    store.connection.execute(
+                        "UPDATE recall_events SET query = CAST(X'FF' AS TEXT) WHERE id = ?",
+                        (event if corrupt == "required" else foreign,),
+                    )
+            texts = []
+
+            def observe(cursor, values):
+                row = sqlite3.Row(cursor, values)
+                if "query" in row.keys() and "fingerprint" not in row.keys():
+                    texts.append(row["query"])
+                return row
+
+            with monkeypatch.context() as patch:
+                patch.setattr(store.connection, "row_factory", observe)
+                result = await recall(client, "amber", used=[ranked, ref], irrelevant=[wrong])
+            assert result["results"]
+            audit = [tuple(row) for row in store.connection.execute(
+                "SELECT node_id, recall_event_id, rank, reject_reason FROM recall_feedback_marks ORDER BY id"
+            )]
+            if corrupt == "required":
+                assert result["feedback_marks"]["by_reason"] == {"unconfirmed": 3}
+                assert audit == [(target, "", None, "unconfirmed") for target in (ranked, medoid, rejected)]
+                assert not store.credited_node_ids(event)
+                assert not store.count_query_anchors()
+                return
+
+            # Missing anchor, guarded revalidation, current header. The writer needs no query.
+            assert texts == ["cobalt"] * 3
+            assert result["feedback_marks"] == {
+                "accepted": 2, "dropped": 1, "by_reason": {"not_delivered": 1},
+            }
+            assert audit == [(ranked, event, 0, None), (medoid, event, None, None),
+                             (rejected, "", None, "not_delivered")]
+            assert store.credited_node_ids(event) == {ranked, medoid}
+            assert store.get_node(ranked).usefulness_score > 0
+            assert store.get_node(medoid).usefulness_score == 0
+            anchor, = store.list_query_anchors(scope=SCOPE)
+            assert anchor.query == "cobalt"
+            assert {edge.target_id for edge in store.list_query_anchor_edges(anchor_id=anchor.id)} == {ranked, medoid}
+            assert not list_query_irrelevance(store)
+
+    asyncio.run(scenario())
+
+
+def test_map_query_follows_both_times_and_is_shared_across_receipts(runtime, monkeypatch):
+    _, store, clock = runtime
+    nodes = [store.append_trace(text, {"scope": SCOPE}) for text in ("first", "second")]
+    event = store.record_recall_event(
+        query="  shared query  ", scope=SCOPE, ambient_context={"transport_session_id": "reader"},
+        recall_map={"clusters": [{"medoid": {"node_id": node.id}} for node in nodes]},
+    )
+    ids = [node.id for node in nodes]
+    lookup = store.record_lookup_event(ids, transport_session_id="reader")
+    refs = feedback.map_feedback_refs(
+        store, event.id, lookup,
+        [{"id": n.id, "scope": SCOPE, "content": n.content} for n in nodes], "reader", clock[0],
+    )
+    reads = dict.fromkeys(ids, lookup)
+    instant = feedback._lookup_instant(clock[0])
+    rows = store.current_map_reads(reads)
+    hits = store.map_read_deliveries(reads, "reader", None, instant, instant, 1)
+    assert hits == {row["node_id"]: dict(row, rank=None, result={}) for row in rows}
+    assert hits[ids[0]]["query"] is hits[ids[1]]["query"] == event.query
+
+    def prepare():
+        return feedback._feedback_queries(
+            store, used=None, irrelevant=list(refs.values()), transport_session_id="reader",
+            occurred_at=clock[0], context=None, lookup_ids=None, trace_content=None, trace_context=None,
+        )
+
+    texts = []
+
+    def decode(raw):
+        if raw == event.query.encode():
+            texts.append(raw)
+        return raw.decode()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store.connection, "text_factory", decode)
+        assert list(prepare().values()) == ["shared query"]
+        assert len(texts) == 1
+        marks = feedback.resolve_explicit_marks(store, list(refs.values()), None, "reader")
+        assert len(texts) == 2
+        assert all(m.accepted and m.event.query == event.query and m.rank is None for m in marks)
+
+    with store.transaction():
+        store.connection.execute("UPDATE recall_events SET query = CAST(X'FF' AS TEXT) WHERE id = ?", (event.id,))
+    with pytest.raises(sqlite3.OperationalError, match="UTF-8"):
+        prepare()
+    with pytest.raises(sqlite3.OperationalError, match="UTF-8"):
+        feedback.resolve_explicit_marks(store, list(refs.values()), None, "reader")
+    for table, field in (("recall_events", "created_at"), ("recall_lookup_events", "occurred_at")):
+        for outside in ("2025-12-31T11:59:59Z", "2026-01-01T12:00:01Z"):
+            with store.transaction():
+                store.connection.execute(f"UPDATE {table} SET {field} = ?", (outside,))
+                assert prepare() == {}
+                store.connection.execute(f"UPDATE {table} SET {field} = ?", (clock[0],))
 
 
 def test_returned_reference_selects_query_despite_competing_map(runtime):
