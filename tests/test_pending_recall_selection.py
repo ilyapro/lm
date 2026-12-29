@@ -96,6 +96,66 @@ def test_newest_first_limit_includes_only_shared_identity(reader) -> None:
             )] == [events[i].id for i in positions]
 
 
+@pytest.mark.parametrize("identity,expected", [
+    ({"task": "t"}, ["session", "reconnect", "empty", "anonymous"]),
+    ({"session": "s"}, ["task", "empty", "anonymous"]),
+    ({"task": "t", "session_id": "s"}, ["reconnect", "empty", "anonymous"]),
+])
+def test_transport_fallback_merges_only_compatible_ranges(reader, identity, expected):
+    with MemoryStore(":memory:") as store:
+        store.connection.executemany(
+            """INSERT INTO recall_events(id, query, task, session_id, transport_session_id,
+                                         agent, feedback_applied, created_at, requested_scope)
+               VALUES (?, 'query', ?, ?, ?, ?, ?, '2026-01-01T00:00:00Z', ?)""",
+            [
+                ("anonymous", None, None, "x", None, 0, "global"),
+                ("empty", "", "", "x", "", 0, "global"),
+                ("reconnect", "t", None, "y", "other", 0, SCOPE),
+                ("task", "other", None, "x", "a", 0, "global"),
+                ("session", "", "other", "x", "a", 0, "global"),
+                ("agent", None, None, "x", "other", 0, "global"),
+                ("closed", None, None, "x", "a", 1, "global"),
+                ("foreign", None, None, "y", "a", 0, SCOPE),
+            ],
+        )
+        context = dict(identity, agent="a", transport_session_id="x")
+        for limit in (1, 2, 5):
+            events = getattr(store, reader)(scope=SCOPE, context=context, limit=limit)
+            assert [event.id for event in events] == expected[:limit]
+
+
+def test_task_transport_probe_is_bounded_across_distinct_sessions(reader):
+    with MemoryStore(":memory:") as store:
+        conn = store.connection
+        context = {"task": "t", "transport_session_id": "x"}
+
+        def select_steps(start, stop):
+            # One transport class and timestamp even after ANALYZE. No
+            # explicit task matches, so this isolates the fallback ranges.
+            conn.executemany(
+                """INSERT INTO recall_events(id, query, session_id, transport_session_id, created_at)
+                   VALUES (?, 'query', ?, 'x', '2026-01-01T00:00:00Z')""",
+                ((str(i), str(i)) for i in range(start, stop)),
+            )
+            conn.execute("ANALYZE")
+            steps = 0
+
+            def progress():
+                nonlocal steps
+                steps += 1
+
+            conn.set_progress_handler(progress, 1)
+            try:
+                events = getattr(store, reader)(scope=SCOPE, context=context, limit=5)
+            finally:
+                conn.set_progress_handler(None, 0)
+            assert [event.id for event in events] == [str(i) for i in range(stop - 1, stop - 6, -1)]
+            return steps
+
+        small = select_steps(0, 10)
+        assert select_steps(10, 4000) <= small * 2 + 100
+
+
 def test_anonymous_population_does_not_hide_older_compatible_events(reader) -> None:
     with MemoryStore(":memory:") as store:
         strong = [store.record_recall_event(
