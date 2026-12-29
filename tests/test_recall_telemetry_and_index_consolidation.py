@@ -871,6 +871,126 @@ def test_prune_recall_telemetry_cleans_orphan_child_tables_preserving_invariants
         assert delay is not None and delay > 10 * 86400
 
 
+@pytest.mark.parametrize("variables", [999, 64])
+def test_map_observation_batch_respects_sqlite_limit(tmp_path: Path, variables: int) -> None:
+    with MemoryStore(tmp_path / "batch.sqlite3") as store:
+        conn = store.connection
+        with conn:
+            conn.executemany(
+                "INSERT INTO recall_map_observations(action, event_id) VALUES ('recall', ?)",
+                [(str(i),) for i in range(501)],
+            )
+        conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, variables)
+        prune = partial(store.prune_recall_telemetry, max_age_days=14)
+        if variables == 64:
+            conn.execute("""
+                CREATE TRIGGER fail_late BEFORE DELETE ON recall_map_observations
+                WHEN (SELECT COUNT(*) FROM recall_map_observations) = 400
+                BEGIN SELECT RAISE(ABORT, 'late failure'); END
+            """)
+            with pytest.raises(sqlite3.IntegrityError, match="late failure"):
+                prune()
+            assert not conn.in_transaction
+            assert conn.execute("SELECT COUNT(*) FROM recall_map_observations").fetchone()[0] == 501
+            conn.execute("DROP TRIGGER fail_late")
+
+        counts, statements = _record_sql(conn, prune)
+        assert counts["recall_map_observations"] == 500
+        deletes = [q for q in statements if q.lstrip().startswith("DELETE FROM recall_map_observations")]
+        if variables == 999:
+            assert len(deletes) == 1
+        plan = [r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + deletes[0])]
+        assert sum("USING INTEGER PRIMARY KEY" in line for line in plan) == 1, plan
+        assert prune()["recall_map_observations"] == 1
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_map_observation_expiry_in_probe_order(tmp_path: Path, legacy: bool) -> None:
+    now = datetime(2026, 12, 29, tzinfo=UTC)
+    cutoff = now - timedelta(days=14)
+    old = cutoff - timedelta(seconds=1)
+    opts = dict(max_age_days=14, now=now)
+    with MemoryStore(tmp_path / "expiry.sqlite3") as store:
+        conn = store.connection
+        with conn:
+            if legacy:
+                conn.executescript("""
+                    DROP INDEX idx_recall_events_id_created;
+                    DROP INDEX idx_recall_map_offers_time;
+                    DROP TABLE recall_lookup_events;
+                """)
+            else:
+                conn.executemany(
+                    "INSERT INTO recall_lookup_events(lookup_event_id, node_id, occurred_at) VALUES (?, ?, ?)",
+                    [("edge", "a", _hist_iso(cutoff)), ("mixed", "a", _hist_iso(cutoff)),
+                     ("mixed", "b", _hist_iso(cutoff - timedelta(microseconds=1)))],
+                )
+            conn.executemany(
+                "INSERT INTO recall_events(id, query, created_at, feedback_applied_at) VALUES (?, 'q', ?, ?)",
+                [(name, _iso(ts), _iso(now)) for name, ts in (("old", old), ("edge", cutoff), ("null", now))],
+            )
+            conn.executemany(
+                "INSERT INTO recall_map_observations(action, event_id, offered_at) VALUES (?, ?, ?)",
+                [
+                    ("lookup", "gone", None), ("lookup", "mixed", None), ("lookup", "edge", None),
+                    ("recall", "old", None), ("recall", "gone", None), ("recall", "edge", None),
+                    ("offer", "null", None), ("offer", "edge", _iso(cutoff)), ("offer", "missing", None),
+                    ("offer", "old", _iso(old)), ("offer", "gone", _iso(old)), ("other", "gone", _iso(old)),
+                ],
+            )
+
+        def kept():
+            return {(r[0], r[1]) for r in conn.execute("SELECT action, event_id FROM recall_map_observations")}
+
+        summary = store.recall_telemetry_prune_summary(**opts)
+        assert summary["counts"]["recall_map_observations"] == (5 if legacy else 7)
+        # The old orphan qualifies twice, but owns one position.
+        for batch in (
+            {("offer", "old"), ("offer", "gone")},
+            {("offer", "missing")},
+            {("recall", "old"), ("recall", "gone")},
+            set() if legacy else {("lookup", "gone"), ("lookup", "mixed")},
+        ):
+            if not batch:
+                continue
+            before = kept()
+            assert store.next_recall_telemetry_prune_delay(**opts) == 0
+            assert store.prune_recall_telemetry(limit=len(batch), **opts)["recall_map_observations"] == len(batch)
+            assert kept() == before - batch
+        counts, statements = _record_sql(conn, lambda: store.prune_recall_telemetry(**opts))
+        assert not any(counts.values())
+        assert not any(map(_is_write_sql, statements))
+
+
+def test_map_observations_recheck_only_selected_positions(tmp_path: Path, monkeypatch) -> None:
+    now = datetime(2026, 12, 29, tzinfo=UTC)
+    path = tmp_path / "race.sqlite3"
+    with MemoryStore(path) as store:
+        conn = store.connection
+        with conn:
+            conn.executemany(
+                "INSERT INTO recall_map_observations(action, event_id, offered_at) VALUES (?, ?, ?)",
+                [("offer", "both", _iso(now - timedelta(days=15))), ("recall", "revived", None),
+                 ("lookup", "found", None), ("offer", "orphan", None)],
+            )
+        opts = dict(max_age_days=14, now=now)
+        assert store.recall_telemetry_prune_summary(**opts)["counts"]["recall_map_observations"] == 4
+        transaction = store.transaction
+
+        def before_write(*, immediate=False):
+            if immediate:
+                with closing(sqlite3.connect(path)) as writer, writer:
+                    writer.execute("INSERT INTO recall_events(id, query, created_at) VALUES ('revived', 'q', ?)", (_iso(now),))
+                    writer.execute("INSERT INTO recall_lookup_events VALUES ('found', 'n', ?, NULL)", (_hist_iso(now),))
+                    writer.execute("UPDATE recall_map_observations SET offered_at = ? WHERE event_id = 'both'", (_iso(now),))
+                    writer.execute("INSERT INTO recall_map_observations(action, event_id) VALUES ('lookup', 'new')")
+            return transaction(immediate=immediate)
+
+        monkeypatch.setattr(store, "transaction", before_write)
+        assert store.prune_recall_telemetry(**opts)["recall_map_observations"] == 2
+        assert {r[0] for r in conn.execute("SELECT event_id FROM recall_map_observations")} == {"revived", "found", "new"}
+
+
 def test_rejected_mark_expiry_tracks_the_first_unprotected_timestamp(tmp_path: Path) -> None:
     start = datetime(2026, 12, 16, tzinfo=UTC)
     boundary = start + timedelta(days=14)
