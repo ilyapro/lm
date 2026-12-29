@@ -45,7 +45,7 @@ def content_identity(node: Node) -> tuple[Any, ...] | None:
         [context, provenance, sorted(node.source_traces), node.corrections],
         sort_keys=True, ensure_ascii=False, separators=(",", ":"),
     )
-    return node.scope, node.content, source
+    return node.scope, node.content, source, node.decision_inputs
 
 
 def duplicate_bearers(
@@ -173,6 +173,8 @@ class Node:
     provenance: dict[str, Any] = field(default_factory=dict)
     created_at: str = ""
     updated_at: str = ""
+    # Only populated for comparison. Decision evidence stays on its own edges.
+    decision_inputs: tuple[Any, ...] = ()
 
     @property
     def materializer(self) -> str | None:

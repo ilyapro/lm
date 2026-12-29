@@ -2722,10 +2722,7 @@ class MemoryStore:
         """
 
         fingerprint = _content_fingerprint(node.content)
-        duplicate_ids = []
-        identity_ready = False
-        identity = None
-        for row in self._conn.execute(
+        rows = self._conn.execute(
             """
             SELECT * FROM nodes
             WHERE level = ?
@@ -2735,13 +2732,17 @@ class MemoryStore:
               AND id <> ?
             """,
             (node.level, node.scope, fingerprint, node.id),
-        ).fetchall():
+        ).fetchall()
+        if not rows:
+            return []
+        inputs = decision_inputs(self._conn, [node.id, *(row["id"] for row in rows)]) if node.level == "trace" else {}
+        duplicate_ids = []
+        for index, row in enumerate(rows):
             peer = _node_from_row(row)
-            if not identity_ready:
-                identity = content_identity(node)
-                identity_ready = True
-            if identity is not None and identity == content_identity(peer):
-                duplicate_ids.append(str(row["id"]))
+            if index == 0:
+                identity = content_identity(_with_inputs(node, inputs))
+            if identity is not None and identity == content_identity(_with_inputs(peer, inputs)):
+                duplicate_ids.append(peer.id)
 
         now = _utc_now()
         for old_id in duplicate_ids:
@@ -12790,6 +12791,49 @@ def _row_value(row: sqlite3.Row, column: str, default: Any = None) -> Any:
         return default
 
 
+def _with_inputs(node: Node, inputs: Mapping[str, tuple]) -> Node:
+    return replace(node, decision_inputs=inputs[node.id]) if node.id in inputs else node
+
+
+def decision_inputs(connection: sqlite3.Connection, ids: Iterable[str]) -> dict[str, tuple]:
+    """Project only direct decision evidence for colliding traces.
+
+    The generated owner id distinguishes alternatives of different decisions.
+    Within their respective owners compare the actual source and ordered edge
+    facts instead. Shared or corrected evidence retains its own id.
+    """
+    inputs: dict[str, list] = {}
+    for batch in _node_read_batches(ids):
+        placeholders = ",".join("?" for _ in batch)
+        rows = connection.execute(
+            f"""SELECT c.target_id, c.metadata, n.*,
+                   EXISTS (SELECT 1 FROM connections e
+                           WHERE e.source_id = n.id AND e.type = 'contradicts'
+                             AND e.target_id <> c.target_id) AS shared,
+                   EXISTS (SELECT 1 FROM connections e
+                           WHERE e.target_id = n.id AND {correction_sql("e")}) AS corrected
+                FROM connections c JOIN nodes n ON n.id = c.source_id
+                WHERE c.target_id IN ({placeholders}) AND c.type = 'contradicts'
+                  AND n.decayed = 0
+                ORDER BY c.target_id, c.weight DESC, c.created_at DESC, c.rowid""",
+            batch,
+        )
+        for row in rows:
+            metadata = _connection_metadata(row["metadata"])
+            if metadata.get("kind") != REJECTED_ALTERNATIVE_KIND:
+                continue
+            owner = row["target_id"]
+            source = _node_for_output(row)
+            key = source.id
+            if (source.level == "trace" and source.context.get("is_rejected_alternative") is True
+                    and source.context.get("rejected_for") == owner
+                    and not row["shared"] and not row["corrected"]):
+                del source.context["rejected_for"]
+                key = content_identity(source)
+            inputs.setdefault(owner, []).append((_json_dumps(metadata), key))
+    return {owner: tuple(facts) for owner, facts in inputs.items()}
+
+
 def duplicate_replacements(connection: sqlite3.Connection, node_id: str) -> list[Node]:
     """Read exact duplicate successors without opening or migrating a store.
 
@@ -12839,6 +12883,10 @@ def _duplicate_nodes_batch(
             matched_endpoints.add(str(row["_dup_endpoint_id"]))
     if not matched_rows:
         return result
+    inputs = decision_inputs(connection, (
+        key for row in matched_rows if row["level"] == "trace"
+        for key in (row["id"], row["_dup_endpoint_id"])
+    ))
     identities: dict[str, tuple[str, Any]] = {}
     for batch in _node_read_batches(matched_endpoints, batch_size=900):
         if len(batch) == 1:
@@ -12852,7 +12900,7 @@ def _duplicate_nodes_batch(
             original = _node_from_row(row)
             # Correction history changes validity, not the source of an exact copy.
             # Keep its lineage so a later teach can refresh owners of the prior copy.
-            identity = content_identity(replace(original, corrections=[]))
+            identity = content_identity(replace(original, corrections=[], decision_inputs=inputs.get(original.id, ())))
             if identity is not None:
                 identities[original.id] = (original.level, identity)
     for row in matched_rows:
@@ -12861,7 +12909,7 @@ def _duplicate_nodes_batch(
         if expected is None:
             continue
         node = _node_from_row(row)
-        if node.level == expected[0] and content_identity(replace(node, corrections=[])) == expected[1]:
+        if node.level == expected[0] and content_identity(replace(node, corrections=[], decision_inputs=inputs.get(node.id, ()))) == expected[1]:
             result[endpoint_id].append(node)
     return result
 

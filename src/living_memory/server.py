@@ -1668,7 +1668,10 @@ def _register_tools(
                     relevance = recall_service.last_query_relevance
                     assert relevance is not None
                     hydrated_nodes.update(recall_service._hydrate_nodes(to_load, relevance.plan))
-                return [hydrated_nodes.get(node.id, node) for node in nodes]
+                inputs = storage_module.decision_inputs(
+                    store.connection, (node.id for node in nodes if node.level == "trace"),
+                )
+                return [storage_module._with_inputs(hydrated_nodes.get(n.id, n), inputs) for n in nodes]
 
             def resolved(results: list[RecallResult]) -> list[RecallResult]:
                 return [
