@@ -187,7 +187,7 @@ def test_frontier_preserves_ids_and_first_batch_winners(tmp_path, monkeypatch, i
             store.connection.execute("DROP INDEX idx_connections_target_weight")
 
     with ReadOnlyAuditStore.open_path(path) as store:
-        store.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 1)
+        store.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 3 if active_meta else 1)
         plan = resolve_scope(scope="project:graph")
         assert store.has_any_connection_of_types(ids, ("caused", "requires"))
         assert not store.has_any_connection_of_types(ids, ("contradicts",))
@@ -200,15 +200,17 @@ def test_frontier_preserves_ids_and_first_batch_winners(tmp_path, monkeypatch, i
             compact = store._list_recall_graph_edges(ids, **options)
             assert compact[last][0][:2] == (last, last)
             assert compact[tail][0][:2] == (last, tail)
+        assert (store._active_node_meta is not None) == active_meta
 
 
 def test_analyzed_fallback_preserves_in_list_tie_order(tmp_path):
     with MemoryStore(tmp_path / "ties.sqlite3") as store, store.transaction():
-        ids = [f"n{i:03}" for i in range(300)]
+        ids = [f"n{i:03}" for i in range(400)]
         for name in ids:
             node(store, name)
         for name in reversed(ids):
             store.create_connection(name, ids[0], "related")
+            store.create_connection(name, name, "requires")
         db = store.connection
         db.execute("DROP INDEX idx_connections_source_weight")
         db.execute("DROP INDEX idx_connections_target_weight")
@@ -553,7 +555,8 @@ def test_partial_frontier_rechecks_capped_and_uncapped_ties_together(tmp_path, m
 
         read = store._list_recall_graph_edges
         options = dict(limit=3, plan=resolve_scope(scope="project:graph"), source_only=source_only)
-        store.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 1)
+        # The cache revision read needs three bindings.
+        store.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 3)
         read("abx", **options)
         queries = []
         store.connection.set_trace_callback(queries.append)
