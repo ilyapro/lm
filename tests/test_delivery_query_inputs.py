@@ -72,6 +72,60 @@ def policies(monkeypatch):
     monkeypatch.setenv("LM_LOOKUP_CREDIT_POLICY", "delivered")
 
 
+@pytest.mark.parametrize("analyze", [False, True])
+def test_newest_session_hit_does_not_scan_older_deliveries(analyze):
+    with MemoryStore(":memory:") as store:
+        db = store.connection
+
+        def steps(start, stop):
+            db.executemany(
+                """INSERT INTO recall_events(id, query, created_at, transport_session_id, session_id, results)
+                   VALUES (?, ?, ?, 'transport', 'session', '[{"node_id":"a"}]')""",
+                ((str(i), str(i), NOW) for i in range(start, stop)),
+            )
+            if analyze:
+                db.execute("ANALYZE")
+            count = 0
+
+            def progress():
+                nonlocal count
+                count += 1
+
+            db.set_progress_handler(progress, 1)
+            try:
+                newest = str(stop - 1)
+                assert list(queries(store).values()) == [newest]
+                mark, = feedback.resolve_explicit_marks(store, ["a"], None, "transport", NOW, context=CONTEXT)
+                assert mark.accepted and mark.event.id == newest
+            finally:
+                db.set_progress_handler(None, 0)
+            return count
+
+        short = steps(0, 5)
+        assert steps(5, 2000) <= 2 * short
+
+
+def test_overlapping_and_reconnected_deliveries_keep_exact_identity():
+    context = {**CONTEXT, "session_id": "", "session": " session "}
+    with MemoryStore(":memory:") as store:
+        for name, transport, session, task, agent in [
+            ("overlap", "transport", " session ", "other", "other"),
+            ("own", "transport", None, "other", "other"),
+            ("null", None, " session ", "", None),
+            ("empty", "", " session ", None, ""),
+            ("trimmed", "old", "session", None, None),
+            ("conflict", "old", " session ", "task ", None),
+        ]:
+            event(store, query=name, ids=[name], transport=transport,
+                  context={"session_id": session, "task": task, "agent": agent})
+
+        ids = ["overlap", "own", "null", "empty", "trimmed", "conflict"]
+        expected = ids[:4]
+        assert list(queries(store, used=ids, context=context).values()) == expected
+        marks = feedback.resolve_explicit_marks(store, ids, None, "transport", NOW, context=context)
+        assert [m.event.query for m in marks if m.accepted] == expected
+
+
 @pytest.mark.parametrize("raw,requested,expected", [
     ('[{"node_id":"a","node_id":"b"}]', ["a", "b"], {"b"}),
     ('[{"node_id":"a","node_id":"b"}]', ["b"], set()),
