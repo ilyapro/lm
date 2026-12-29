@@ -19,7 +19,7 @@ import logging
 import os
 import re
 from bisect import bisect_left, bisect_right
-from collections import ChainMap, Counter, OrderedDict, defaultdict, deque
+from collections import ChainMap, Counter, OrderedDict, defaultdict
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
@@ -3467,11 +3467,11 @@ class MemoryRecallService:
         or membership; its intermediate identities need admission only.
         """
 
-        queue: deque[tuple[str, float, int, tuple[str, ...]]] = deque()
+        frontier: list[tuple[str, float, tuple[str, ...]]] = []
         best_seen: dict[str, float] = {}
         for node_id, activation in roots:
             seed = activation if source_pass else max(activation, 0.05)
-            queue.append((node_id, seed, 0, (node_id,)))
+            frontier.append((node_id, seed, (node_id,)))
             best_seen[node_id] = seed
 
         # Each pass retains its own admission observations, including misses,
@@ -3483,28 +3483,24 @@ class MemoryRecallService:
                 node_cache[missing_id] = None
         source_admission: dict[str, bool] = {}
 
-        while queue:
-            current_depth = queue[0][2]
-            if current_depth >= max_depth:
+        depth = 0
+        while frontier:
+            if depth >= max_depth:
                 break
 
-            level_items = []
-            while queue and queue[0][2] == current_depth:
-                level_items.append(queue.popleft())
-
-            node_ids_at_depth = sorted({item[0] for item in level_items})
+            node_ids_at_depth = sorted({item[0] for item in frontier})
             neighbors_by_node = neighbors_for_nodes(node_ids_at_depth)
 
             # Prepare each path-dependent transition once, in traversal order.
             # best_seen must also be checked when consuming the transitions:
             # an earlier item at this level can strengthen the same neighbor.
-            next_depth = current_depth + 1
+            next_depth = depth + 1
             final_level = next_depth >= max_depth
             final_source_level = source_pass and final_level
-            decay = 0.72 ** current_depth
+            decay = 0.72 ** depth
             transitions = []
             needed_neighbor_ids = set()
-            for node_id, activation, depth, path in level_items:
+            for node_id, activation, path in frontier:
                 for neighbor_id, relation_score in neighbors_by_node[node_id]:
                     if neighbor_id in path:
                         continue
@@ -3519,7 +3515,7 @@ class MemoryRecallService:
                             candidate.source_graph_score = max(candidate.source_graph_score, min(1.5, next_score))
                         continue
 
-                    transitions.append((neighbor_id, next_score, next_depth, path + (neighbor_id,)))
+                    transitions.append((neighbor_id, next_score, path))
                     if (neighbor_id not in node_cache and neighbor_id not in source_admission
                             and neighbor_id not in candidates):
                         needed_neighbor_ids.add(neighbor_id)
@@ -3537,7 +3533,9 @@ class MemoryRecallService:
                         if fetched_node is None and missing_nodes is not None:
                             missing_nodes.add(nid)
 
-            for neighbor_id, next_score, depth, path in transitions:
+            frontier.clear()
+            depth = next_depth
+            for neighbor_id, next_score, parent_path in transitions:
                 if next_score <= best_seen.get(neighbor_id, 0.0):
                     continue
 
@@ -3553,6 +3551,7 @@ class MemoryRecallService:
                         candidate = candidates[neighbor_id] = _Candidate(node=neighbor)
 
                 best_seen[neighbor_id] = next_score
+                path = parent_path + (neighbor_id,)
                 if source_pass:
                     if candidate is not None:
                         candidate.source_graph_score = max(candidate.source_graph_score, min(1.5, next_score))
@@ -3567,7 +3566,7 @@ class MemoryRecallService:
                     candidate.graph_score = max(candidate.graph_score, min(1.5, next_score))
                     candidate.path = path
                 if not final_level:
-                    queue.append((neighbor_id, next_score, depth, path))
+                    frontier.append((neighbor_id, next_score, path))
 
     def _share_embedder_with_store(self) -> None:
         """Share one encoder for queries, source chunks and feedback anchors.
