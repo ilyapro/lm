@@ -8699,152 +8699,63 @@ class MemoryStore:
             f"{extra_where}{limit_clause}"
         )
 
-    def _safe_orphan_explicit_credit_query(
-        self,
-        present: set[str],
-        select_expr: str,
-        *,
-        present_indexes: set[str] | None = None,
-        extra_where: str = "",
-        limit_clause: str = "",
-    ) -> str:
-        """Orphaned ``recall_explicit_credit`` rows redundant for hubs and below MAX(rowid)."""
+    def _safe_orphan_credit_queries(
+        self, present: set[str], present_indexes: set[str], select_expr: str,
+    ) -> Iterator[tuple[str, str]]:
+        """Keep each source's latest positive credit unless already covered by accepted use."""
+        if "recall_events" not in present:
+            return
         has_marks = RECALL_FEEDBACK_MARKS_TABLE in present
-        can_use_exists = bool(
-            present_indexes
-            and "idx_recall_explicit_credit_node_time" in present_indexes
-            and (not has_marks or "idx_recall_feedback_marks_used_node_time" in present_indexes)
-        )
-        if can_use_exists:
-            used_or = (
-                f" OR EXISTS ("
-                f" SELECT 1 FROM {RECALL_FEEDBACK_MARKS_TABLE} m"
-                f" WHERE m.accepted = 1 AND m.mark = 'used' AND m.node_id = r.node_id"
-                f"   AND m.marked_at <= r.credited_at)"
-                if has_marks
-                else ""
-            )
-            return (
-                f"SELECT {select_expr} FROM ("
-                f" SELECT rowid AS rid, recall_event_id, node_id, credited_at"
-                f" FROM {RECALL_EXPLICIT_CREDIT_TABLE}"
-                f") r "
-                f"WHERE r.credited_at < ? "
-                f"AND r.rid < COALESCE((SELECT MAX(rowid) FROM {RECALL_EXPLICIT_CREDIT_TABLE}), 0) "
+        marks_indexed = "idx_recall_feedback_marks_used_node_time" in present_indexes
+        for table in (RECALL_EXPLICIT_CREDIT_TABLE, RECALL_CREDIT_LEDGER_TABLE):
+            if table not in present:
+                continue
+            ledger = table == RECALL_CREDIT_LEDGER_TABLE
+            basis = ", basis" if ledger else ""
+            lookup = "r.basis = 'lookup' OR " if ledger else ""
+            columns = f"rowid AS rid, recall_event_id, node_id{basis}, credited_at"
+            if f"idx_{table}_node_time" in present_indexes and (not has_marks or marks_indexed):
+                source = f"SELECT {select_expr} FROM (SELECT {columns} FROM {table}) r"
+                grounded = " AND r2.basis = 'grounded'" if ledger else ""
+                redundant = (
+                    f"EXISTS (SELECT 1 FROM {table} r2"
+                    f" WHERE r2.node_id = r.node_id{grounded}"
+                    f" AND (r2.credited_at > r.credited_at"
+                    f" OR (r2.credited_at = r.credited_at AND r2.rowid > r.rid)))"
+                )
+                if has_marks:
+                    redundant += (
+                        f" OR EXISTS (SELECT 1 FROM {RECALL_FEEDBACK_MARKS_TABLE} m"
+                        f" WHERE m.accepted = 1 AND m.mark = 'used' AND m.node_id = r.node_id"
+                        f" AND m.marked_at <= r.credited_at)"
+                    )
+            else:
+                rank = (
+                    f"ROW_NUMBER() OVER (PARTITION BY node_id{basis}"
+                    f" ORDER BY credited_at DESC, rowid DESC)"
+                )
+                if ledger:
+                    rank = f"CASE WHEN basis = 'grounded' THEN {rank} ELSE 2 END"
+                used_cte = used_join = ""
+                redundant = "r.rn > 1"
+                if has_marks:
+                    used_cte = (
+                        f"used_nodes AS (SELECT node_id, MIN(marked_at) AS first_used_at"
+                        f" FROM {RECALL_FEEDBACK_MARKS_TABLE}"
+                        f" WHERE accepted = 1 AND mark = 'used' GROUP BY node_id), "
+                    )
+                    used_join = " LEFT JOIN used_nodes u ON u.node_id = r.node_id"
+                    redundant += " OR (u.first_used_at IS NOT NULL AND u.first_used_at <= r.credited_at)"
+                source = (
+                    f"WITH {used_cte}ranked AS (SELECT {columns}, {rank} AS rn FROM {table}) "
+                    f"SELECT {select_expr} FROM ranked r{used_join}"
+                )
+            yield table, (
+                f"{source} WHERE r.credited_at < ? "
+                f"AND r.rid < COALESCE((SELECT MAX(rowid) FROM {table}), 0) "
                 f"AND NOT EXISTS (SELECT 1 FROM recall_events e WHERE e.id = r.recall_event_id) "
-                f"AND ("
-                f" EXISTS ("
-                f"  SELECT 1 FROM {RECALL_EXPLICIT_CREDIT_TABLE} r2"
-                f"  WHERE r2.node_id = r.node_id"
-                f"    AND (r2.credited_at > r.credited_at OR (r2.credited_at = r.credited_at AND r2.rowid > r.rid))"
-                f" ){used_or}"
-                f")"
-                f"{extra_where}{limit_clause}"
+                f"AND ({lookup}{redundant})"
             )
-        used_cte = (
-            f"used_nodes AS ("
-            f" SELECT node_id, MIN(marked_at) AS first_used_at"
-            f" FROM {RECALL_FEEDBACK_MARKS_TABLE}"
-            f" WHERE accepted = 1 AND mark = 'used'"
-            f" GROUP BY node_id"
-            f"), "
-            if has_marks
-            else ""
-        )
-        used_join = "LEFT JOIN used_nodes u ON u.node_id = r.node_id " if has_marks else ""
-        used_or = (
-            " OR (u.first_used_at IS NOT NULL AND u.first_used_at <= r.credited_at)"
-            if has_marks
-            else ""
-        )
-        return (
-            f"WITH {used_cte}ranked AS ("
-            f" SELECT rowid AS rid, recall_event_id, node_id, credited_at,"
-            f" ROW_NUMBER() OVER (PARTITION BY node_id ORDER BY credited_at DESC, rowid DESC) AS rn"
-            f" FROM {RECALL_EXPLICIT_CREDIT_TABLE}"
-            f") "
-            f"SELECT {select_expr} FROM ranked r {used_join}"
-            f"WHERE r.credited_at < ? "
-            f"AND r.rid < COALESCE((SELECT MAX(rowid) FROM {RECALL_EXPLICIT_CREDIT_TABLE}), 0) "
-            f"AND NOT EXISTS (SELECT 1 FROM recall_events e WHERE e.id = r.recall_event_id) "
-            f"AND (r.rn > 1{used_or})"
-            f"{extra_where}{limit_clause}"
-        )
-
-    def _safe_orphan_credit_ledger_query(
-        self,
-        present: set[str],
-        select_expr: str,
-        *,
-        present_indexes: set[str] | None = None,
-        extra_where: str = "",
-        limit_clause: str = "",
-    ) -> str:
-        """Orphaned ``recall_credit_ledger`` rows (lookup or redundant grounded) below MAX(rowid)."""
-        has_marks = RECALL_FEEDBACK_MARKS_TABLE in present
-        can_use_exists = bool(
-            present_indexes
-            and "idx_recall_credit_ledger_node_time" in present_indexes
-            and (not has_marks or "idx_recall_feedback_marks_used_node_time" in present_indexes)
-        )
-        if can_use_exists:
-            used_or = (
-                f" OR EXISTS ("
-                f" SELECT 1 FROM {RECALL_FEEDBACK_MARKS_TABLE} m"
-                f" WHERE m.accepted = 1 AND m.mark = 'used' AND m.node_id = r.node_id"
-                f"   AND m.marked_at <= r.credited_at)"
-                if has_marks
-                else ""
-            )
-            return (
-                f"SELECT {select_expr} FROM ("
-                f" SELECT rowid AS rid, recall_event_id, node_id, basis, credited_at"
-                f" FROM {RECALL_CREDIT_LEDGER_TABLE}"
-                f") r "
-                f"WHERE r.credited_at < ? "
-                f"AND r.rid < COALESCE((SELECT MAX(rowid) FROM {RECALL_CREDIT_LEDGER_TABLE}), 0) "
-                f"AND NOT EXISTS (SELECT 1 FROM recall_events e WHERE e.id = r.recall_event_id) "
-                f"AND ("
-                f" r.basis = 'lookup'"
-                f" OR EXISTS ("
-                f"  SELECT 1 FROM {RECALL_CREDIT_LEDGER_TABLE} r2"
-                f"  WHERE r2.node_id = r.node_id AND r2.basis = 'grounded'"
-                f"    AND (r2.credited_at > r.credited_at OR (r2.credited_at = r.credited_at AND r2.rowid > r.rid))"
-                f" ){used_or}"
-                f")"
-                f"{extra_where}{limit_clause}"
-            )
-        used_cte = (
-            f"used_nodes AS ("
-            f" SELECT node_id, MIN(marked_at) AS first_used_at"
-            f" FROM {RECALL_FEEDBACK_MARKS_TABLE}"
-            f" WHERE accepted = 1 AND mark = 'used'"
-            f" GROUP BY node_id"
-            f"), "
-            if has_marks
-            else ""
-        )
-        used_join = "LEFT JOIN used_nodes u ON u.node_id = r.node_id " if has_marks else ""
-        used_or = (
-            " OR (u.first_used_at IS NOT NULL AND u.first_used_at <= r.credited_at)"
-            if has_marks
-            else ""
-        )
-        return (
-            f"WITH {used_cte}ranked AS ("
-            f" SELECT rowid AS rid, recall_event_id, node_id, basis, credited_at,"
-            f" CASE WHEN basis = 'grounded'"
-            f" THEN ROW_NUMBER() OVER (PARTITION BY node_id, basis ORDER BY credited_at DESC, rowid DESC)"
-            f" ELSE 2 END AS rn"
-            f" FROM {RECALL_CREDIT_LEDGER_TABLE}"
-            f") "
-            f"SELECT {select_expr} FROM ranked r {used_join}"
-            f"WHERE r.credited_at < ? "
-            f"AND r.rid < COALESCE((SELECT MAX(rowid) FROM {RECALL_CREDIT_LEDGER_TABLE}), 0) "
-            f"AND NOT EXISTS (SELECT 1 FROM recall_events e WHERE e.id = r.recall_event_id) "
-            f"AND (r.basis = 'lookup' OR r.rn > 1{used_or})"
-            f"{extra_where}{limit_clause}"
-        )
 
     def _safe_expired_lookup_events_where(self, present: set[str], alias: str = "l") -> str:
         """Expired lookup rows outside retained delivery windows, preserving epoch & map reads."""
@@ -8965,20 +8876,8 @@ class MemoryStore:
                 else 0
             )
             counts["recall_feedback_marks"] = dropped + orphan_used
-        if RECALL_EXPLICIT_CREDIT_TABLE in present and "recall_events" in present:
-            counts["recall_explicit_credit"] = int(self._conn.execute(
-                self._safe_orphan_explicit_credit_query(
-                    present, "COUNT(*)", present_indexes=present_indexes,
-                ),
-                (cutoff_iso,),
-            ).fetchone()[0])
-        if RECALL_CREDIT_LEDGER_TABLE in present and "recall_events" in present:
-            counts["recall_credit_ledger"] = int(self._conn.execute(
-                self._safe_orphan_credit_ledger_query(
-                    present, "COUNT(*)", present_indexes=present_indexes,
-                ),
-                (cutoff_iso,),
-            ).fetchone()[0])
+        for table, sql in self._safe_orphan_credit_queries(present, present_indexes, "COUNT(*)"):
+            counts[table] = int(self._conn.execute(sql, (cutoff_iso,)).fetchone()[0])
         if RECALL_LOOKUP_EVENT_TABLE in present:
             lookup_where = self._safe_expired_lookup_events_where(present, "l")
             counts["recall_lookup_events"] = int(self._conn.execute(
@@ -9103,21 +9002,8 @@ class MemoryStore:
                     (cutoff_iso,),
                 ).fetchone() is not None:
                     return 0.0
-            if RECALL_EXPLICIT_CREDIT_TABLE in present and "recall_events" in present:
-                if self._conn.execute(
-                    self._safe_orphan_explicit_credit_query(
-                        present, "1", present_indexes=present_indexes, limit_clause=" LIMIT 1",
-                    ),
-                    (cutoff_iso,),
-                ).fetchone() is not None:
-                    return 0.0
-            if RECALL_CREDIT_LEDGER_TABLE in present and "recall_events" in present:
-                if self._conn.execute(
-                    self._safe_orphan_credit_ledger_query(
-                        present, "1", present_indexes=present_indexes, limit_clause=" LIMIT 1",
-                    ),
-                    (cutoff_iso,),
-                ).fetchone() is not None:
+            for _, sql in self._safe_orphan_credit_queries(present, present_indexes, "1"):
+                if self._conn.execute(f"{sql} LIMIT 1", (cutoff_iso,)).fetchone() is not None:
                     return 0.0
             if RECALL_LOOKUP_EVENT_TABLE in present:
                 lookup_where = self._safe_expired_lookup_events_where(present, "l")
@@ -9309,29 +9195,11 @@ class MemoryStore:
                     ).fetchall()
                 ]
 
-        orphan_explicit_rowids: list[int] = []
-        if RECALL_EXPLICIT_CREDIT_TABLE in present and "recall_events" in present:
-            orphan_explicit_rowids = [
-                int(row[0])
-                for row in self._conn.execute(
-                    self._safe_orphan_explicit_credit_query(
-                        present, "r.rid", present_indexes=present_indexes, limit_clause=" LIMIT ?",
-                    ),
-                    (cutoff_iso, batch_limit),
-                ).fetchall()
-            ]
-
-        orphan_ledger_rowids: list[int] = []
-        if RECALL_CREDIT_LEDGER_TABLE in present and "recall_events" in present:
-            orphan_ledger_rowids = [
-                int(row[0])
-                for row in self._conn.execute(
-                    self._safe_orphan_credit_ledger_query(
-                        present, "r.rid", present_indexes=present_indexes, limit_clause=" LIMIT ?",
-                    ),
-                    (cutoff_iso, batch_limit),
-                ).fetchall()
-            ]
+        orphan_credits: list[tuple[str, str, list[int]]] = []
+        for table, sql in self._safe_orphan_credit_queries(present, present_indexes, "r.rid"):
+            rows = self._conn.execute(f"{sql} LIMIT ?", (cutoff_iso, batch_limit)).fetchall()
+            if rows:
+                orphan_credits.append((table, sql, [int(row[0]) for row in rows]))
 
         expired_lookup_keys: list[tuple[str, str]] = []
         if RECALL_LOOKUP_EVENT_TABLE in present:
@@ -9405,8 +9273,7 @@ class MemoryStore:
             or map_obs_positions
             or dropped_mark_ids
             or orphan_used_mark_ids
-            or orphan_explicit_rowids
-            or orphan_ledger_rowids
+            or orphan_credits
             or expired_lookup_keys
             or dead_irrelevance_keys
             or compact_event_ids
@@ -9539,53 +9406,22 @@ class MemoryStore:
                         )
                         counts["recall_feedback_marks"] += int(cur.rowcount or 0)
 
-            # 4. Safe orphaned recall_explicit_credit and recall_credit_ledger rows.
-            if orphan_explicit_rowids and RECALL_EXPLICIT_CREDIT_TABLE in present and "recall_events" in present:
-                for offset in range(0, len(orphan_explicit_rowids), chunk_size):
-                    batch = orphan_explicit_rowids[offset : offset + chunk_size]
+            # 4. Recheck each source's candidates under the write lock.
+            for table, sql, rowids in orphan_credits:
+                for batch in batched(rowids, chunk_size):
                     ph = ",".join("?" for _ in batch)
                     verified = [
                         int(row[0])
                         for row in self._conn.execute(
-                            self._safe_orphan_explicit_credit_query(
-                                present,
-                                "r.rid",
-                                present_indexes=present_indexes,
-                                extra_where=f" AND r.rid IN ({ph})",
-                            ),
-                            (cutoff_iso, *batch),
+                            f"{sql} AND r.rid IN ({ph})", (cutoff_iso, *batch),
                         ).fetchall()
                     ]
                     if verified:
                         vph = ",".join("?" for _ in verified)
                         cur = self._conn.execute(
-                            f"DELETE FROM {RECALL_EXPLICIT_CREDIT_TABLE} WHERE rowid IN ({vph})",
-                            verified,
+                            f"DELETE FROM {table} WHERE rowid IN ({vph})", verified,
                         )
-                        counts["recall_explicit_credit"] += int(cur.rowcount or 0)
-            if orphan_ledger_rowids and RECALL_CREDIT_LEDGER_TABLE in present and "recall_events" in present:
-                for offset in range(0, len(orphan_ledger_rowids), chunk_size):
-                    batch = orphan_ledger_rowids[offset : offset + chunk_size]
-                    ph = ",".join("?" for _ in batch)
-                    verified = [
-                        int(row[0])
-                        for row in self._conn.execute(
-                            self._safe_orphan_credit_ledger_query(
-                                present,
-                                "r.rid",
-                                present_indexes=present_indexes,
-                                extra_where=f" AND r.rid IN ({ph})",
-                            ),
-                            (cutoff_iso, *batch),
-                        ).fetchall()
-                    ]
-                    if verified:
-                        vph = ",".join("?" for _ in verified)
-                        cur = self._conn.execute(
-                            f"DELETE FROM {RECALL_CREDIT_LEDGER_TABLE} WHERE rowid IN ({vph})",
-                            verified,
-                        )
-                        counts["recall_credit_ledger"] += int(cur.rowcount or 0)
+                        counts[table] += int(cur.rowcount or 0)
 
             # 5. Safe expired recall_lookup_events (preserving MIN(occurred_at) & map reads).
             if expired_lookup_keys and RECALL_LOOKUP_EVENT_TABLE in present:

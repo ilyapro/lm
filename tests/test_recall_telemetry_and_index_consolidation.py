@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import json
@@ -859,6 +860,56 @@ def test_prune_recall_telemetry_cleans_orphan_child_tables_preserving_invariants
         assert delay is not None and delay > 10 * 86400
 
 
+@pytest.mark.parametrize("indexed", [True, False])
+def test_orphan_credits_recheck_each_source_before_deletion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, indexed: bool,
+) -> None:
+    now = datetime(2026, 12, 25, tzinfo=UTC)
+    old = now - timedelta(days=30)
+    path = tmp_path / "credits.sqlite3"
+    with MemoryStore(path) as store:
+        conn = store.connection
+        if not indexed:
+            conn.execute("DROP INDEX idx_recall_feedback_marks_used_node_time")
+        store.record_feedback_marks([{
+            "node_id": "used", "mark": "used", "accepted": True, "marked_at": _hist_iso(old),
+        }])
+        for basis in ("explicit", "grounded"):
+            for name, node in (("first", "tie"), ("second", "tie"), ("covered", "used")):
+                assert store.claim_recall_credit(
+                    f"{basis}-{name}", node, basis=basis, source_id=name, credited_at=old,
+                )
+            if basis == "grounded":
+                assert store.claim_recall_credit(
+                    "lookup", "tie", basis="lookup", source_id="lookup", credited_at=old + timedelta(days=1),
+                )
+            # A late insertion with an earlier timestamp still owns the source's MAX(rowid).
+            assert store.claim_recall_credit(
+                f"{basis}-tail", "tie", basis=basis, source_id="tail", credited_at=old - timedelta(days=1),
+            )
+
+        dry = store.recall_telemetry_prune_summary(max_age_days=14, now=now)
+        assert dry["counts"]["recall_explicit_credit"] == 2
+        assert dry["counts"]["recall_credit_ledger"] == 3
+        assert store.next_recall_telemetry_prune_delay(max_age_days=14, now=now) == 0
+
+        transaction = store.transaction
+
+        def delay_use(*, immediate=False):
+            if immediate:
+                with closing(sqlite3.connect(path, isolation_level=None)) as writer:
+                    writer.execute("UPDATE recall_feedback_marks SET marked_at = ?", (_hist_iso(now),))
+            return transaction(immediate=immediate)
+
+        monkeypatch.setattr(store, "transaction", delay_use)
+        counts = store.prune_recall_telemetry(max_age_days=14, now=now, limit=3)
+        assert counts["recall_explicit_credit"] == 1
+        assert counts["recall_credit_ledger"] == 2
+        for table in ("recall_explicit_credit", "recall_credit_ledger"):
+            kept = [row[0] for row in conn.execute(f"SELECT source_id FROM {table} ORDER BY rowid")]
+            assert kept == ["second", "covered", "tail"]
+
+
 def test_auto_vacuum_initialization_incremental_vacuum_and_cli(tmp_path: Path) -> None:
     # 1. Brand-new database initializes with auto_vacuum = INCREMENTAL (2) and WAL.
     fresh_path = tmp_path / "fresh.sqlite3"
@@ -1069,16 +1120,6 @@ def test_recall_telemetry_prune_queries_avoid_temp_btree_and_match_fallback_pari
                 (cutoff_iso,),
             ),
             (
-                "orphan_explicit_credit",
-                store._safe_orphan_explicit_credit_query(present, "r.rid", present_indexes=present_idx, limit_clause=" LIMIT 10"),
-                (cutoff_iso,),
-            ),
-            (
-                "orphan_credit_ledger",
-                store._safe_orphan_credit_ledger_query(present, "r.rid", present_indexes=present_idx, limit_clause=" LIMIT 10"),
-                (cutoff_iso,),
-            ),
-            (
                 "dead_qi_zero",
                 "SELECT anchor_id, node_id FROM query_irrelevance WHERE weight <= 0.0 AND updated_at < ? LIMIT 10",
                 (cutoff_iso,),
@@ -1090,6 +1131,8 @@ def test_recall_telemetry_prune_queries_avoid_temp_btree_and_match_fallback_pari
                 (),
             ),
         ]
+        for table, sql in store._safe_orphan_credit_queries(present, present_idx, "r.rid"):
+            queries.append((table, f"{sql} LIMIT 10", (cutoff_iso,)))
         for idx, (pred, params) in enumerate(
             store._expired_map_observation_probes(present, present_idx, cutoff_iso, cutoff_hist)
         ):
