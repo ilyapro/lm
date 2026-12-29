@@ -71,8 +71,19 @@ def test_real_writers_decode_shared_leaves_once_per_phase(store, monkeypatch, st
     assert hydrated == ({source: 1 for source in shared_ids}
                         if prepared and strategy == "token-jaccard" else {})
     hydrated.clear()
+    prepare = c._DerivedOutputRequired.prepare
+    phases = []
+
+    def detached(*args):
+        phases.append(dict(hydrated))
+        hydrated.clear()
+        return prepare(*args)
+
+    monkeypatch.setattr(c._DerivedOutputRequired, "prepare", detached)
     result = c.memory_teach(store, traces[0].id, correction, preparation=preparation)
-    assert hydrated == {source: 1 for source in shared_ids}
+    once = {source: 1 for source in shared_ids}
+    assert phases == ([once] if strategy == "procedural" else [])
+    assert hydrated == once
     for owner in owners:
         current = store.get_node(owner.id)
         assert not current.decayed

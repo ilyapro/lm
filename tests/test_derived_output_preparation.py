@@ -525,8 +525,11 @@ def test_preparation_encodes_only_required_outputs(store, monkeypatch, mode):
     retries, encoded = output_work(store, monkeypatch, RLock())
     preparation = c.prepare_forget(store, members[0].id)
     c.memory_forget(store, members[0].id, preparation=preparation)
-    assert retries == []
-    assert len(encoded) == (1 if mode == "missing_chunks" else 0)
+    assert retries == ([[owner.id]] if mode == "procedural" else [])
+    assert len(encoded) == (1 if mode in ("missing_chunks", "procedural") else 0)
+    if mode == "procedural":
+        assert encoded == [[store.get_node(owner.id).content]]
+        assert store.node_chunks_are_current(owner.id, encoder_id="hash:3")
     if mode in ("unchanged", "missing_chunks"):
         assert_chunks(store, store.get_node(owner.id))
 
@@ -712,3 +715,126 @@ def test_native_eager_outputs_reject_concurrent_source_and_edge_changes(tmp_path
     finally:
         release.set()
         store.close()
+
+
+def records(store, n=5):
+    return [store.append_trace(
+        f"Harbor {i}: " + (f"Measure cable number {i} before departure. " * 22),
+        {"scope": SCOPE, "task_pattern": "inspection", "agent": f"inspector-{i}"},
+    ) for i in range(n)]
+
+
+def procedures(store, members, guard):
+    return c._materialize_procedural_schemas(store, members, min_cluster_size=3, step=lambda: guard)
+
+
+def check_windows(store, node, encoder):
+    windows = chunk_text(node.content)
+    assert len(windows) > 1
+    assert node.embedding == encoder.embed(node.content)
+    for row, window in zip(store.list_node_chunks(node.id), windows, strict=True):
+        assert (row.char_start, row.char_end) == (window.char_start, window.char_end)
+        assert (row.token_start, row.token_end) == (window.token_start, window.token_end)
+        assert row.encoder_id == encoder.encoder_id()
+        assert row.embedding == pytest.approx(encoder.embed(window.text), abs=1e-7)
+
+
+@pytest.mark.parametrize("change", ["append", "foreign", "unaddressed", "stale"])
+def test_procedural_update_reuses_only_exact_current_windows(store, monkeypatch, change):
+    guard = RLock()
+    members = records(store)
+    (owner, created), = procedures(store, members, guard)
+    assert created
+    encoder = LocalEmbeddingModel(backend="hash", dimensions=3)
+    check_windows(store, owner, encoder)
+    old = {w.text for w in chunk_text(owner.content)}
+    if change != "append":
+        store.connection.execute("UPDATE node_chunk_embeddings SET " + {
+            "foreign": "encoder_id='different:3'",
+            "unaddressed": "char_start=NULL, char_end=NULL",
+            "stale": "content_fingerprint='old'",
+        }[change] + " WHERE node_id=?", (owner.id,))
+    members.append(store.append_trace("Inspect the new hydraulic cable.", members[0].context))
+    _, encoded = output_work(store, monkeypatch, guard)
+    (current, created), = procedures(store, members, guard)
+    assert not created and current.id == owner.id
+    check_windows(store, current, encoder)
+    texts = {w.text for w in chunk_text(current.content)}
+    assert old & texts and texts - old
+    assert encoded[0] == [current.content]
+    assert Counter(t for batch in encoded[1:] for t in batch) == Counter(
+        texts - old if change == "append" else texts
+    )
+    encoded.clear()
+    before = store.connection.total_changes
+    assert procedures(store, members, guard) == []
+    assert not encoded and store.connection.total_changes == before
+
+
+@pytest.mark.parametrize("failure", ["error", "incomplete"])
+def test_procedure_survives_encoder_failure_and_ordinary_recall_repairs(store, failure):
+    from living_memory.retrieval import memory_recall
+
+    members = records(store)
+    (owner, _), = procedures(store, members, RLock())
+
+    def unavailable(texts):
+        if failure == "error":
+            raise RuntimeError("offline")
+        return [[1., 0., 0.] for _ in texts[:-1]] + [[]]
+
+    store.set_chunk_embedder(unavailable)
+    taught = c.memory_teach(store, members[0].id, CORRECTION)
+    updated = store.get_node(owner.id)
+    assert taught.corrective_trace.id in updated.source_traces
+    assert CORRECTION in updated.content and members[0].content not in updated.content
+    assert store.list_node_chunks(owner.id) == []
+    memory_recall(store, "harbor inspection", scope=SCOPE)
+    check_windows(store, store.get_node(owner.id), LocalEmbeddingModel(backend="hash"))
+
+
+@pytest.mark.parametrize("change", ["owner", "replacement", "competing"])
+def test_procedural_writer_rechecks_sources_and_ownership(store, change):
+    guard = RLock()
+    members = records(store)
+    if change != "competing":
+        (owner, _), = procedures(store, members, guard)
+        members.append(store.append_trace("New cable.", members[0].context))
+    with preparing(store, guard) as (workers, entered, release, _):
+        work = workers.submit(procedures, store, members, guard)
+        assert entered.wait(10)
+        with MemoryStore(store.db_path) as writer:
+            if change == "owner":
+                c.memory_teach(writer, owner.id, CORRECTION)
+                preserved = writer.get_node(owner.id)
+            elif change == "replacement":
+                c.memory_teach(writer, members[0].id, CORRECTION)
+            else:
+                (owner, _), = procedures(writer, members[:3], guard)
+        release.set()
+        result = work.result(timeout=15)
+    if change == "owner":
+        assert result == [] and store.get_node(owner.id) == preserved
+        return
+    (current, created), = result
+    assert current.id == owner.id and not created
+    assert members[-1].content in current.content
+    if change == "replacement":
+        assert CORRECTION in current.content and members[0].content not in current.content
+    check_windows(store, current, LocalEmbeddingModel(backend="hash", dimensions=3))
+
+
+def test_procedural_edges_and_chunks_rollback_together(store, monkeypatch):
+    members = records(store)
+    procedures(store, members, RLock())
+    before = list(store.connection.iterdump())
+    connect = c._connect_schema_to_traces
+
+    def fail(*args):
+        connect(*args)
+        raise RuntimeError("edge failure")
+
+    monkeypatch.setattr(c, "_connect_schema_to_traces", fail)
+    with pytest.raises(RuntimeError, match="edge failure"):
+        c.memory_teach(store, members[0].id, CORRECTION)
+    assert list(store.connection.iterdump()) == before
