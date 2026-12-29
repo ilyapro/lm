@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from array import array
-from collections import Counter, OrderedDict, deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
@@ -34,6 +34,7 @@ from living_memory.embeddings import (
 )
 from living_memory.models import (
     content_identity,
+    duplicate_bearers,
     node_derivation_identity,
     node_materializer,
     node_materializer_sources,
@@ -2339,7 +2340,8 @@ class MemoryStore:
             if pending is not None and parent is None and pending.traces:
                 # A nested insert may be followed by feedback or another update.
                 # Compare its final row, once, in insertion order before commit.
-                current = self.get_nodes(key for key, node in pending.traces.items() if node is None)
+                nested = [key for key, node in pending.traces.items() if node is None]
+                current = self.get_nodes(nested) if nested else {}
                 for key, node in pending.traces.items():
                     self._retire_exact_copy_peers(node or current[key])
             body_complete = True
@@ -2361,7 +2363,8 @@ class MemoryStore:
         if pending is None:
             return
         if parent is not None:
-            parent.traces.update(dict.fromkeys(pending.traces))
+            for key in pending.traces:
+                parent.traces[key] = None
             parent.anchors.extend(pending.anchors)
             parent.active_meta.extend(pending.active_meta)
         elif not conn.in_transaction:
@@ -2730,7 +2733,7 @@ class MemoryStore:
         if pending is None:
             self._retire_exact_copy_peers(node)
         else:
-            pending.traces[node.id] = node
+            pending.traces.setdefault(node.id, node)
 
     def _retire_exact_copy_peers(self, node: Node) -> list[str]:
         """Retire active exact copies of ``node`` inside the caller's transaction.
@@ -2753,7 +2756,9 @@ class MemoryStore:
         ).fetchall()
         if not rows:
             return []
-        inputs = trace_inputs(self._conn, [node.id, *(row["id"] for row in rows)]) if node.level == "trace" else {}
+        inputs = {}
+        if node.level == "trace":
+            inputs = trace_inputs(self._conn, [node.id, *(row["id"] for row in rows)])
         duplicate_ids = []
         for index, row in enumerate(rows):
             peer = _node_from_row(row)
@@ -2964,23 +2969,19 @@ class MemoryStore:
                         "approach": approach,
                     },
                 )
-                self._retire_exact_copy_peers(rejected)
                 rejected_nodes.append(rejected)
-            self._stage_trace_copy(primary)
 
-        # Only a later same-content insert can retire an earlier row in this
-        # batch. Re-read just those rows so each returned Node keeps the
-        # persisted decay state; an ordinary batch has no readback at all.
-        batch = [primary, *rejected_nodes]
-        following = Counter(node.content for node in batch)
-        returned: list[Node] = []
-        for node in batch:
-            following[node.content] -= 1
-            refreshed = self.get_node(node.id) if following[node.content] else node
-            if refreshed is None:
-                raise RuntimeError("trace insert disappeared before return")
-            returned.append(refreshed)
-        return returned[0], returned[1:]
+            # The generated owner id is unique to this batch. Repetition within
+            # it keeps the last source. Cross-decision copies require the full
+            # decision comparison, including the primary's pending feedback.
+            bearers = duplicate_bearers(reversed(rejected_nodes))
+            for index, bearer in enumerate(bearers, 1):
+                if bearer is not None:
+                    old = rejected_nodes[-index]
+                    self._retire_copy(bearer, old.id, _content_fingerprint(old.content))
+                    rejected_nodes[-index] = self.get_node(old.id)
+            self._stage_trace_copy(primary)
+        return primary, rejected_nodes
 
     def create_trace(
         self,
@@ -12810,6 +12811,7 @@ class TraceInputs:
     alternatives: tuple[_DecisionInput, ...] = ()
     corrects: tuple[str, ...] = ()
     superseded_by: tuple[str, ...] = ()
+    rejected_for: tuple[tuple[str, str], ...] = ()
 
 
 def with_inputs(node: Node, inputs: Mapping[str, TraceInputs]) -> Node:
@@ -12829,28 +12831,36 @@ def trace_inputs(
     alternatives: dict[str, list[_DecisionInput]] = {}
     corrects: dict[str, list[str]] = {}
     superseded: dict[str, list[str]] = {}
+    rejected_for: dict[str, list[tuple[str, str]]] = {}
     for batch in _node_read_batches(ids):
         placeholders = ",".join("?" for _ in batch)
-        for endpoint, peer, groups in (
-            ("source_id", "target_id", corrects), ("target_id", "source_id", superseded),
+        for source, target, relation, raw in connection.execute(
+            f"""SELECT source_id, target_id, type, metadata
+                FROM connections INDEXED BY idx_connections_source_type
+                WHERE source_id IN ({placeholders}) AND type IN ('supersedes', 'contradicts')
+                ORDER BY source_id, target_id""", batch,
         ):
-            if lineage and groups is superseded:
-                continue
-            for key, other in connection.execute(
-                f"""SELECT {endpoint}, {peer} FROM connections
-                    WHERE {endpoint} IN ({placeholders}) AND {correction_sql()}
-                    ORDER BY {endpoint}, {peer}""", batch,
+            metadata = _connection_metadata(raw)
+            if is_correction(relation, metadata):
+                corrects.setdefault(source, []).append(target)
+            elif relation == "contradicts" and metadata.get("kind") == REJECTED_ALTERNATIVE_KIND:
+                rejected_for.setdefault(source, []).append((target, _json_dumps(metadata)))
+        if not lineage:
+            for target, source in connection.execute(
+                f"""SELECT target_id, source_id FROM connections INDEXED BY idx_connections_target_type
+                    WHERE target_id IN ({placeholders}) AND {correction_sql()}
+                    ORDER BY target_id, source_id""", batch,
             ):
-                groups.setdefault(key, []).append(other)
+                superseded.setdefault(target, []).append(source)
 
         rows = connection.execute(
             f"""SELECT c.target_id, c.metadata, n.*,
                    EXISTS (SELECT 1 FROM connections e
                            WHERE e.source_id = n.id AND e.type IN ('contradicts', 'supersedes')
-                             AND e.target_id <> c.target_id) AS shared,
+                             AND (e.type <> 'contradicts' OR e.target_id <> c.target_id)) AS shared,
                    EXISTS (SELECT 1 FROM connections e
                            WHERE e.target_id = n.id AND e.type IN ('contradicts', 'supersedes')) AS referenced
-                FROM connections c JOIN nodes n ON n.id = c.source_id
+                FROM connections c INDEXED BY idx_connections_target_type JOIN nodes n ON n.id = c.source_id
                 WHERE c.target_id IN ({placeholders}) AND c.type = 'contradicts'
                   AND (n.decayed = 0 OR (n.decay_reason = 'duplicate_content' AND EXISTS (
                       SELECT 1 FROM nodes p WHERE p.id = c.target_id AND p.decayed = 1)))
@@ -12876,8 +12886,9 @@ def trace_inputs(
         owner: TraceInputs(
             tuple(dict.fromkeys(alternatives.get(owner, ()))),
             tuple(corrects.get(owner, ())), tuple(superseded.get(owner, ())),
+            tuple(rejected_for.get(owner, ())),
         )
-        for owner in alternatives.keys() | corrects.keys() | superseded.keys()
+        for owner in alternatives.keys() | corrects.keys() | superseded.keys() | rejected_for.keys()
     }
 
 
@@ -12959,18 +12970,19 @@ def _duplicate_nodes_batch(
     def identity(node: Node):
         # Correction history changes validity, not the source of an exact copy.
         # Keep its lineage so a later teach can refresh owners of the prior copy.
-        node = with_inputs(replace(node, corrections=[]), inputs)
         owner = owners.get(node.id)
-        if owner in nodes and owner in inputs and any(
-            item.source_id == node.id and isinstance(item.source, tuple)
-            for item in inputs[owner].alternatives
-        ):
+        facts = inputs.get(node.id)
+        if (owner in nodes and owner in inputs and facts and len(facts.rejected_for) == 1
+                and facts.rejected_for[0][0] == owner):
             context = dict(node.context)
             del context["rejected_for"]
             node = replace(node, context=context, trace_inputs=(
-                content_identity(with_inputs(nodes[owner], inputs)), node.trace_inputs,
+                content_identity(with_inputs(nodes[owner], inputs)), facts.rejected_for[0][1],
+                replace(facts, rejected_for=()),
             ))
-        return content_identity(node)
+        else:
+            node = with_inputs(node, inputs)
+        return content_identity(replace(node, corrections=[]))
 
     identities = {key: identity(node) for key, node in originals.items()}
     for row, node in zip(matched_rows, peers, strict=True):
