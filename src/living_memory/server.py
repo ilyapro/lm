@@ -1609,9 +1609,10 @@ def _register_tools(
 
         When the ranked candidate pool holds more than the delivered results,
         an additive top-level ``recall_map`` describes the *residual*: a
-        handful of labelled clusters with counts, a medoid example and a
-        phrasing to ask with — what else memory holds for this task, as a plan
-        for the next recall. It never reorders or replaces ``results``, and it
+        handful of labelled clusters with counts. Read a representative via
+        ``memory_lookup(node_id=medoid.node_id, map_event_id=recall_event_id)``.
+        Use ``ask_hint`` to explore its topic with a new recall.
+        The map never reorders or replaces ``results``, and it
         is absent whenever there is no residual or nothing worth saying about
         it (``LM_RECALL_MAP=0`` removes it outright). Map construction and
         recording are optional: failures are logged and leave the selected

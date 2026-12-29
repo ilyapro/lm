@@ -153,7 +153,7 @@ def test_recall_map_rides_along_when_the_pool_leaves_a_residual(
         assert cluster["medoid"]["node_id"]
         assert cluster["ask_hint"]
         # The line an agent can paste into its own todo plan.
-        assert cluster["plan_item"].startswith(f"on touching {cluster['label']} -")
+        assert cluster["plan_item"] == f"if {cluster['label']}, lookup medoid+map_event_id"
 
     # The map describes the residual and nothing else: no delivered node is in it.
     delivered = {entry.get("node", entry)["id"] for entry in response["results"]}
