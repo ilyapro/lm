@@ -512,28 +512,22 @@ def _health_population(
     feedback = feedback_metrics(store, scope=normalized_scope)
     population = _population_summary(store, scope=normalized_scope, window_cutoff=window_cutoff)
 
-    trace_clauses = ["level = 'trace'", "decayed = 0"]
-    trace_params: list[Any] = []
-    if normalized_scope:
-        trace_clauses.append("scope = ?")
-        trace_params.append(normalized_scope)
-    trace_where = " AND ".join(trace_clauses)
-
     ages: list[float] = []
     density = _TraceDensity(store)
     now_epoch = now.timestamp()
-
     limit = int(top_stale)
-    stale: list[tuple[float, int, dict[str, Any]]] = []
-    # SQLite can hold malformed text even in an INTEGER column. Defer decoding
-    # such counts until the trace is known to be in the final selection.
+    stale = []
+
+    # SQLite can hold malformed text even in an INTEGER column. Read noninteger
+    # counts only for final winners, so rejected rows cannot fail decoding.
+    count_sql = "CASE WHEN typeof(access_count) = 'integer' THEN access_count END" if limit else "NULL"
+    scope_sql = " AND scope = ?" if normalized_scope else ""
     with closing(store.connection.execute(
         f"""
-        SELECT id, timestamp, last_accessed, rowid, content,
-               CASE WHEN typeof(access_count) != 'text' THEN access_count END
-        FROM nodes WHERE {trace_where}
+        SELECT id, timestamp, last_accessed, rowid, content, {count_sql}
+        FROM nodes WHERE level = 'trace' AND decayed = 0{scope_sql}
         """,
-        trace_params,
+        [normalized_scope] if normalized_scope else [],
     )) as age_rows:
         for node_id, created, accessed, rowid, content, count in age_rows:
             density.add(rowid, content)
@@ -553,13 +547,7 @@ def _health_population(
             if not limit or (len(stale) == limit and age <= stale[0][0]):
                 continue
             # At equal ages the latest arrival is evicted first.
-            entry = (age, -len(ages), {
-                "id": str(node_id),
-                "content_preview": str(content)[:120],
-                "timestamp": str(created),
-                "access_count": count,
-                "last_accessed": str(accessed) if accessed else None,
-            })
+            entry = (age, -len(ages), node_id, str(content)[:120], created, accessed, count, rowid)
             if len(stale) < limit:
                 heapq.heappush(stale, entry)
             else:
@@ -568,14 +556,20 @@ def _health_population(
     dedup = density.result()
 
     stale.sort(reverse=True)
-    for _, _, item in stale:
-        count = item["access_count"]
+    stale_rows = []
+    for _, _, node_id, preview, created, accessed, count, rowid in stale:
         if count is None:
             with closing(store.connection.execute(
-                "SELECT access_count FROM nodes WHERE id = ?", (item["id"],),
+                "SELECT access_count FROM nodes WHERE rowid = ?", (rowid,),
             )) as counts_cursor:
                 count = counts_cursor.fetchone()[0]
-        item["access_count"] = int(count)
+        stale_rows.append({
+            "id": str(node_id),
+            "content_preview": preview,
+            "timestamp": str(created),
+            "access_count": int(count),
+            "last_accessed": str(accessed) if accessed else None,
+        })
 
     counts = population["counts"]
     trace_counts = counts["by_level"]["trace"]
@@ -605,7 +599,7 @@ def _health_population(
             "decay_rate": decay_rate,
             "age_seconds_p50": ages[round(0.5 * (len(ages) - 1))] if ages else None,
             "age_seconds_p90": ages[round(0.9 * (len(ages) - 1))] if ages else None,
-            "top_stale": [item for _, _, item in stale],
+            "top_stale": stale_rows,
         },
         "retrieval_policy": policy,
         "retrieval_skew": skew,
