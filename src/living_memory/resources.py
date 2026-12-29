@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -523,10 +523,21 @@ def _health_population(
     density = _TraceDensity(store)
     now_epoch = now.timestamp()
 
-    def dated_traces() -> Iterator[tuple[str, float]]:
-        for row in age_rows:
-            density.add(row["rowid"], row["content"])
-            ref = row["last_accessed"] or row["timestamp"]
+    limit = int(top_stale)
+    stale: list[tuple[float, int, dict[str, Any]]] = []
+    # SQLite can hold malformed text even in an INTEGER column. Defer decoding
+    # such counts until the trace is known to be in the final selection.
+    with closing(store.connection.execute(
+        f"""
+        SELECT id, timestamp, last_accessed, rowid, content,
+               CASE WHEN typeof(access_count) != 'text' THEN access_count END
+        FROM nodes WHERE {trace_where}
+        """,
+        trace_params,
+    )) as age_rows:
+        for node_id, created, accessed, rowid, content, count in age_rows:
+            density.add(rowid, content)
+            ref = accessed or created
             if not ref:
                 continue
             text = str(ref)
@@ -539,36 +550,32 @@ def _health_population(
                     continue
             age = max(0.0, now_epoch - parsed.timestamp())
             ages.append(age)
-            yield str(row["id"]), age
-
-    with closing(store.connection.execute(
-        f"SELECT id, timestamp, last_accessed, rowid, content FROM nodes WHERE {trace_where}",
-        trace_params,
-    )) as age_rows:
-        if top_stale >= 1:
-            stale_ids = [
-                node_id for node_id, _ in heapq.nlargest(
-                    int(top_stale), dated_traces(), key=lambda item: item[1],
-                )
-            ]
-        else:
-            for _ in dated_traces():
-                pass
-            stale_ids = []
+            if not limit or (len(stale) == limit and age <= stale[0][0]):
+                continue
+            # At equal ages the latest arrival is evicted first.
+            entry = (age, -len(ages), {
+                "id": str(node_id),
+                "content_preview": str(content)[:120],
+                "timestamp": str(created),
+                "access_count": count,
+                "last_accessed": str(accessed) if accessed else None,
+            })
+            if len(stale) < limit:
+                heapq.heappush(stale, entry)
+            else:
+                heapq.heapreplace(stale, entry)
     ages.sort()
     dedup = density.result()
 
-    stale_rows: list[Any] = []
-    if stale_ids:
-        stale_rows = store.connection.execute(
-            f"""
-            SELECT nodes.id, content, timestamp, access_count, last_accessed
-            FROM json_each(?) AS selected JOIN nodes ON nodes.id = selected.value
-            WHERE {trace_where}
-            ORDER BY selected.key
-            """,
-            [json.dumps(stale_ids), *trace_params],
-        ).fetchall()
+    stale.sort(reverse=True)
+    for _, _, item in stale:
+        count = item["access_count"]
+        if count is None:
+            with closing(store.connection.execute(
+                "SELECT access_count FROM nodes WHERE id = ?", (item["id"],),
+            )) as counts_cursor:
+                count = counts_cursor.fetchone()[0]
+        item["access_count"] = int(count)
 
     counts = population["counts"]
     trace_counts = counts["by_level"]["trace"]
@@ -598,18 +605,7 @@ def _health_population(
             "decay_rate": decay_rate,
             "age_seconds_p50": ages[round(0.5 * (len(ages) - 1))] if ages else None,
             "age_seconds_p90": ages[round(0.9 * (len(ages) - 1))] if ages else None,
-            "top_stale": [
-                {
-                    "id": str(row["id"]),
-                    "content_preview": str(row["content"])[:120],
-                    "timestamp": str(row["timestamp"]),
-                    "access_count": int(row["access_count"]),
-                    "last_accessed": (
-                        str(row["last_accessed"]) if row["last_accessed"] else None
-                    ),
-                }
-                for row in stale_rows
-            ],
+            "top_stale": [item for _, _, item in stale],
         },
         "retrieval_policy": policy,
         "retrieval_skew": skew,
