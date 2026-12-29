@@ -1651,6 +1651,21 @@ def _json_each_after_parse_sql(column: str, *, text_only: bool) -> str:
     return f"json_each({source})"
 
 
+def _validation_json_sql(column: str) -> str:
+    """Return omitted JSON only when SQLite cannot certify a Python read.
+
+    The writer emits printable ASCII. SQLite also accepts invalid UTF-8,
+    stops at raw NUL and can read deeper trees and larger integers.
+    """
+    return (
+        f"CASE WHEN typeof({column}) != 'text' OR NOT json_valid({column})"
+        f" OR instr({column}, char(0)) OR {column} GLOB '*[^ -~]*' THEN {column}"
+        f" WHEN (SELECT count(*) FILTER (WHERE type IN ('object','array')) >= {sys.getrecursionlimit() // 2}"
+        f" OR max(type = 'integer' AND typeof(atom) != 'integer') FROM json_tree({column}))"
+        f" THEN {column} END AS check_{column}"
+    )
+
+
 def _knowledge_fields_sql(
     column: str, keys: tuple[str, ...], params: list[Any], *, strict: bool,
 ) -> str:
@@ -3433,7 +3448,7 @@ class MemoryStore:
 
     def get_node_knowledge(
         self, node_ids: Iterable[str], *, context_key: str | None = None,
-        for_recall: bool = False,
+        for_recall: bool = False, history: bool = True,
     ) -> dict[str, dict[str, Any]]:
         """Read exact content and stored validity without materializing Nodes.
 
@@ -3443,45 +3458,63 @@ class MemoryStore:
         and identity from the same snapshot. Its selected records must still
         reject malformed sources and vectors before recording consumption.
         """
-        fields = {"provenance": ("supersedes", "digest_version")}
-        if for_recall:
-            vector = "embedding" if self._node_embedding_column_present() else "NULL"
-            columns = (
-                " CASE WHEN NOT json_valid(source_traces) THEN source_traces END AS invalid_sources,"
-                f" CASE WHEN NOT json_valid({vector}) THEN {vector} END AS invalid_vector"
-            )
-        else:
-            columns = "level, content, scope, decayed"
+        fields = {"provenance": ("supersedes", "digest_version") if history else ("digest_version",)}
+        columns = ["id", "decay_reason"]
+        if history:
+            columns.append("corrections")
+        if not for_recall:
+            columns.extend(("level", "content", "scope", "decayed"))
+
+        checks = []
+        if for_recall or not history:
+            checks.append("source_traces")
+            if self._node_embedding_column_present():
+                checks.append("embedding")
+        if not history:
+            # Passage sources omit history but still require a readable source.
+            checks.extend(("corrections", "context"))
+            columns.extend((
+                "agent", "task", "timestamp", "last_accessed", "temporal_hint",
+                "created_at", "updated_at", "content_fingerprint",
+                "access_count", "usefulness_score", "confidence", "unique_agents",
+            ))
+        for column in checks:
+            columns.append(_validation_json_sql(column) if not history else
+                           f"CASE WHEN NOT json_valid({column}) THEN {column} END AS check_{column}")
         if context_key is not None:
             fields["context"] = (context_key,)
 
         params = []
         for column, keys in fields.items():
-            columns += ", " + _knowledge_fields_sql(
-                column, keys, params, strict=for_recall and column == "provenance",
-            )
+            columns.append(_knowledge_fields_sql(
+                column, keys, params, strict=(for_recall or not history) and column == "provenance",
+            ))
         nodes: dict[str, dict[str, Any]] = {}
         for chunk in _node_read_batches(node_ids):
             placeholders = ",".join("?" for _ in chunk)
             rows = self._conn.execute(
-                f"SELECT id, decay_reason, corrections, {columns}"
+                f"SELECT {', '.join(columns)}"
                 f" FROM nodes WHERE id IN ({placeholders}) ORDER BY id",
                 (*params, *chunk),
             ).fetchall()
             for row in rows:
                 node: dict[str, Any] = {"id": str(row["id"]), "decay_reason": row["decay_reason"]}
-                if for_recall:
-                    if row["invalid_sources"] is not None:
-                        _json_loads(row["invalid_sources"], [])
-                    if row["invalid_vector"] is not None:
-                        _json_loads(row["invalid_vector"], None)
-                else:
+                for column in checks:
+                    if (value := row[f"check_{column}"]) is not None:
+                        _json_loads(value, None)
+                if not history:
+                    int(row["access_count"])
+                    float(row["usefulness_score"])
+                    float(row["confidence"])
+                    int(row["unique_agents"])
+                if not for_recall:
                     node.update(level=row["level"], content=str(row["content"]),
                                 scope=str(row["scope"]), decayed=bool(row["decayed"]))
                 for column, keys in fields.items():
                     node[column] = _knowledge_fields(row, column, keys)
-                corrections = row["corrections"]
-                node["provenance"]["corrections"] = [] if corrections == "[]" else _json_loads(corrections, [])
+                if history:
+                    corrections = row["corrections"]
+                    node["provenance"]["corrections"] = [] if corrections == "[]" else _json_loads(corrections, [])
                 nodes[node["id"]] = node
         return nodes
 

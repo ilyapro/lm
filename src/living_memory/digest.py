@@ -17,8 +17,12 @@ def _version(*fields: Any) -> str:
     return hashlib.blake2s(json.dumps(fields, separators=(",", ":")).encode(), digest_size=16).hexdigest()
 
 
-def _source_version(node: Node) -> str:
-    return _version(node.id, node.scope, node.level, node.content, node.provenance.get("digest_version"))
+def _source_version(node: Node | dict[str, Any]) -> str:
+    def field(name: str) -> Any:
+        return getattr(node, name) if isinstance(node, Node) else node[name]
+
+    return _version(field("id"), field("scope"), field("level"), field("content"),
+                    field("provenance").get("digest_version"))
 
 
 def record_selections(
@@ -62,21 +66,23 @@ def _passage_reference(
 
 def passage_source(
     store: MemoryStore, plan: ScopePlan, node_id: str, version: str, passage: str, start: int | None,
-) -> tuple[Node, int] | None:
+) -> tuple[dict[str, Any], int] | None:
     """Read only the digest and its selected input within the caller's snapshot."""
-    def admitted(key: str) -> Node | None:
-        if plan.restricted and not plan.allows(store.get_node_scopes([key]).get(key, "")):
-            return None
-        return store.get_nodes([key], include_embedding=False).get(key)
+    def admitted(key: str) -> bool:
+        return not plan.restricted or plan.allows(store.get_node_scopes([key]).get(key, ""))
 
-    digest = admitted(node_id)
+    if not admitted(node_id):
+        return None
+    digest = store.get_nodes([node_id], include_embedding=False).get(node_id)
     if not digest:
         return None
     ref = _passage_reference(digest, version, passage, start)
     if ref is None:
         return None
     key, offset, expected = ref
-    source = admitted(key)
-    if not source or _source_version(source) != expected or not source.content.startswith(passage, offset):
+    if not admitted(key):
+        return None
+    source = store.get_node_knowledge([key], history=False).get(key)
+    if not source or _source_version(source) != expected or not source["content"].startswith(passage, offset):
         return None
     return source, offset

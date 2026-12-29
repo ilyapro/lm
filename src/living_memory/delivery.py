@@ -549,14 +549,12 @@ def knowledge_node(node: Node | Mapping[str, Any], *, history: bool = True) -> d
     if isinstance(node, Node):
         def get(key: str, default: Any = None) -> Any:
             return getattr(node, key, default)
-
-        corrections = node.corrections
     else:
         get = node.get
-        corrections = node["provenance"]["corrections"]
     provenance = get("provenance")
     validity = {}
     if history:
+        corrections = node.corrections if isinstance(node, Node) else provenance["corrections"]
         validity["corrections"] = _compact_corrections(corrections, DEFAULT_PROVENANCE_VALUE_MAX_CHARS)
         if "supersedes" in provenance:
             validity["supersedes"] = provenance["supersedes"]
