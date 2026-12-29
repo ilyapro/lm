@@ -1,0 +1,187 @@
+"""Public passage lookup follows one recorded copy at a time."""
+
+import asyncio
+
+from fastmcp import Client
+import pytest
+
+from living_memory import consolidation as c
+from living_memory.server import create_mcp_server
+
+
+SCOPE = "project:harbor"
+CLAIM = "The cobalt lamp signals that the pier gate is open."
+
+
+@pytest.fixture
+def mcp(tmp_path, monkeypatch):
+    for key, value in {
+        "LIVING_MEMORY_EMBEDDING_BACKEND": "hash",
+        "LIVING_MEMORY_CHUNK_TOKENIZER": "heuristic",
+        "LM_AUTO_CONSOLIDATE_POLICY": "off",
+        "LM_DECAY_SWEEP_INTERVAL_SEC": "0",
+        "LM_DELIVERY_SESSION_DEDUP": "0",
+        "LM_RECALL_MIN_SCORE": "off",
+        "LM_RECALL_MAP": "0",
+    }.items():
+        monkeypatch.setenv(key, value)
+    runtime = create_mcp_server(tmp_path / "harbor.sqlite")
+    try:
+        yield runtime
+    finally:
+        runtime.auto_consolidation.close()
+        runtime.memory_store.close()
+
+
+def cluster(store, *nodes, existing=None):
+    members = list(nodes)
+    return c._write_cluster_concept(
+        store, members[0].scope, c._SourceSelection(members, members, {}),
+        existing=existing, strategy="token-jaccard",
+    )
+
+
+async def lookup(client, **kwargs):
+    return (await client.call_tool("memory_lookup", kwargs)).data
+
+
+def ref(node, passage=CLAIM):
+    return {"node_id": node.id, "digest_version": node.provenance["digest_version"], "passage": passage}
+
+
+def test_shared_claim_and_independent_corrections(mcp):
+    store = mcp.memory_store
+    shared = store.append_trace(CLAIM + "\n\nCheck the tide chart.", {"scope": SCOPE},
+                                feedback={"usefulness_score": 1})
+    notes = [store.append_trace(f"Pier {i} inspects its own safety harness.", {"scope": SCOPE})
+             for i in range(6)]
+    owners = [cluster(store, note, shared) for note in notes]
+    ids = [node.id for node in owners]
+
+    async def scenario():
+        async with Client(mcp) as client:
+            reply = (await client.call_tool("memory_recall", {
+                "query": "pier gate cobalt lamp harness", "scope": SCOPE, "max_results": 10,
+            })).data
+            hits = [entry for entry in reply["results"] if entry["id"] in ids]
+            assert len(hits) == 6
+            for hit in hits:
+                assert CLAIM in hit["content"]
+                assert set(hit["provenance"]) == {"corrections", "digest_version"}
+                result = await lookup(client, node_id=hit["id"], scope=SCOPE, passage=CLAIM,
+                                      digest_version=hit["provenance"]["digest_version"])
+                source, = result["results"]
+                assert source["id"] == shared.id and source["content"] == shared.content
+                assert not source["decayed"] and not source["superseded"]
+
+            async def teach(key, text):
+                await client.call_tool("memory_teach", {
+                    "trace_id": key, "correction": text, "context": {"scope": SCOPE},
+                })
+
+            for i, key in enumerate(ids[:3]):
+                await teach(key, f"Use the separate report for pier {i}.")
+            history = (await lookup(client, node_ids=[*ids, shared.id]))["results"]
+            assert [r["superseded"] for r in history] == [True] * 3 + [False] * 4
+            assert all(CLAIM in r["content"] for r in history[3:])
+            await teach(source["id"], "The cobalt lamp reports battery power only.")
+            final = (await lookup(client, node_ids=[*ids, shared.id]))["results"]
+            assert final[-1]["content"] == shared.content and final[-1]["superseded"]
+            assert len(final[-1]["superseded_by"]) == 1
+            for node, entry, note in zip(owners[3:], final[3:-1], notes[3:], strict=True):
+                assert CLAIM not in entry["content"] and note.content in entry["content"]
+                assert not entry["decayed"] and not entry["superseded"]
+                assert not (await lookup(client, **ref(node)))["results"]
+                independent, = (await lookup(client, node_id=node.id, passage=note.content,
+                                               digest_version=entry["provenance"]["digest_version"]))["results"]
+                assert independent["id"] == note.id
+
+    asyncio.run(scenario())
+
+
+def test_exact_occurrence_versions_and_unverified_history(mcp):
+    store = mcp.memory_store
+    lead = store.append_trace("⚓ Вход закрыт.\n\n" + CLAIM, {"scope": SCOPE},
+                              feedback={"usefulness_score": 1})
+    extra = store.append_trace(CLAIM + "\n\nВход открыт.", {"scope": SCOPE})
+    node = cluster(store, lead, extra)
+    legacy = store.create_node(level="concept", content=node.content, context={"scope": SCOPE},
+                               provenance={"source_traces": [lead.id, extra.id]})
+    notice = cluster(store, store.append_trace("a" * 1400, {"scope": SCOPE}))
+    assert "digest_version" not in notice.provenance
+
+    async def scenario():
+        async with Client(mcp) as client:
+            args = ref(node)
+            for request in [
+                {**args, "node_id": legacy.id}, ref(node, "Вход"), ref(node, "вход открыт."),
+                ref(node, CLAIM + "\n\nВход"), {**args, "passage_start": 0},
+                {**args, "scope": "global"}, {**args, "digest_version": "unknown"},
+            ]:
+                assert await lookup(client, **request) == {"count": 0, "results": []}
+            for invalid in [{"digest_version": None}, {"node_ids": [lead.id]}, {"view": "full"},
+                            {"context_key": "task"}, {"map_event_id": "unused"}, {"passage": " "}]:
+                assert "error" in await lookup(client, **(args | invalid))
+            chosen, = (await lookup(client, **args))["results"]
+            assert chosen["id"] == lead.id
+            for offset, expected in [(node.content.index("Вход"), lead), (node.content.rindex("Вход"), extra)]:
+                result = await lookup(client, **ref(node, "Вход"), passage_start=offset)
+                assert result["source_start"] == expected.content.index("Вход")
+                assert result["results"][0]["id"] == expected.id
+            store.update_node(lead.id, content=lead.content + " Another condition.")
+            assert not (await lookup(client, **args))["results"]
+            store.update_node(node.id, content="Changed\n\n" + node.content)
+            assert not (await lookup(client, **ref(node, "открыт.")))["results"]
+
+    asyncio.run(scenario())
+
+
+def test_same_text_new_input_and_live_validity(mcp):
+    store = mcp.memory_store
+    a, b = [store.append_trace(CLAIM, {"scope": SCOPE, "agent": agent}) for agent in ("a", "b")]
+    node = cluster(store, a, b)
+    old = max(a.id, b.id)
+    other = b if old == a.id else a
+
+    async def scenario():
+        async with Client(mcp) as client:
+            assert (await lookup(client, **ref(node)))["results"][0]["id"] == old
+            current = cluster(store, other, existing=node)
+            assert current.content == node.content and current.id == node.id
+            assert not (await lookup(client, **ref(node)))["results"]
+            correction = store.append_trace("A restricted update.", {"scope": "project:other"})
+            store.create_connection(correction.id, other.id, "supersedes")
+            store.soft_delete_node(other.id)
+            item, = (await lookup(client, scope=SCOPE, **ref(current)))["results"]
+            assert item["id"] == other.id and item["decayed"] and item["superseded"]
+            assert item["superseded_by"] == [] and correction.id not in str(item)
+            broad, = (await lookup(client, **ref(current)))["results"]
+            assert broad["superseded_by"] == [correction.id]
+            store.update_node(other.id, context={"scope": "project:other"})
+            assert not (await lookup(client, **ref(current)))["results"]
+
+    asyncio.run(scenario())
+
+
+def test_promotion_stops_at_direct_concept_and_respects_both_scopes(mcp):
+    store = mcp.memory_store
+    trace = store.append_trace(CLAIM, {"scope": SCOPE})
+    local = cluster(store, trace)
+    remote = cluster(store, store.append_trace("Private log.", {"scope": "project:other"}))
+    promoted = c._write_global_promotion(store, [local, remote])
+
+    async def scenario():
+        async with Client(mcp) as client:
+            for scope in ("global", "project:other"):
+                assert await lookup(client, scope=scope, **ref(promoted)) == {"count": 0, "results": []}
+            assert not (await lookup(client, scope=SCOPE, **ref(promoted, "Private log.")))["results"]
+            concept, = (await lookup(client, scope=SCOPE, **ref(promoted)))["results"]
+            assert concept["id"] == local.id and "source_traces" not in str(concept)
+            origin, = (await lookup(client, node_id=concept["id"], scope=SCOPE, passage=CLAIM,
+                                    digest_version=concept["provenance"]["digest_version"]))["results"]
+            assert origin["id"] == trace.id
+            copy = store.append_trace(CLAIM, {"scope": SCOPE, "agent": "another"})
+            cluster(store, copy, existing=local)
+            assert not (await lookup(client, **ref(promoted)))["results"]
+
+    asyncio.run(scenario())
