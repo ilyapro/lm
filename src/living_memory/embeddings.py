@@ -696,58 +696,6 @@ class _CompactUnigramTokenizer:
     def _normalize_str(self, text: str) -> str:
         return self._precompiled.normalize_str(text) if self._precompiled is not None else text
 
-    def _align_normalized(self, seg: str) -> tuple[str, list[int], list[int]]:
-        norm = self._normalize_str(seg)
-        n_len = len(norm)
-        o_len = len(seg)
-        starts = [0] * n_len
-        ends = [0] * n_len
-        ni = 0
-        oi = 0
-        while ni < n_len and oi < o_len:
-            if norm[ni] == seg[oi]:
-                starts[ni] = oi
-                ends[ni] = oi + 1
-                ni += 1
-                oi += 1
-                continue
-            rep1 = self._normalize_str(seg[oi])
-            if rep1 == "":
-                oi += 1
-                continue
-            if norm.startswith(rep1, ni):
-                k = len(rep1)
-                for t in range(k):
-                    starts[ni + t] = oi
-                    ends[ni + t] = oi + 1
-                ni += k
-                oi += 1
-                continue
-            matched = False
-            for m in range(2, min(8, o_len - oi) + 1):
-                repm = self._normalize_str(seg[oi : oi + m])
-                if repm and norm.startswith(repm, ni):
-                    k = len(repm)
-                    # Match Rust NormalizedString shrink/expand alignment.
-                    span_end = oi + 1 if k == 1 else oi + m
-                    for t in range(k):
-                        starts[ni + t] = oi
-                        ends[ni + t] = span_end
-                    ni += k
-                    oi += m
-                    matched = True
-                    break
-            if not matched:
-                starts[ni] = oi
-                ends[ni] = min(o_len, oi + 1)
-                ni += 1
-                oi = min(o_len, oi + 1)
-        while ni < n_len:
-            starts[ni] = o_len
-            ends[ni] = o_len
-            ni += 1
-        return norm, starts, ends
-
     def _viterbi(self, piece: str) -> list[tuple[int, int, int]]:
         n = len(piece)
         if n == 0:
@@ -850,29 +798,27 @@ class _CompactUnigramTokenizer:
                     for tid, _, _ in self._viterbi("\u2581" + word):
                         ids.append(tid)
                 return
-            if norm == seg:
-                for match in _WS_NONEMPTY_RE.finditer(seg):
-                    wstart = seg_offset + match.start()
-                    word = match.group()
-                    for tid, s, e in self._viterbi("\u2581" + word):
-                        ids.append(tid)
-                        if s == 0 and e == 1:
-                            offs.append((wstart, wstart + 1))
-                        else:
-                            offs.append((wstart + (0 if s <= 1 else s - 1), wstart + e - 1))
-            else:
-                norm_s, n2os, n2oe = self._align_normalized(seg)
-                for match in _WS_NONEMPTY_RE.finditer(norm_s):
-                    ms = match.start()
-                    word = match.group()
-                    for tid, s, e in self._viterbi("\u2581" + word):
-                        ids.append(tid)
-                        if s == 0 and e == 1:
-                            offs.append((seg_offset + n2os[ms], seg_offset + n2oe[ms]))
-                        else:
-                            os_ = 0 if s <= 1 else s - 1
-                            oe_ = e - 1
-                            offs.append((seg_offset + n2os[ms + os_], seg_offset + n2oe[ms + oe_ - 1]))
+            # Use the normalizer's own source alignment. Replaying normalization
+            # one character at a time loses context for combining sequences.
+            alignment = None
+            if norm != seg:
+                from tokenizers import PreTokenizedString, Regex
+                from tokenizers.pre_tokenizers import Split
+
+                aligned = PreTokenizedString(seg)
+                aligned.normalize(self._precompiled.normalize)
+                Split(Regex(r"[\s\S]"), "isolated").pre_tokenize(aligned)
+                alignment = [offset for _, offset, _ in aligned.get_splits()]
+
+            for match in _WS_NONEMPTY_RE.finditer(norm):
+                for tid, s, e in self._viterbi("\u2581" + match.group()):
+                    ids.append(tid)
+                    # A standalone metaspace shares the first character.
+                    start = match.start() + max(0, s - 1)
+                    end = match.start() + max(1, e - 1)
+                    if alignment is not None:
+                        start, end = alignment[start][0], alignment[end - 1][1]
+                    offs.append((seg_offset + start, seg_offset + end))
 
         if self._added_re is None:
             emit_segment(text, 0)
