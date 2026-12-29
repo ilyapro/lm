@@ -233,9 +233,7 @@ def test_exact_copy_insert_retires_the_peer_and_returns_the_new_row(
         first = _create_node(store)
         second, statements = _trace_statements(store, lambda: _create_node(store))
 
-        # The only identity read left belongs to duplicate bookkeeping
-        # (_duplicate_nodes), not to a create_node readback of its insert.
-        assert len(_full_identity_reads(statements)) == 1
+        assert _full_identity_reads(statements) == []
         assert second == store.get_node(second.id)
         assert second.decayed is False
         retired = store.get_node(first.id)

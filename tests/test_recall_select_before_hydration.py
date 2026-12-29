@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from dataclasses import asdict
 from itertools import count
 from pathlib import Path
 from shutil import copyfile
 import sqlite3
 from typing import Any
+from unittest.mock import patch
 
 from fastmcp import Client
 import pytest
@@ -23,6 +25,13 @@ from living_memory.storage import MemoryStore, RecallCandidateNode
 
 QUERY = "harbor calibration"
 SCOPE = "project:harbor"
+
+
+@contextmanager
+def historical_twins(path):
+    """Seed simultaneously active exact copies to exercise collision handling on read."""
+    with MemoryStore(path) as store, patch.object(store, "_retire_exact_copy_peers", return_value=[]):
+        yield store
 
 
 @pytest.fixture(autouse=True)
@@ -197,7 +206,7 @@ def test_residual_copy_of_unique_winner_never_hydrates_residual(
 ) -> None:
     seed = tmp_path / "seed.db"
     vector = LocalEmbeddingModel().embed(QUERY)
-    with MemoryStore(seed) as store:
+    with historical_twins(seed) as store:
         with store.transaction():
             for i in range(12):
                 # record-05 duplicates record-00, but top-5 are all distinct so no replacement can occur.
@@ -239,7 +248,7 @@ def test_replacement_and_source_identity_parity_with_minimal_hydration(
 ) -> None:
     seed = tmp_path / f"seed-{case}.db"
     vector = LocalEmbeddingModel().embed(QUERY)
-    with MemoryStore(seed) as store:
+    with historical_twins(seed) as store:
         with store.transaction():
             for i in range(15):
                 content = f"{QUERY} {i}"
@@ -335,7 +344,7 @@ def test_delivery_resolves_collisions_without_residual_and_projects_stored_valid
 ) -> None:
     seed = tmp_path / "sources.db"
     vector = LocalEmbeddingModel().embed(QUERY)
-    with MemoryStore(seed) as store:
+    with historical_twins(seed) as store:
         for i, source in enumerate(("first", "other", "first", "unique", "independent", "legacy")):
             store.create_node(
                 level="trace", node_id=str(i), embedding=vector,
@@ -528,7 +537,7 @@ def test_colliding_residual_hydration_shares_read_snapshot(
 ) -> None:
     db_path = tmp_path / "snap.db"
     vector = LocalEmbeddingModel().embed(QUERY)
-    with MemoryStore(db_path) as store:
+    with historical_twins(db_path) as store:
         with store.transaction():
             store.create_node(
                 level="trace", node_id="a", content=f"{QUERY} shared",
@@ -593,7 +602,7 @@ def test_withheld_slots_and_gate_filtering_parity_without_residual_hydration(
     monkeypatch.setenv("LM_RECALL_GATE_FORM", gate_form)
     seed = tmp_path / f"seed-withheld-{gate_form}.db"
     weak_vec = LocalEmbeddingModel().embed("quartz pendulum orchestra")
-    with MemoryStore(seed) as store:
+    with historical_twins(seed) as store:
         with store.transaction():
             for i in range(10):
                 # Identical content across low-evidence nodes; withheld items cannot trigger twin replacement.

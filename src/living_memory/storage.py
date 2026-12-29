@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from array import array
-from collections import Counter, OrderedDict, deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
@@ -34,6 +34,7 @@ from living_memory.embeddings import (
 )
 from living_memory.models import (
     content_identity,
+    duplicate_bearers,
     node_derivation_identity,
     node_materializer,
     node_materializer_sources,
@@ -104,6 +105,10 @@ def _dead_connection_sql(alias: str = "") -> str:
         lambda m: (
             f"COALESCE(json_extract({m}, '$.kind'), '') "
             "NOT IN ('duplicate_content', 'derived_from')"
+            f" AND NOT ({prefix}type = 'contradicts'"
+            f" AND COALESCE(json_extract({m}, '$.kind'), '') = 'rejected_alternative'"
+            f" AND EXISTS (SELECT 1 FROM nodes p WHERE p.id IN ({prefix}source_id, {prefix}target_id)"
+            " AND p.decay_reason = 'duplicate_content'))"
         ),
     )
     return (
@@ -304,6 +309,9 @@ SCHEMA_DEDUP_CONTEXT_KEYS: tuple[str, ...] = (
 _SESSION_SCOPE_PREFIX = "session:"
 _SESSION_SCOPE_UPPER = "session;"
 
+_DUPLICATE_KIND_SQL = exact_metadata_sql(
+    "c.metadata", lambda m: f"json_extract({m}, '$.kind') = 'duplicate_content'",
+)
 # Keep malformed edge metadata in the candidate set. The reader's json_extract
 # must still raise for a matching endpoint, while index creation and unrelated
 # writes need to succeed on databases containing such rows.
@@ -1484,6 +1492,7 @@ class AnchorCorpusDelta:
 
 @dataclass(slots=True)
 class _TransactionDeltas:
+    traces: dict[str, Node | None] = field(default_factory=dict)
     anchors: list[AnchorCorpusDelta] = field(default_factory=list)
     active_meta: list[tuple[Any, ...]] = field(default_factory=list)
 
@@ -2335,6 +2344,8 @@ class MemoryStore:
         body_complete = False
         try:
             yield
+            if outer:
+                self.finalize_trace_copies()
             body_complete = True
             conn.execute(finish)
         except BaseException as error:
@@ -2354,6 +2365,8 @@ class MemoryStore:
         if pending is None:
             return
         if parent is not None:
+            for key in pending.traces:
+                parent.traces[key] = None
             parent.anchors.extend(pending.anchors)
             parent.active_meta.extend(pending.active_meta)
         elif not conn.in_transaction:
@@ -2699,7 +2712,7 @@ class MemoryStore:
         """
 
         with self.transaction():
-            return self._insert_node(
+            node = self._insert_node(
                 level=level,
                 content=content,
                 context=context,
@@ -2711,63 +2724,80 @@ class MemoryStore:
                 node_id=node_id,
                 timestamp=timestamp,
             )
+            if node.level == "trace":
+                self._stage_trace_copy(node)
+            else:
+                self._retire_exact_copy_peers(node)
+            return node
 
-    def _retire_exact_copy_peers(self, node: Node) -> list[str]:
-        """Retire active exact copies of ``node`` inside the caller's transaction.
+    def _stage_trace_copy(self, node: Node) -> None:
+        pending = self._pending_deltas
+        if pending is None:
+            self._retire_exact_copy_peers(node)
+        else:
+            pending.traces.setdefault(node.id, node)
 
-        Selection preserves the insertion contract: the first same-fingerprint
-        peer triggers one identity for ``node``, and every decoded peer gets its
-        own comparison. ``node`` is the bearer; each older copy decays with
-        ``duplicate_content`` and one technical ``related`` edge points to it.
-        Insertion and finalized recall feedback both call this, so identity
-        completed by feedback retires the copies it now matches. A decode, edge
-        or update failure rolls back the enclosing required write.
+    def finalize_trace_copies(self) -> None:
+        """Finish each staged trace once, before cadence reads or commit."""
+        pending = self._pending_deltas
+        if pending is not None:
+            for key, node in pending.traces.items():
+                self._retire_exact_copy_peers(node or key)
+            pending.traces.clear()
+
+    def _retire_exact_copy_peers(self, candidate: Node | str) -> list[str]:
+        """Retire earlier exact copies in the caller's transaction.
+
+        Standalone writes supply their RETURNING row. A nested insert may be
+        updated before commit, so resolve its final row only on collision.
         """
-
-        fingerprint = _content_fingerprint(node.content)
-        duplicate_ids = []
-        identity_ready = False
-        identity = None
-        for row in self._conn.execute(
+        node_id = candidate if isinstance(candidate, str) else candidate.id
+        rows = self._conn.execute(
             """
-            SELECT * FROM nodes
-            WHERE level = ?
-              AND scope = ?
-              AND content_fingerprint = ?
-              AND decayed = 0
-              AND id <> ?
+            SELECT peer.* FROM nodes n
+            JOIN nodes peer USING (level, scope, content_fingerprint)
+            WHERE n.id = ? AND n.decayed = 0 AND peer.decayed = 0 AND peer.rowid < n.rowid
             """,
-            (node.level, node.scope, fingerprint, node.id),
-        ).fetchall():
+            (node_id,),
+        ).fetchall()
+        if not rows:
+            return []
+        node = self.get_node(node_id) if isinstance(candidate, str) else candidate
+        if node is None:
+            raise RuntimeError("trace disappeared during copy comparison")
+        fingerprint = _content_fingerprint(node.content)
+        inputs = {}
+        if node.level == "trace":
+            inputs = trace_inputs(self._conn, [node.id, *(row["id"] for row in rows)])
+        duplicate_ids = []
+        for index, row in enumerate(rows):
             peer = _node_from_row(row)
-            if not identity_ready:
-                identity = content_identity(node)
-                identity_ready = True
-            if identity is not None and identity == content_identity(peer):
-                duplicate_ids.append(str(row["id"]))
+            if index == 0:
+                identity = content_identity(with_inputs(node, inputs))
+            if identity is not None and identity == content_identity(with_inputs(peer, inputs)):
+                duplicate_ids.append(peer.id)
 
-        now = _utc_now()
         for old_id in duplicate_ids:
-            self._insert_connection(
-                node.id,
-                old_id,
-                "related",
-                weight=1.0,
-                metadata={
-                    "kind": _DUPLICATE_CONTENT_KIND,
-                    "fingerprint": fingerprint,
-                },
-            )
-            self._conn.execute(
-                """
-                UPDATE nodes
-                SET decayed = 1, decay_reason = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (_DUPLICATE_CONTENT_DECAY_REASON, now, old_id),
-            )
-            self._delete_derived_embeddings(old_id)
+            self._retire_copy(node.id, old_id, fingerprint)
+            if node.id in inputs:
+                for new, old in zip(inputs[node.id].alternatives, inputs[old_id].alternatives, strict=True):
+                    if old.source_id != new.source_id:
+                        self._retire_copy(new.source_id, old.source_id, old.fingerprint)
         return duplicate_ids
+
+    def _retire_copy(self, new_id: str, old_id: str, fingerprint: str) -> None:
+        # This transaction already compared the pair, including the complete
+        # decision. Re-reading every sibling per edge would be quadratic.
+        self._write_connection(
+            new_id, old_id, "related", 1.0,
+            {"kind": _DUPLICATE_CONTENT_KIND, "fingerprint": fingerprint},
+            None, merge=False, validate_endpoints=False, verified_copy=True,
+        )
+        self._conn.execute(
+            "UPDATE nodes SET decayed = 1, decay_reason = ?, updated_at = ? WHERE id = ?",
+            (_DUPLICATE_CONTENT_DECAY_REASON, _utc_now(), old_id),
+        )
+        self._delete_derived_embeddings(old_id)
 
     def _insert_node(
         self,
@@ -2812,13 +2842,6 @@ class MemoryStore:
         new_id = node_id or new_ulid()
         fingerprint = _content_fingerprint(content)
 
-        # Identity is compared before embedding provenance joins the stored row,
-        # so keep that pre-write snapshot for the shared peer reconciliation.
-        candidate = Node(
-            id=new_id, level=level, content=content, context=context_data,
-            provenance=dict(provenance_data), source_traces=source_traces,
-            corrections=corrections, scope=scope,
-        )
         content_vector = None if embedding is None else copy_vector(embedding)
         vector = (
             copy_vector(representative_embedding)
@@ -2892,7 +2915,6 @@ class MemoryStore:
         elif vector:
             self._write_node_chunks(new_id, content, fingerprint, content_vector)
 
-        self._retire_exact_copy_peers(candidate)
         return _node_from_row(row)
 
     def append_trace(
@@ -2962,19 +2984,20 @@ class MemoryStore:
                 )
                 rejected_nodes.append(rejected)
 
-        # Only a later same-content insert can retire an earlier row in this
-        # batch. Re-read just those rows so each returned Node keeps the
-        # persisted decay state; an ordinary batch has no readback at all.
-        batch = [primary, *rejected_nodes]
-        following = Counter(node.content for node in batch)
-        returned: list[Node] = []
-        for node in batch:
-            following[node.content] -= 1
-            refreshed = self.get_node(node.id) if following[node.content] else node
-            if refreshed is None:
-                raise RuntimeError("trace insert disappeared before return")
-            returned.append(refreshed)
-        return returned[0], returned[1:]
+            # The generated owner id is unique to this batch. Repetition within
+            # it keeps the last source. Cross-decision copies require the full
+            # decision comparison, including the primary's pending feedback.
+            bearers = duplicate_bearers(reversed(rejected_nodes))
+            for index, bearer in enumerate(bearers, 1):
+                if bearer is not None:
+                    old = rejected_nodes[-index]
+                    self._retire_copy(bearer, old.id, _content_fingerprint(old.content))
+                    refreshed = self.get_node(old.id)
+                    if refreshed is None:
+                        raise RuntimeError("trace insert disappeared before return")
+                    rejected_nodes[-index] = refreshed
+            self._stage_trace_copy(primary)
+        return primary, rejected_nodes
 
     def create_trace(
         self,
@@ -4103,7 +4126,7 @@ class MemoryStore:
     def _write_connection(
         self, source_id: str, target_id: str, relation_type: ConnectionType,
         weight: float, metadata_data: dict[str, Any], existing: tuple[float, str] | None,
-        *, merge: bool, validate_endpoints: bool, batch: bool = False,
+        *, merge: bool, validate_endpoints: bool, batch: bool = False, verified_copy: bool = False,
     ) -> sqlite3.Row | None:
         """Return the written row, or None when the existing row is retained."""
         previous_json = metadata_json = None
@@ -4176,9 +4199,9 @@ class MemoryStore:
                         now,
                     ),
                 ).fetchone()
-            duplicate = copy_marker and any(
+            duplicate = copy_marker and (verified_copy or any(
                 node.id == source_id for node in self.list_duplicate_replacements(target_id)
-            )
+            ))
             if correction or duplicate:
                 self._follow_replacement_with_anchor_edges(source_id, target_id, now=now)
             return row
@@ -12789,6 +12812,113 @@ def _row_value(row: sqlite3.Row, column: str, default: Any = None) -> Any:
         return default
 
 
+@dataclass(frozen=True, slots=True)
+class _DecisionInput:
+    metadata: str
+    source: str | tuple
+    source_id: str = field(compare=False)
+    fingerprint: str = field(compare=False)
+
+
+@dataclass(frozen=True, slots=True)
+class TraceInputs:
+    alternatives: tuple[_DecisionInput, ...] = ()
+    corrects: tuple[str, ...] = ()
+    superseded_by: tuple[str, ...] = ()
+    rejected_for: tuple[tuple[str, str], ...] = ()
+
+
+def with_inputs(node: Node, inputs: Mapping[str, TraceInputs]) -> Node:
+    return replace(node, trace_inputs=(inputs[node.id],)) if node.id in inputs else node
+
+
+def trace_inputs(
+    connection: sqlite3.Connection, ids: Iterable[str], *, lineage: bool = False,
+) -> dict[str, TraceInputs]:
+    """Compare direct evidence only for colliding traces.
+
+    Within their respective decisions, compare private alternatives by source
+    and ordered edge facts. Shared or corrected evidence retains its own id.
+    Lineage ignores subsequent corrections of a copy, so teach can still
+    refresh knowledge derived from its predecessors.
+    """
+    alternatives: dict[str, list[_DecisionInput]] = {}
+    corrects: dict[str, list[str]] = {}
+    superseded: dict[str, list[str]] = {}
+    rejected_for: dict[str, list[tuple[str, str]]] = {}
+    for batch in _node_read_batches(ids):
+        placeholders = ",".join("?" for _ in batch)
+        for source, target, relation, raw in connection.execute(
+            f"""SELECT source_id, target_id, type, metadata
+                FROM connections INDEXED BY idx_connections_source_type
+                WHERE source_id IN ({placeholders}) AND type IN ('supersedes', 'contradicts')
+                ORDER BY source_id, target_id""", batch,
+        ):
+            metadata = _connection_metadata(raw)
+            if is_correction(relation, metadata):
+                corrects.setdefault(source, []).append(target)
+            elif relation == "contradicts" and metadata.get("kind") == REJECTED_ALTERNATIVE_KIND:
+                rejected_for.setdefault(source, []).append((target, _json_dumps(metadata)))
+        if not lineage:
+            for target, source in connection.execute(
+                f"""SELECT target_id, source_id FROM connections INDEXED BY idx_connections_target_type
+                    WHERE target_id IN ({placeholders}) AND {correction_sql()}
+                    ORDER BY target_id, source_id""", batch,
+            ):
+                superseded.setdefault(target, []).append(source)
+
+        rows = connection.execute(
+            f"""SELECT c.target_id, c.source_id, c.metadata, n.*,
+                   EXISTS (SELECT 1 FROM connections e
+                           WHERE e.source_id = n.id AND e.type IN ('contradicts', 'supersedes')
+                             AND (e.type <> 'contradicts' OR e.target_id <> c.target_id)) AS shared,
+                   EXISTS (SELECT 1 FROM connections e
+                           WHERE e.target_id = n.id AND e.type IN ('contradicts', 'supersedes')) AS referenced
+                FROM connections c INDEXED BY idx_connections_target_type
+                JOIN nodes p ON p.id = c.target_id
+                LEFT JOIN nodes n ON n.id = c.source_id AND n.scope = p.scope
+                WHERE c.target_id IN ({placeholders}) AND c.type = 'contradicts'
+                  AND (n.id IS NULL OR n.decayed = 0 OR (
+                      n.decay_reason = 'duplicate_content' AND p.decayed = 1
+                      -- Reconstruct the ordered decision without copies already
+                      -- replaced by a sibling inside that same decision.
+                      AND NOT EXISTS (
+                          SELECT 1 FROM connections c
+                          CROSS JOIN connections sibling ON sibling.source_id = c.source_id
+                          WHERE c.target_id = n.id AND c.type = 'related' AND {_DUPLICATE_KIND_SQL}
+                            AND sibling.target_id = p.id AND sibling.type = 'contradicts'
+                      )
+                  ))
+                ORDER BY c.target_id, c.weight DESC, c.created_at DESC, c.rowid""",
+            batch,
+        )
+        for row in rows:
+            metadata = _connection_metadata(row["metadata"])
+            if metadata.get("kind") != REJECTED_ALTERNATIVE_KIND:
+                continue
+            owner = row["target_id"]
+            source_id = row["source_id"]
+            key, fingerprint = source_id, ""
+            if row["level"] == "trace" and not row["shared"] and not row["referenced"]:
+                source = _node_for_output(row)
+                if (source.context.get("is_rejected_alternative") is True
+                        and source.context.get("rejected_for") == owner):
+                    del source.context["rejected_for"]
+                    key = content_identity(source)
+                    fingerprint = _content_fingerprint(source.content)
+            alternatives.setdefault(owner, []).append(_DecisionInput(
+                _json_dumps(metadata), key, source_id, fingerprint,
+            ))
+    return {
+        owner: TraceInputs(
+            tuple(alternatives.get(owner, ())),
+            tuple(corrects.get(owner, ())), tuple(superseded.get(owner, ())),
+            tuple(rejected_for.get(owner, ())),
+        )
+        for owner in alternatives.keys() | corrects.keys() | superseded.keys() | rejected_for.keys()
+    }
+
+
 def duplicate_replacements(connection: sqlite3.Connection, node_id: str) -> list[Node]:
     """Read exact duplicate successors without opening or migrating a store.
 
@@ -12815,9 +12945,6 @@ def _duplicate_nodes_batch(
     endpoint, peer = ("target_id", "source_id") if successors else ("source_id", "target_id")
     live = "AND n.decayed = 0" if successors else ""
     candidates = f"AND {_DUPLICATE_CANDIDATE_SQL}" if successors else ""
-    duplicate_kind = exact_metadata_sql(
-        "c.metadata", lambda m: f"json_extract({m}, '$.kind') = 'duplicate_content'",
-    )
     matched_rows: list[sqlite3.Row] = []
     matched_endpoints: set[str] = set()
     for batch in _node_read_batches(ids, batch_size=900):
@@ -12828,7 +12955,7 @@ def _duplicate_nodes_batch(
             FROM connections c JOIN nodes n ON n.id = c.{peer}
             WHERE c.{endpoint} IN ({placeholders}) AND c.{peer} <> c.{endpoint} {live}
               AND c.type IN ('related', 'supersedes')
-              AND {duplicate_kind} {candidates}
+              AND {_DUPLICATE_KIND_SQL} {candidates}
             ORDER BY c.weight DESC, c.created_at DESC
             """,
             batch,
@@ -12838,7 +12965,7 @@ def _duplicate_nodes_batch(
             matched_endpoints.add(str(row["_dup_endpoint_id"]))
     if not matched_rows:
         return result
-    identities: dict[str, tuple[str, Any]] = {}
+    originals = {}
     for batch in _node_read_batches(matched_endpoints, batch_size=900):
         if len(batch) == 1:
             node_rows = connection.execute("SELECT * FROM nodes WHERE id = ?", (batch[0],)).fetchall()
@@ -12848,19 +12975,44 @@ def _duplicate_nodes_batch(
                 f"SELECT * FROM nodes WHERE id IN ({placeholders})", batch,
             ).fetchall()
         for row in node_rows:
-            original = _node_from_row(row)
-            # Correction history changes validity, not the source of an exact copy.
-            # Keep its lineage so a later teach can refresh owners of the prior copy.
-            identity = content_identity(replace(original, corrections=[]))
-            if identity is not None:
-                identities[original.id] = (original.level, identity)
-    for row in matched_rows:
-        endpoint_id = str(row["_dup_endpoint_id"])
+            originals[row["id"]] = _node_from_row(row)
+    peers = [_node_from_row(row) for row in matched_rows]
+    nodes = {**originals, **{node.id: node for node in peers}}
+    # An alternative can follow a replacement across generated owner ids only
+    # when the two decisions and their ordered sources still agree.
+    owners = {
+        node.id: owner for node in nodes.values()
+        if node.context.get("is_rejected_alternative") is True
+        and isinstance(owner := node.context.get("rejected_for"), str)
+    }
+    for batch in _node_read_batches(owners.values()):
+        placeholders = ",".join("?" for _ in batch)
+        for row in connection.execute(f"SELECT * FROM nodes WHERE id IN ({placeholders})", batch):
+            nodes[row["id"]] = _node_from_row(row)
+    inputs = trace_inputs(connection, (n.id for n in nodes.values() if n.level == "trace"), lineage=True)
+
+    def identity(node: Node):
+        # Correction history changes validity, not the source of an exact copy.
+        # Keep its lineage so a later teach can refresh owners of the prior copy.
+        owner = owners.get(node.id)
+        facts = inputs.get(node.id)
+        if (owner in nodes and owner in inputs and facts and len(facts.rejected_for) == 1
+                and facts.rejected_for[0][0] == owner):
+            context = dict(node.context)
+            del context["rejected_for"]
+            node = replace(node, context=context, trace_inputs=(
+                content_identity(with_inputs(nodes[owner], inputs)), facts.rejected_for[0][1],
+                replace(facts, rejected_for=()),
+            ))
+        else:
+            node = with_inputs(node, inputs)
+        return content_identity(replace(node, corrections=[]))
+
+    identities = {key: identity(node) for key, node in originals.items()}
+    for row, node in zip(matched_rows, peers, strict=True):
+        endpoint_id = row["_dup_endpoint_id"]
         expected = identities.get(endpoint_id)
-        if expected is None:
-            continue
-        node = _node_from_row(row)
-        if node.level == expected[0] and content_identity(replace(node, corrections=[])) == expected[1]:
+        if expected is not None and node.level == originals[endpoint_id].level and identity(node) == expected:
             result[endpoint_id].append(node)
     return result
 

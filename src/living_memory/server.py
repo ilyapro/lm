@@ -1377,7 +1377,9 @@ def _register_tools(
                         alternatives_considered=alternatives,
                     )
                     rejected_alternatives = [rejected.id for rejected in rejected_nodes]
-                indexing = _index_written_traces(store, [node, *rejected_nodes], prepared)
+                indexing = _index_written_traces(
+                    store, [node, *(n for n in rejected_nodes if not n.decayed)], prepared,
+                )
                 # Resolve explicit evidence before inferring consumption from prose.
                 marks = None
                 if has_explicit_marks(used, irrelevant):
@@ -1677,7 +1679,10 @@ def _register_tools(
                     relevance = recall_service.last_query_relevance
                     assert relevance is not None
                     hydrated_nodes.update(recall_service._hydrate_nodes(to_load, relevance.plan))
-                return [hydrated_nodes.get(node.id, node) for node in nodes]
+                inputs = storage_module.trace_inputs(
+                    store.connection, (node.id for node in nodes if node.level == "trace"),
+                )
+                return [storage_module.with_inputs(hydrated_nodes.get(n.id, n), inputs) for n in nodes]
 
             def resolved(results: list[RecallResult]) -> list[RecallResult]:
                 return [
@@ -2560,6 +2565,8 @@ def _record_auto_consolidation_if_due(
     last_trace_id: str, admitted_traces: int = 1,
 ) -> tuple[int, str | None] | None:
     """Record only crossed intervals, using the trace identity as the pending mark."""
+    # Required write work must finish before the optional active-count read.
+    store.finalize_trace_copies()
     if scheduler is None:
         return None
     try:

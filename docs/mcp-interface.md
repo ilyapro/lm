@@ -111,9 +111,9 @@ stdio, SSE, and in-memory transports).
 
 For exact copies of ordinary knowledge, a nonblank caller-unique string
 `session_id` identifies the same session across transports. Both write-time
-copy retirement (including the reconciliation that runs after required recall
-feedback finalizes provenance) and recall compare the remaining source context
-and provenance as before. Each write retains its own ID and original transport
+copy retirement and recall compare the remaining source context, provenance
+and direct decision evidence. Each write compares the completed trace after
+required recall feedback within its transaction. Each write retains its own ID and original transport
 stamp. Without an explicit nonblank string `session_id`, the transport stays
 part of the source comparison.
 
@@ -306,8 +306,12 @@ primary trace with a `contradicts` edge whose metadata includes
 response adds `rejected_alternatives: ["node id", ...]`. Rejected alternatives
 reuse the primary trace scope and task, set
 `context.is_rejected_alternative: true`, and start with confidence no greater
-than half of the primary trace confidence. Omitting the field preserves the
-previous response shape.
+than half of the primary trace confidence. Different ordered alternatives or
+reasons distinguish decisions with otherwise identical text and sources.
+Omitting the field leaves prior decisions available. Repeating an entire
+decision replaces matching private alternatives with it. Shared or corrected
+evidence retains its identity. Lookup by the original IDs still returns the
+historical records.
 
 ### `memory_teach`
 

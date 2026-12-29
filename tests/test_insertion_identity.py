@@ -79,12 +79,9 @@ def test_candidate_identity_is_computed_once_per_nonempty_peer_set(writer, peer_
     with patch.object(storage, "content_identity", measured):
         target = write({**context, "source_slot": twin_slot if twin_slot is not None else 999})
     twins = [peers[twin_slot]] if twin_slot is not None else []
-    # Each duplicate edge independently validates both stored endpoints.
     expected = Counter({peer: 1 for peer in peers})
     if peer_count:
         expected[target] = 1
-    if twins:
-        expected.update([target, *twins])
     assert calls == expected
     assert_outcome(store, target, peers, twins)
 
@@ -149,7 +146,7 @@ def test_peer_decode_precedes_lazy_identity_even_for_unknown_derivations(tmp_pat
             else:
                 with pytest.raises(TypeError, match="list indices"):
                     insert()
-        expected = []
+        expected = [("decode", "candidate")]  # INSERT RETURNING supplies the stored identity.
         for i, peer in enumerate(peers):
             expected.append(("decode", peer))
             if i == broken_index:
@@ -159,7 +156,6 @@ def test_peer_decode_precedes_lazy_identity_even_for_unknown_derivations(tmp_pat
             if not unknown:
                 expected.append(("identity", peer))
         if broken_index is None:
-            expected.append(("decode", "candidate"))  # create_node returns the stored node.
             assert_outcome(store, "candidate", peers)
         else:
             assert list(store.connection.iterdump()) == before
@@ -217,3 +213,113 @@ def test_insertion_keeps_full_source_identity(tmp_path, distinction):
         target = store.create_node(**second).id
         twins = [peer] if distinction in ("bookkeeping", "known_derivation") else []
         assert_outcome(store, target, [peer], twins)
+
+
+def test_direct_insert_compares_stored_embedding_provenance(tmp_path):
+    with storage.MemoryStore(tmp_path / "memory.sqlite3") as store:
+        plain = store.append_trace(CONTENT, CONTEXT)
+        args = dict(level="trace", content=CONTENT, context=CONTEXT,
+                    embedding=storage.EncodedVector([1.0, 0.0], "test:2"))
+        encoded = store.create_node(**args)
+        assert not store.get_node(plain.id).decayed
+        repeated = store.create_node(**args)
+        assert not store.get_node(plain.id).decayed
+        assert store.list_duplicate_replacements(encoded.id) == [repeated]
+
+
+def test_direct_composition_uses_only_committed_savepoints(tmp_path):
+    from living_memory.feedback import apply_pending_recall_feedback
+
+    with storage.MemoryStore(tmp_path / "memory.sqlite3") as store:
+        first = store.append_trace(CONTENT, CONTEXT)
+        source = store.append_trace("Independent evidence", CONTEXT)
+        with store.transaction():
+            with pytest.raises(RuntimeError, match="abandoned"):
+                with store.transaction():
+                    store.append_trace(CONTENT, CONTEXT)
+                    raise RuntimeError("abandoned")
+            store.record_recall_event(
+                query=source.content, scope=source.scope, ambient_context=CONTEXT,
+                results=[{"node_id": source.id}],
+            )
+            later = store.append_trace(CONTENT, CONTEXT)
+            assert not store.get_node(first.id).decayed
+            applied = apply_pending_recall_feedback(store, later, reinforce_results=False)
+            assert applied.trace.source_traces == [source.id]
+        assert {n.id for n in store.list_nodes()} == {first.id, later.id, source.id}
+        assert not store.list_connections()
+
+
+@pytest.mark.parametrize("difference", ["reason", "order", "scope", "source", "shared", "correction"])
+def test_direct_decisions_require_matching_owned_evidence(tmp_path, difference):
+    from living_memory.scope import resolve_scope
+
+    options = [{"approach": "Monday", "reason": "Closed"}, {"approach": "Tuesday", "reason": "Busy"}]
+    with storage.MemoryStore(tmp_path / "memory.sqlite3") as store:
+        def write(context):
+            return store.append_trace_with_rejected_alternatives(CONTENT, context, alternatives_considered=options)
+
+        first, (a, b) = write(CONTEXT)
+        context = dict(CONTEXT)
+        if difference == "reason":
+            options[0]["reason"] = "Unsafe"
+        elif difference == "order":
+            options.reverse()
+        elif difference == "scope":
+            context["scope"] = "project:elsewhere"
+        elif difference == "source":
+            context["agent"] = "independent"
+        elif difference == "shared":
+            other = store.append_trace("Another decision", CONTEXT)
+            edge, = store.list_connections(source_id=a.id)
+            store.create_connection(a.id, other.id, "contradicts", metadata=edge.metadata)
+        else:
+            correction = store.append_trace("Office reopens", {"scope": "project:elsewhere"})
+            store.create_connection(correction.id, a.id, "supersedes")
+        second, (c, d) = write(context)
+        assert not any(store.get_node(n.id).decayed for n in (first, second, a, b, c, d))
+        plan = resolve_scope(scope=first.scope)
+        reasons = store.rejected_alternative_reasons([first.id, second.id], plan)
+        assert {item.source_id for item in reasons[first.id]} == {a.id, b.id}
+        assert (second.id in reasons) == (difference != "scope")
+        store.create_connection(second.id, first.id, "related", metadata={"kind": "duplicate_content"})
+        assert not store.list_duplicate_replacements(first.id)
+
+
+def test_paired_anchors_follow_the_same_decision_and_survive_cleanup(tmp_path):
+    from living_memory import query_anchors
+
+    with storage.MemoryStore(tmp_path / "memory.sqlite3") as store:
+        def write():
+            return store.append_trace_with_rejected_alternatives(CONTENT, CONTEXT, alternatives_considered=[
+                {"approach": "Monday", "reason": "Closed"}, {"approach": "Tuesday", "reason": "Busy"},
+            ])
+
+        first, alternatives = write()
+        before = [first, *alternatives]
+        anchor = query_anchors.upsert_anchor(store, "schedule", first.scope, [1.0, 0.0], [n.id for n in before]).anchor
+        second, repeated = write()
+        after = [second, *repeated]
+        assert {e.target_id for e in store.list_query_anchor_edges(anchor_id=anchor.id)} == {n.id for n in after}
+        store.purge_decayed_connections()
+        for old, new in zip(before, after, strict=True):
+            assert [n.id for n in store.list_duplicate_replacements(old.id)] == [new.id]
+            assert store.get_node(old.id).decay_reason == "duplicate_content"
+
+
+def test_interleaved_repeats_keep_their_order_and_copy_lineage_after_cleanup(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "_utc_now", lambda: "2030-01-01T00:00:00Z")
+    with storage.MemoryStore(tmp_path / "memory.sqlite3") as store:
+        a = {"approach": "Monday", "reason": "Closed"}
+        b = {"approach": "Tuesday", "reason": "Busy"}
+        first, (retired, tuesday, monday) = store.append_trace_with_rejected_alternatives(
+            CONTENT, CONTEXT, alternatives_considered=[a, b, a],
+        )
+        store.purge_decayed_connections()
+        assert store.list_duplicate_replacements(retired.id) == [monday]
+        second, (new_tuesday, new_monday) = store.append_trace_with_rejected_alternatives(
+            CONTENT, CONTEXT, alternatives_considered=[b, a],
+        )
+        store.purge_decayed_connections()
+        for old, new in ((first, second), (tuesday, new_tuesday), (monday, new_monday)):
+            assert store.list_duplicate_replacements(old.id) == [new]

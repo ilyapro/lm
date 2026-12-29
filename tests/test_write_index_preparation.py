@@ -221,7 +221,9 @@ def test_apply_uses_current_feedback_and_scope_after_preparation(mcp, monkeypatc
                 old = await call(peer, "memory_lookup", node_id=original)
                 assert old["results"][0]["superseded"]
             else:
-                assert store.get_node(concurrent.id).decayed
+                independent = store.get_node(concurrent.id)
+                assert not independent.decayed and not independent.source_traces
+                assert current.source_traces == [original]
                 assert current.scope == "global"
             assert_current_chunks(store, current.id, contents[0])
 

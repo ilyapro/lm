@@ -36,8 +36,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from living_memory.models import Node, content_identity  # noqa: E402
+from living_memory.models import content_identity  # noqa: E402
 from living_memory.relations import correction_sql  # noqa: E402
+from living_memory.storage import _node_for_output, _node_read_batches, trace_inputs, with_inputs  # noqa: E402
 
 PROGRAM = "lm_collapse_copies.py"
 DECAY_REASON = "duplicate_content"
@@ -69,69 +70,62 @@ def connect(path: str, read_only: bool) -> sqlite3.Connection:
     return connection
 
 
-def _json(raw, default):
-    try:
-        value = json.loads(raw) if raw else default
-    except (TypeError, ValueError):
-        return default
-    return value if isinstance(value, type(default)) else default
-
-
 def find_groups(connection: sqlite3.Connection) -> list[dict]:
     """Return copy groups: ``{"keep": row, "copies": [row...], "basis": [...]}``."""
 
-    rows = connection.execute(
-        """
-        SELECT id, level, scope, content, context, provenance, source_traces, corrections,
-               access_count, last_accessed, usefulness_score, updated_at
-        FROM nodes WHERE decayed = 0
-        """
-    ).fetchall()
-    superseded = {
-        row[0]
-        for row in connection.execute(
-            f"SELECT DISTINCT target_id FROM connections WHERE {correction_sql()}"
-        )
-    }
-    by_id = {row["id"]: row for row in rows}
-    fingerprints: dict[str, str] = {}
-    buckets: dict[tuple, list[str]] = {}
-    for row in rows:
-        fingerprint = hashlib.sha256(row["content"].encode("utf-8")).hexdigest()
-        fingerprints[row["id"]] = fingerprint
-        node = Node(
-            id=row["id"],
-            level=row["level"],
-            scope=row["scope"],
-            content=row["content"],
-            context=_json(row["context"], {}),
-            provenance=_json(row["provenance"], {}),
-            source_traces=_json(row["source_traces"], []),
-            corrections=_json(row["corrections"], []),
-        )
-        identity = content_identity(node)
-        if identity is not None:
-            buckets.setdefault((node.level, identity), []).append(node.id)
+    by_id = {}
+    fingerprints = {}
+    candidates = {}
+    for row in connection.execute(
+        """SELECT id, level, scope, content, access_count, last_accessed, usefulness_score, updated_at
+           FROM nodes WHERE decayed = 0"""
+    ):
+        key = row["id"]
+        by_id[key] = row
+        fingerprints[key] = hashlib.sha256(row["content"].encode("utf-8")).hexdigest()
+        candidates.setdefault((row["level"], row["scope"], fingerprints[key]), []).append(key)
+
+    collisions = [key for group in candidates.values() if len(group) > 1 for key in group]
+    inputs = trace_inputs(connection, (key for key in collisions if by_id[key]["level"] == "trace"))
+    buckets = {}
+    corrected = set()
+    for batch in _node_read_batches(collisions):
+        placeholders = ",".join("?" for _ in batch)
+        corrected.update(row[0] for row in connection.execute(
+            f"SELECT target_id FROM connections WHERE target_id IN ({placeholders}) AND {correction_sql()}",
+            batch,
+        ))
+        for row in connection.execute(f"SELECT * FROM nodes WHERE id IN ({placeholders})", batch):
+            node = _node_for_output(row)
+            if node.corrections:
+                corrected.add(node.id)
+            identity = content_identity(with_inputs(node, inputs))
+            if identity is not None:
+                buckets.setdefault((node.level, identity), []).append(node.id)
 
     def rank(node_id: str) -> tuple:
         row = by_id[node_id]
-        updatable = not _json(row["corrections"], []) and node_id not in superseded
-        return (updatable, int(row["access_count"] or 0), row["updated_at"] or "", node_id)
+        return (node_id not in corrected, int(row["access_count"] or 0), row["updated_at"] or "", node_id)
 
     groups = []
+
+    def add_group(ordered):
+        groups.append({
+            "keep": by_id[ordered[0]],
+            "copies": [by_id[key] for key in ordered[1:]],
+            "basis": ["content"],
+            "fingerprints": fingerprints,
+        })
+
     for members in buckets.values():
         if len(members) < 2:
             continue
         ordered = sorted(members, key=rank, reverse=True)
-        keep = by_id[ordered[0]]
-        groups.append(
-            {
-                "keep": keep,
-                "copies": [by_id[node_id] for node_id in ordered[1:]],
-                "basis": ["content"],
-                "fingerprints": fingerprints,
-            }
-        )
+        add_group(ordered)
+        if ordered[0] in inputs:
+            for items in zip(*(inputs[key].alternatives for key in ordered), strict=True):
+                if items[0].source_id != items[1].source_id:
+                    add_group([item.source_id for item in items])
     groups.sort(key=lambda group: (-len(group["copies"]), group["keep"]["scope"], group["keep"]["id"]))
     return groups
 
@@ -256,6 +250,7 @@ def main(argv=None) -> int:
         return 2
     connection = connect(args.database, read_only=not args.apply)
     try:
+        connection.execute("BEGIN IMMEDIATE" if args.apply else "BEGIN")
         groups = find_groups(connection)
         summary = report(groups, limit=args.show)
         if args.apply:
