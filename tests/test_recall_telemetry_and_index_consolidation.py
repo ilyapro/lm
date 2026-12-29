@@ -945,14 +945,14 @@ def test_map_observation_expiry_in_probe_order(tmp_path: Path, legacy: bool) -> 
         summary = store.recall_telemetry_prune_summary(**opts)
         assert summary["counts"]["recall_map_observations"] == (5 if legacy else 7)
         # The old orphan qualifies twice, but owns one position.
-        for batch in (
+        batches = [
             {("offer", "old"), ("offer", "gone")},
             {("offer", "missing")},
             {("recall", "old"), ("recall", "gone")},
-            set() if legacy else {("lookup", "gone"), ("lookup", "mixed")},
-        ):
-            if not batch:
-                continue
+        ]
+        if not legacy:
+            batches.append({("lookup", "gone"), ("lookup", "mixed")})
+        for batch in batches:
             before = kept()
             assert store.next_recall_telemetry_prune_delay(**opts) == 0
             assert store.prune_recall_telemetry(limit=len(batch), **opts)["recall_map_observations"] == len(batch)
@@ -967,28 +967,36 @@ def test_map_observations_recheck_only_selected_positions(tmp_path: Path, monkey
     path = tmp_path / "race.sqlite3"
     with MemoryStore(path) as store:
         conn = store.connection
+        add_event = "INSERT INTO recall_events(id, query, created_at) VALUES (?, 'q', ?)"
         with conn:
+            conn.execute(add_event, ("switch", _iso(now)))
             conn.executemany(
                 "INSERT INTO recall_map_observations(action, event_id, offered_at) VALUES (?, ?, ?)",
-                [("offer", "both", _iso(now - timedelta(days=15))), ("recall", "revived", None),
-                 ("lookup", "found", None), ("offer", "orphan", None)],
+                [
+                    ("offer", "switch", _iso(now - timedelta(days=15))),
+                    ("offer", "revived", None),
+                    ("recall", "revived", None),
+                    ("lookup", "found", None),
+                ],
             )
-        opts = dict(max_age_days=14, now=now)
-        assert store.recall_telemetry_prune_summary(**opts)["counts"]["recall_map_observations"] == 4
         transaction = store.transaction
 
         def before_write(*, immediate=False):
             if immediate:
                 with closing(sqlite3.connect(path)) as writer, writer:
-                    writer.execute("INSERT INTO recall_events(id, query, created_at) VALUES ('revived', 'q', ?)", (_iso(now),))
+                    writer.execute(add_event, ("revived", _iso(now)))
                     writer.execute("INSERT INTO recall_lookup_events VALUES ('found', 'n', ?, NULL)", (_hist_iso(now),))
-                    writer.execute("UPDATE recall_map_observations SET offered_at = ? WHERE event_id = 'both'", (_iso(now),))
+                    # The expired offer is now fresh but orphaned.
+                    writer.execute("DELETE FROM recall_events WHERE id = 'switch'")
+                    writer.execute("UPDATE recall_map_observations SET offered_at = ? WHERE event_id = 'switch'",
+                                   (_iso(now),))
                     writer.execute("INSERT INTO recall_map_observations(action, event_id) VALUES ('lookup', 'new')")
             return transaction(immediate=immediate)
 
         monkeypatch.setattr(store, "transaction", before_write)
-        assert store.prune_recall_telemetry(**opts)["recall_map_observations"] == 2
-        assert {r[0] for r in conn.execute("SELECT event_id FROM recall_map_observations")} == {"revived", "found", "new"}
+        assert store.prune_recall_telemetry(max_age_days=14, now=now)["recall_map_observations"] == 1
+        kept = conn.execute("SELECT event_id FROM recall_map_observations ORDER BY position")
+        assert [r[0] for r in kept] == ["revived", "revived", "found", "new"]
 
 
 def test_rejected_mark_expiry_tracks_the_first_unprotected_timestamp(tmp_path: Path) -> None:
