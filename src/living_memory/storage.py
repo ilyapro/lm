@@ -2041,6 +2041,9 @@ class _RecallGraphEdgeCache:
             self._total_edges += edge_count
 
 
+_TokenizedTrigger = tuple[str, str, frozenset[str]]
+
+
 class _SchemaTriggersCache:
     """Compact revision-keyed cache of live ``(node_id, trigger)`` pairs."""
 
@@ -2054,14 +2057,14 @@ class _SchemaTriggersCache:
         self.all_triggers = all_triggers
         self.by_scope = by_scope
         self._tokens_policy: bool | None = None
-        self._tokens_by_scope: dict[str | None, tuple[tuple[str, frozenset[str]], ...]] = {}
+        self._tokens_by_scope: dict[str | None, tuple[_TokenizedTrigger, ...]] = {}
 
     def tokenized(
         self,
         scope: str | None,
         *,
         cyrillic: bool,
-    ) -> tuple[tuple[str, frozenset[str]], ...]:
+    ) -> tuple[_TokenizedTrigger, ...]:
         if self._tokens_policy != cyrillic:
             self._tokens_by_scope.clear()
             self._tokens_policy = cyrillic
@@ -2072,14 +2075,14 @@ class _SchemaTriggersCache:
         if not pairs:
             return ()
         seen: dict[str, frozenset[str]] = {}
-        entries: list[tuple[str, frozenset[str]]] = []
+        entries: list[_TokenizedTrigger] = []
         for node_id, trigger in pairs:
             tokens = seen.get(trigger)
             if tokens is None:
                 tokens = frozenset(distinct_evidence_tokens(trigger, cyrillic=cyrillic))
                 seen[trigger] = tokens
             if tokens:
-                entries.append((node_id, tokens))
+                entries.append((node_id, trigger, tokens))
         result = tuple(entries)
         self._tokens_by_scope[scope] = result
         return result

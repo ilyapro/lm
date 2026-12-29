@@ -2040,6 +2040,14 @@ def surface_words(text: str) -> list[str]:
     return [word.casefold() for word in _TOKEN_RE.findall(text.replace("_", " "))]
 
 
+def trigger_title(text: str) -> tuple[str, ...]:
+    """Keep ordered operands and direction words, even when search skips them."""
+    return tuple(
+        word if word in _EVIDENCE_STOP_WORDS else _canonical_token(word)
+        for word in _raw_tokens(_evidence_text(text))
+    )
+
+
 def distinct_evidence_tokens(text: str, *, cyrillic: bool | None = None) -> set[str]:
     """Canonical evidence terms, processing each distinct surface form once."""
     forms = set(_raw_tokens(_evidence_text(text)))

@@ -576,6 +576,13 @@ define permissions and restrictions; neither a nonempty result nor
 `level:schema` creates authority. A schema preserves a useful recipe as a whole;
 its storage level does not establish that the procedure applies now.
 
+Ordinary recall can find a procedure by overlapping words, even within a
+longer question. To claim full query coverage, a trigger must match the
+normalized title in order, including repeated steps and direction words.
+The optional `LM_RECALL_SCHEMA_TRIGGER=name` mode uses the same check for
+title priority. A paraphrase or a reversed procedure can still surface through
+content similarity. Check the actual steps and direction before use.
+
 A nonempty recall neither forbids nor replaces necessary checks of changeable
 claims against current sources. For example, after recalling a historical
 service overview, read the current overview or code when the task requires it.
