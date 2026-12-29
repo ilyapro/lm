@@ -362,6 +362,11 @@ _CHUNK_SCOPE_REVISION_VERSION = "6"
 _LEGACY_CHUNK_SCOPE_REVISION_VERSIONS = ("4", "5")
 
 
+def _valid_pending_revision(value: str) -> bool:
+    # Metadata stores SQLite integer counters as text.
+    return isinstance(value, str) and len(value) <= 19 and value.isascii() and value.isdecimal()
+
+
 def _chunk_revision_write(scopes: str, *, chunked_ids: str | None = None) -> str:
     # Every source mutation affects repair discovery, including chunkless
     # sources, so both the all-scope counter and the mutated scopes' pending
@@ -7194,7 +7199,7 @@ class MemoryStore:
                 "WHERE pending.key = 'pending_chunk_revision'",
                 (_CHUNK_SCOPE_REVISION_FORMAT, _CHUNK_SCOPE_REVISION_VERSION),
             ).fetchone()
-            return (row[0], (int(row[1]),)) if row else None
+            return (row[0], (int(row[1]),)) if row and _valid_pending_revision(row[1]) else None
 
         names = tuple(dict.fromkeys(scopes))
         keys = [
@@ -7209,12 +7214,12 @@ class MemoryStore:
         if version == _CHUNK_SCOPE_REVISION_VERSION:
             # Migration seeds every existing scope. First insertion creates a
             # counter for a new scope, so an absent scope has stable revision 0.
-            return version, tuple(
-                int(values.get(_PENDING_SCOPE_REVISION_PREFIX + scope, 0))
-                for scope in names
-            )
+            counters = [values.get(_PENDING_SCOPE_REVISION_PREFIX + scope, "0") for scope in names]
+            if not all(map(_valid_pending_revision, counters)):
+                return None
+            return version, tuple(map(int, counters))
         all_scopes = values.get("pending_chunk_revision")
-        if version in _LEGACY_CHUNK_SCOPE_REVISION_VERSIONS and all_scopes is not None:
+        if version in _LEGACY_CHUNK_SCOPE_REVISION_VERSIONS and _valid_pending_revision(all_scopes):
             return version, (int(all_scopes),) * len(names)
         return None
 
@@ -7227,7 +7232,7 @@ class MemoryStore:
             "SELECT key, value FROM metadata WHERE key >= ? AND key < ? LIMIT ?",
             (_PENDING_SCOPE_REVISION_PREFIX, "pending_scope_revision;", limit + 1),
         ):
-            if len(revisions) == limit or not value.isdecimal():
+            if len(revisions) == limit or not _valid_pending_revision(value):
                 return None
             revisions[key[len(_PENDING_SCOPE_REVISION_PREFIX):]] = int(value)
         return revisions

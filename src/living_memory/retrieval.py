@@ -191,6 +191,7 @@ LAZY_CHUNK_SCOPE_LIMIT = 4096
 LEGACY_PASSAGE_MAX_CHARS = 32_768
 LEGACY_PASSAGE_MAX_CHUNKS = 32
 
+
 @dataclass(frozen=True, slots=True)
 class _ChunkReadiness:
     encoder: str | None
@@ -211,7 +212,7 @@ class _ChunkReadiness:
         advances = 0
         for scope, value in current.items():
             step = value - previous.get(scope, 0)
-            if step < 0:
+            if not 0 <= step <= delta:
                 return None
             advances += step
             if step or scope not in previous or scope in self.pending:
@@ -2210,8 +2211,9 @@ class MemoryRecallService:
             previous = self._complete_chunk_plans.pop(scopes, None) if cacheable else None
             revisions = None
             probes = scopes
-            if (identity and previous and previous.encoder == encoder_id
-                    and previous.identity[0] == identity[0]):
+            reuse = (identity and previous and previous.encoder == encoder_id
+                     and previous.identity[0] == identity[0])
+            if reuse:
                 if previous.identity == identity:
                     if not previous.pending:
                         self._complete_chunk_plans[scopes] = previous
@@ -2223,10 +2225,12 @@ class MemoryRecallService:
                     if revisions is not None:
                         probes = previous.changed_scopes(identity[1][0], revisions) or scopes
 
-            remaining = set()
+            remaining: set[str] = set()
             if probes == (None,):
                 pending = discover(None)
-                if not pending and identity and revisions is None:
+                if pending or not identity:
+                    return pending
+                if not reuse:
                     revisions = self.store.all_pending_scope_revisions(identity[0], LAZY_CHUNK_SCOPE_LIMIT)
             else:
                 def positions() -> Iterator[tuple[str, str]]:
@@ -2241,7 +2245,7 @@ class MemoryRecallService:
                     limit, positions(),
                     key=lambda position: (after is not None and position <= after, *position),
                 )
-            if identity and (not pending or (revisions is not None and remaining)):
+            if identity and (not pending or revisions is not None):
                 self._complete_chunk_plans[scopes] = _ChunkReadiness(
                     encoder_id, identity, revisions, frozenset(remaining),
                 )
