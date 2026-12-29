@@ -305,3 +305,21 @@ def test_paired_anchors_follow_the_same_decision_and_survive_cleanup(tmp_path):
         for old, new in zip(before, after, strict=True):
             assert [n.id for n in store.list_duplicate_replacements(old.id)] == [new.id]
             assert store.get_node(old.id).decay_reason == "duplicate_content"
+
+
+def test_interleaved_repeats_keep_their_order_and_copy_lineage_after_cleanup(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "_utc_now", lambda: "2030-01-01T00:00:00Z")
+    with storage.MemoryStore(tmp_path / "memory.sqlite3") as store:
+        a = {"approach": "Monday", "reason": "Closed"}
+        b = {"approach": "Tuesday", "reason": "Busy"}
+        first, (retired, tuesday, monday) = store.append_trace_with_rejected_alternatives(
+            CONTENT, CONTEXT, alternatives_considered=[a, b, a],
+        )
+        store.purge_decayed_connections()
+        assert store.list_duplicate_replacements(retired.id) == [monday]
+        second, (new_tuesday, new_monday) = store.append_trace_with_rejected_alternatives(
+            CONTENT, CONTEXT, alternatives_considered=[b, a],
+        )
+        store.purge_decayed_connections()
+        for old, new in ((first, second), (tuesday, new_tuesday), (monday, new_monday)):
+            assert store.list_duplicate_replacements(old.id) == [new]

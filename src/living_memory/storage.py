@@ -107,7 +107,7 @@ def _dead_connection_sql(alias: str = "") -> str:
             "NOT IN ('duplicate_content', 'derived_from')"
             f" AND NOT ({prefix}type = 'contradicts'"
             f" AND COALESCE(json_extract({m}, '$.kind'), '') = 'rejected_alternative'"
-            f" AND EXISTS (SELECT 1 FROM nodes p WHERE p.id = {prefix}target_id"
+            f" AND EXISTS (SELECT 1 FROM nodes p WHERE p.id IN ({prefix}source_id, {prefix}target_id)"
             " AND p.decay_reason = 'duplicate_content'))"
         ),
     )
@@ -309,6 +309,9 @@ SCHEMA_DEDUP_CONTEXT_KEYS: tuple[str, ...] = (
 _SESSION_SCOPE_PREFIX = "session:"
 _SESSION_SCOPE_UPPER = "session;"
 
+_DUPLICATE_KIND_SQL = exact_metadata_sql(
+    "c.metadata", lambda m: f"json_extract({m}, '$.kind') = 'duplicate_content'",
+)
 # Keep malformed edge metadata in the candidate set. The reader's json_extract
 # must still raise for a matching endpoint, while index creation and unrelated
 # writes need to succeed on databases containing such rows.
@@ -12875,7 +12878,17 @@ def trace_inputs(
                 JOIN nodes p ON p.id = c.target_id
                 LEFT JOIN nodes n ON n.id = c.source_id AND n.scope = p.scope
                 WHERE c.target_id IN ({placeholders}) AND c.type = 'contradicts'
-                  AND (n.id IS NULL OR n.decayed = 0 OR (n.decay_reason = 'duplicate_content' AND p.decayed = 1))
+                  AND (n.id IS NULL OR n.decayed = 0 OR (
+                      n.decay_reason = 'duplicate_content' AND p.decayed = 1
+                      -- Reconstruct the ordered decision without copies already
+                      -- replaced by a sibling inside that same decision.
+                      AND NOT EXISTS (
+                          SELECT 1 FROM connections c
+                          CROSS JOIN connections sibling ON sibling.source_id = c.source_id
+                          WHERE c.target_id = n.id AND c.type = 'related' AND {_DUPLICATE_KIND_SQL}
+                            AND sibling.target_id = p.id AND sibling.type = 'contradicts'
+                      )
+                  ))
                 ORDER BY c.target_id, c.weight DESC, c.created_at DESC, c.rowid""",
             batch,
         )
@@ -12898,7 +12911,7 @@ def trace_inputs(
             ))
     return {
         owner: TraceInputs(
-            tuple(dict.fromkeys(alternatives.get(owner, ()))),
+            tuple(alternatives.get(owner, ())),
             tuple(corrects.get(owner, ())), tuple(superseded.get(owner, ())),
             tuple(rejected_for.get(owner, ())),
         )
@@ -12932,9 +12945,6 @@ def _duplicate_nodes_batch(
     endpoint, peer = ("target_id", "source_id") if successors else ("source_id", "target_id")
     live = "AND n.decayed = 0" if successors else ""
     candidates = f"AND {_DUPLICATE_CANDIDATE_SQL}" if successors else ""
-    duplicate_kind = exact_metadata_sql(
-        "c.metadata", lambda m: f"json_extract({m}, '$.kind') = 'duplicate_content'",
-    )
     matched_rows: list[sqlite3.Row] = []
     matched_endpoints: set[str] = set()
     for batch in _node_read_batches(ids, batch_size=900):
@@ -12945,7 +12955,7 @@ def _duplicate_nodes_batch(
             FROM connections c JOIN nodes n ON n.id = c.{peer}
             WHERE c.{endpoint} IN ({placeholders}) AND c.{peer} <> c.{endpoint} {live}
               AND c.type IN ('related', 'supersedes')
-              AND {duplicate_kind} {candidates}
+              AND {_DUPLICATE_KIND_SQL} {candidates}
             ORDER BY c.weight DESC, c.created_at DESC
             """,
             batch,
