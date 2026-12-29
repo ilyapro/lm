@@ -292,6 +292,30 @@ corrections remain addressable history with their own decay flags. An empty
 list never cancels known supersession; missing or out-of-scope corrections
 supply neither links nor text. Without a requested scope, links can cross scopes.
 
+When a digest has `provenance.digest_version`, inspect a disputed phrase
+directly. Copy an exact, unique substring of one passage from the result.
+For example, after a recall scoped to `project:harbor`, use
+
+```python
+memory_lookup(node_id=item["id"], scope="project:harbor",
+              digest_version=item["provenance"]["digest_version"],
+              passage="The cobalt lamp signals that the pier gate is open.")
+```
+
+Read `results[0]` for the direct input's id, entire content and current
+validity. The quote begins at `source_start` in that content. For a repeated
+quote add `passage_start`, its zero-based character offset in the full digest.
+Use ordinary id lookup to check the full text and version after a snippet.
+A promoted digest can point to another concept. Repeat with that concept's
+own id and version only if needed. Keep the same scope on each call.
+An empty result leaves the source unverified. Older digests can lack a
+version entirely. A similar phrase cannot prove who supplied it.
+
+Decide whether the error is in the source or in how the digest combines
+claims. Teach only the chosen id. Correcting a digest leaves its sources
+independent. Correcting a shared trace refreshes dependent knowledge and
+keeps the original addressable as history.
+
 Semantic similarity retrieves and ranks knowledge; it does not establish that
 claims are identical or corrected. Duplicate selection and delivery require
 exact content with matching scope and recorded source identity. A different
@@ -397,7 +421,7 @@ under the store guard. These boundaries establish independent read availability
 during preparation, not a general production latency or speedup guarantee.
 
 Exact-id lookup preserves the complete original content. `context_key` adds
-one original context field; `view="full"` returns all stored node fields plus
+one original context field; `view="full"` returns diagnostic node fields plus
 the same relation-derived validity. Knowledge reads project content, identity,
 stored validity and the selected context value directly from storage, without
 materializing a full node or decoding unrelated metadata in Python. Relation

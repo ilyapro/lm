@@ -864,13 +864,46 @@ return full, unchanged `content`, `id`, `level`, `scope`, `decayed`,
 long text) in request order under `results`. They omit unrelated `context`,
 stats, and provenance history. `context_key="procedure"` adds only that
 original field under `context`; an absent key yields `{}`. `view="full"`
-returns the complete stored node, and cannot be combined with `context_key`.
+returns the diagnostic node, and cannot be combined with `context_key`.
 Invalid selectors return an `error` without recording a lookup event. Id
 fetches list unknown ids under `missing`, ignore `level`, and include decayed
 nodes. A `scope` passed alongside ids verifies instead of filtering:
 mismatching nodes stay in `results` and are reported under
 `scope_mismatches`. Combining ids with context filters is rejected with an
 `error`.
+
+**Inspect one digest passage.** For a result with `provenance.digest_version`,
+pass the digest's `node_id`, that value as `digest_version`, an exact literal
+`passage` and the same read scope. For example:
+
+```python
+memory_lookup(node_id=item["id"], digest_version=item["provenance"]["digest_version"],
+              passage="Check the tide chart.", scope="project:harbor")
+```
+
+Choose a unique quote within one copied range, omitting excerpt markers.
+For repeats supply `passage_start`, the zero-based Unicode character offset
+in the full digest. After an excerpt, ordinary id lookup supplies that text.
+Check its version before using its offsets. Use this selector alone, without
+batch ids, filters, context, full view or map feedback.
+
+The result contains at most one direct input. Check that the quote occurs
+at `source_start` in `results[0].content`. Read the entire content, `id`,
+`level`, `scope`, `decayed`, `decay_reason`, `superseded` and `superseded_by`
+together. A promotion can select a project concept. Follow that concept's
+own version and offset for another hop if needed. The selection identifies
+the actual copy, even if other inputs contain identical text. It makes no
+claim about authorship or authority. Correct the digest if its combination
+is wrong. Teach the source id only if that source itself needs correction.
+
+This inspection uses one read snapshot and earns no lookup credit. Scope
+filters both nodes and correction links using recall's hierarchy. Omitting
+scope permits broad reads. Stored correction bodies and the internal range
+map stay out of this response. The map also stays out of diagnostic views.
+Ambiguous, missing, changed or excluded references return empty `results`.
+Materialization records selections with the digest. Legacy text and generated
+notices without a verified selection have no version. Reading never guesses
+an origin or triggers reconstruction.
 
 An id fetch is also a usage signal. The request is recorded in
 `recall_lookup_events` (every id asked for, resolved or not; no access counter
