@@ -37,6 +37,7 @@ from living_memory.embeddings import (
     _CYRILLIC_STEM_SYNONYMS,
     _DEFAULT_CANONICAL_TOKEN,
     _EVIDENCE_STOP_WORDS,
+    _LEXICAL_IDENTIFIER_RE,
     _SYNONYMS,
     EncodedVector,
     LocalEmbeddingModel,
@@ -46,6 +47,7 @@ from living_memory.embeddings import (
     cyrillic_prefix_terms,
     cyrillic_stem_enabled,
     distinct_evidence_tokens,
+    lexical_identifiers,
     repair_search_terms,
     tokenize,
     trim_process_heap,
@@ -3800,7 +3802,6 @@ def _is_causal_query(query: str) -> bool:
     )
 
 
-_LEXICAL_IDENTIFIER_RE = re.compile(r"\w+(?:[-/._]\w+)+")
 _IDENTIFIER_SEPARATORS = ("-", "/", ".", "_")
 _IDENTIFIER_NON_UNDERSCORE_SEPS = "-/."
 
@@ -3857,7 +3858,7 @@ def _lexical_terms(text: str) -> set[str]:
     """
 
     terms = distinct_evidence_tokens(text)
-    terms.update(identifier.casefold() for identifier in _LEXICAL_IDENTIFIER_RE.findall(text))
+    terms.update(lexical_identifiers(text))
     return terms
 
 
@@ -3986,10 +3987,7 @@ class _LexicalMatcher:
                     if ident in folded and _has_maximal_identifier(content, folded, ident):
                         matched.add(ident)
             elif any(ident in folded for ident in ident_terms):
-                for found in _LEXICAL_IDENTIFIER_RE.findall(content):
-                    cf = found.casefold()
-                    if cf in self.query_terms:
-                        matched.add(cf)
+                matched.update(self.query_terms.intersection(lexical_identifiers(content)))
 
         prefix_entries = self._ascii_prefix_entries if is_ascii else self._prefix_entries
         if not prefix_entries or len(matched) == self.term_count:

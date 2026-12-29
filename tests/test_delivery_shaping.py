@@ -897,8 +897,8 @@ def test_distinct_query_pairs_break_word_ties_in_source_order(evidence) -> None:
     ("the", "field", "the"),
 ])
 def test_lexical_excerpt_evidence(query, other, winner):
-    first = other + " example"
-    second = winner + " constraint"
+    first = other + " example passage"
+    second = winner + " constraint passage"
     if query in {"ae", "v2", "the"}:
         # Neither passage supplies evidence, so the first keeps the tie.
         expected = first
@@ -1089,8 +1089,8 @@ def test_excerpt_selects_late_constraint_with_its_source_topic(separate_paragrap
 
 @pytest.mark.parametrize("budget", [1, 40, 80, 200, 700, 1000, 2400])
 def test_indivisible_excerpt_is_a_marked_prefix_with_full_content_ref(budget, monkeypatch) -> None:
-    words = Mock(wraps=delivery._WORD)
-    monkeypatch.setattr(delivery, "_WORD", words)
+    words = Mock(wraps=delivery.surface_words)
+    monkeypatch.setattr(delivery, "surface_words", words)
     content = "x" * 694 + "do not open the amber hatch" + " background" * 1000
     node = make_node("indivisible", content)
 
@@ -1098,7 +1098,7 @@ def test_indivisible_excerpt_is_a_marked_prefix_with_full_content_ref(budget, mo
         [make_result(node)], query="open amber hatch", snippet_ladder=(budget,),
     )[0]
 
-    words.findall.assert_not_called()
+    words.assert_not_called()
     excerpt = entry["node"]["content"]
     prefix = excerpt.removesuffix("\n[Incomplete passage]")
     assert prefix.endswith(ELLIPSIS)

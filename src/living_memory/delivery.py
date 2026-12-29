@@ -100,13 +100,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
+from .embeddings import _EVIDENCE_STOP_WORDS, distinct_evidence_tokens, lexical_identifiers, surface_words
 from .resources import node_to_dict
 from .models import Node, SourcePassage, duplicate_bearers
 from .source_text import evidence_spans, passage_spans
@@ -150,7 +150,6 @@ _LADDER_OFF_FLAGS = frozenset({"off", "false", "no", "none", "uniform"})
 _CLEAN_BOUNDARIES = ("\n\n", "\n", ". ", " ")
 _SPARSE_SCORE_KEYS = ("score", "bm25_score", "vector_score", "graph_score", "trigger_score")
 _SPARSE_NULL_NODE_KEYS = ("agent", "task", "decay_reason")
-_WORD = re.compile(r"[^\W_]+", re.UNICODE)
 
 
 def snippet_max_chars_from_env() -> int:
@@ -620,26 +619,33 @@ def _relevant_excerpt(
         if len(units) == 1:
             return [0]
 
-        query_words = [word.casefold() for word in _WORD.findall(query or "") if len(word) >= 3]
-        words = set(query_words)
-        query_pairs = set(pairwise(query_words))
+        query_words = surface_words(query or "")
+        words = set(query_words) - _EVIDENCE_STOP_WORDS
+        identifiers = lexical_identifiers(query or "")
+        pairs = set(pairwise(query_words))
+        normalized = distinct_evidence_tokens(query or "")
 
-        def score(text: str) -> tuple[int, int]:
-            terms = [word.casefold() for word in _WORD.findall(text)]
+        def score(text: str) -> tuple[int, int, int]:
+            terms = surface_words(text)
+            literal = len(words.intersection(terms))
+            compounds = len(identifiers & lexical_identifiers(text)) if identifiers else 0
+            # Synonyms and stems can locate a passage, but cannot distinguish
+            # e.g. postgres from mysql. Prefer the actual words and their order.
             return (
-                len(words.intersection(terms)),
-                len(query_pairs.intersection(pairwise(terms))) if query_pairs else 0,
+                literal + compounds,
+                len(pairs.intersection(pairwise(terms))) if pairs and literal else 0,
+                len(normalized & distinct_evidence_tokens(text)) if literal < len(words) else 0,
             )
 
         record_scores = []
         if heading and units[0][2] != units[-1][2]:
             record_scores = [score(content[start:end]) for _, start, end in records]
 
-        def relevance(index: int) -> tuple[int, int, int, int, int]:
+        def relevance(index: int) -> tuple[int, ...]:
             # A source record may establish the topic in one passage and state its
             # applicable constraint in the next. Rank by the record's relationship
             # to the task before ranking fragments of that same record.
-            record_score = record_scores[units[index][2]] if record_scores else (0, 0)
+            record_score = record_scores[units[index][2]] if record_scores else ()
             return *record_score, *score(units[index][1]), -index
 
         return sorted(range(len(units)), key=relevance, reverse=True)

@@ -133,14 +133,14 @@ def test_oversized_semantic_anchor_skips_lexical_scoring(monkeypatch):
     content = heading + prefix + "Keep the amber hatch closed " * 20 + "\n\nArchive notes."
     start = content.index("amber")
     passage = SourcePassage(hashlib.sha256(content.encode()).hexdigest(), start, start + 5)
-    words = Mock(wraps=delivery._WORD)
-    monkeypatch.setattr(delivery, "_WORD", words)
+    words = Mock(wraps=delivery.surface_words)
+    monkeypatch.setattr(delivery, "surface_words", words)
 
     excerpt = delivery._relevant_excerpt(content, 200, "archive notes", passage)
 
     assert excerpt.startswith(heading + prefix + "Keep the amber hatch closed")
     assert excerpt.endswith("[Incomplete passage]")
-    words.findall.assert_not_called()
+    words.assert_not_called()
 
 
 @pytest.mark.parametrize("condition_before", [False, True])
