@@ -591,7 +591,7 @@ def test_broad_mixed_repairs_match_full_discovery(tmp_path, monkeypatch):
             def complete(plan, encoder_id, after):
                 assert not plan.restricted
                 return store.list_unchunked_node_positions(
-                    after=after, encoder_id=encoder_id, limit=4,
+                    scope=None, after=after, encoder_id=encoder_id, limit=4,
                 )
 
             monkeypatch.setattr(service, "_list_pending_chunks", complete)
