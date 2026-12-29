@@ -1223,6 +1223,10 @@ def _graph_params(ids: Sequence[str], filters: tuple[str, ...] = ()) -> dict[str
     return {"frontier": _json_dumps((ids, filters))}
 
 
+def _graph_id_sql(index: int) -> str:
+    return f"json_extract(:frontier, '$[0][{index}]')"
+
+
 def _recall_type_index_sql(
     columns: str, filters: str, adm_src: str, adm_tgt: str,
 ) -> str:
@@ -4737,12 +4741,6 @@ class MemoryStore:
 
         if indexed:
             sql = _recall_type_index_sql(columns, filters, adm_src, adm_tgt)
-        else:
-            sql = (
-                f"{_GRAPH_REQUEST} SELECT {columns} FROM connections WHERE "
-                f"(source_id IN requested OR target_id IN requested)"
-                f"{filters} ORDER BY checked_weight DESC, created_at DESC"
-            )
 
         result: dict[str, list[Any]] = {node_id: [] for node_id in ids}
         remaining = len(ids)
@@ -4750,7 +4748,16 @@ class MemoryStore:
         meta_cache: dict[str, dict[str, Any]] = {}
         for i in range(0, len(ids), 400):
             chunk = ids[i : i + 400]
-            if indexed and allowed is not None:
+            if not indexed:
+                # The legacy OR plan breaks ties by scan order. Keep the IN
+                # cardinality visible so ANALYZE can still select a table scan.
+                keys = ",".join(_graph_id_sql(j) for j in range(len(chunk)))
+                sql = (
+                    f"SELECT {columns} FROM connections WHERE "
+                    f"(source_id IN ({keys}) OR target_id IN ({keys}))"
+                    f"{filters} ORDER BY checked_weight DESC, created_at DESC"
+                )
+            elif allowed is not None:
                 chunk = [nid for nid in chunk if nid in allowed]
                 if not chunk:
                     continue
@@ -4920,15 +4927,15 @@ class MemoryStore:
                 adm_left = f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.target_id AND {predicate})"
                 adm_right = f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.source_id AND {predicate})"
 
+        hub = _graph_id_sql(0)
         sql_union = (
-            f"{_GRAPH_REQUEST} SELECT rowid, {_RECALL_CONNECTION_COLUMNS}, {weight} AS checked_weight"
+            f"SELECT rowid, {_RECALL_CONNECTION_COLUMNS}, {weight} AS checked_weight"
             f" FROM connections INDEXED BY idx_connections_source_weight"
-            f" WHERE source_id = (SELECT id FROM requested){extra_src} AND {semantic_sql}{adm_left}"
+            f" WHERE source_id = {hub}{extra_src} AND {semantic_sql}{adm_left}"
             f" UNION ALL"
             f" SELECT rowid, {_RECALL_CONNECTION_COLUMNS}, {weight} AS checked_weight"
             f" FROM connections INDEXED BY idx_connections_target_weight"
-            f" WHERE target_id = (SELECT id FROM requested) AND source_id <> (SELECT id FROM requested)"
-            f"{extra_src} AND {semantic_sql}{adm_right}"
+            f" WHERE target_id = {hub} AND source_id <> {hub}{extra_src} AND {semantic_sql}{adm_right}"
             f" ORDER BY weight DESC, created_at DESC"
         )
 
