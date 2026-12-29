@@ -77,6 +77,7 @@ from living_memory.schema_dedup import collapse_schema_duplicates, schema_dedup_
 from living_memory.relations import (
     EDGE_KIND_CONTENT_REFERENCE,
     EDGE_KIND_DERIVED_FROM,
+    EDGE_KIND_OTHER,
     EDGE_KIND_REJECTED_ALTERNATIVE,
     edge_kind_code,
     has_file_evidence,
@@ -4108,9 +4109,12 @@ def _traversal(
 ) -> tuple[str, float] | None:
     if not is_semantic_relation(connection.type, connection.metadata):
         return None
+    kind_code = EDGE_KIND_OTHER
+    if connection.type in ("related", "contradicts"):
+        kind_code = edge_kind_code(connection.metadata.get("kind"))
     return _edge_traversal(
         connection.source_id, connection.target_id, connection.type, connection.weight,
-        edge_kind_code(connection.metadata.get("kind")), current_id, causal_mode, decision_mode,
+        kind_code, current_id, causal_mode, decision_mode,
     )
 
 

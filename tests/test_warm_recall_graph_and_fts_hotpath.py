@@ -128,7 +128,8 @@ def test_summarize_connection_metadata_matches_full_relation_helpers_and_rejects
 
 
 def test_traversal_requires_and_contradicts_modes_and_projected_weight() -> None:
-    requires = Connection("c", "a", "b", "requires", 0.7)
+    # A decoded non-object needs no kind lookup for requires.
+    requires = Connection("c", "a", "b", "requires", 0.7, json.loads("[]"))
     for causal in (False, True):
         assert _traversal(requires, "a", causal_mode=causal) == ("b", 0.7 * 0.85)
         assert _traversal(requires, "b", causal_mode=causal) == ("a", 0.7 * 0.45)
