@@ -1213,13 +1213,22 @@ _TASK_PATTERN_BACKFILL_PREDICATE = f"""
 """
 
 
+# One binding for a whole logical frontier and its scope or relation filter,
+# shared across both endpoint scans. Earlier batches win cross-batch edges.
+_GRAPH_REQUEST = "WITH requested(id) AS (SELECT value FROM json_each(?1, '$[0]'))"
+_GRAPH_FILTER = "SELECT value FROM json_each(?1, '$[1]')"
+
+
+def _graph_params(ids: Sequence[str], filters: tuple[str, ...] = ()) -> tuple[str]:
+    return (_json_dumps((ids, filters)),)
+
+
 def _recall_type_index_sql(
-    count: int, columns: str, filters: str, adm_src: str, adm_tgt: str,
+    columns: str, filters: str, adm_src: str, adm_tgt: str,
 ) -> str:
     """Keep SQLite ties in source then target order, by endpoint, type and rowid."""
-    values = ",".join(["(?)"] * count)
     return f"""
-        WITH requested(id) AS (VALUES {values}),
+        {_GRAPH_REQUEST},
         source_rows AS (
             SELECT {columns} FROM connections INDEXED BY idx_connections_source_type
             WHERE source_id IN (SELECT id FROM requested)
@@ -1236,14 +1245,16 @@ def _recall_type_index_sql(
     """
 
 
-def _recall_node_predicate(plan: ScopePlan) -> tuple[str, tuple[str, ...]]:
+def _recall_node_predicate(
+    plan: ScopePlan, *, scope_sql: str | None = None,
+) -> tuple[str, tuple[str, ...]]:
     """SQL admission for a row of nodes, before reading bodies or ranking edges."""
     if not plan.restricted:
         return "decayed = 0", ()
     scopes = plan.named_scopes
     if not scopes:
         return "0", ()
-    placeholders = ",".join("?" for _ in scopes)
+    placeholders = scope_sql or ",".join("?" for _ in scopes)
     return f"decayed = 0 AND scope IN ({placeholders})", scopes
 
 
@@ -4658,25 +4669,18 @@ class MemoryStore:
         """Return whether any node in ``node_ids`` touches an edge in ``conn_types``."""
         if not node_ids or not conn_types:
             return False
-        tph = ",".join("?" for _ in conn_types)
-        max_chunk = max(1, (_variable_batch_size(self._conn) - 2 * len(conn_types)) // 2)
-        chunk_size = min(400, max_chunk)
-        cursor = self._conn.cursor()
-        cursor.row_factory = None
-        try:
-            for offset in range(0, len(node_ids), chunk_size):
-                chunk = node_ids[offset : offset + chunk_size]
-                ph = ",".join("?" for _ in chunk)
-                sql = (
-                    f"SELECT 1 FROM connections WHERE source_id IN ({ph}) AND type IN ({tph})"
-                    f" UNION ALL"
-                    f" SELECT 1 FROM connections WHERE target_id IN ({ph}) AND type IN ({tph})"
-                    " LIMIT 1"
-                )
-                if cursor.execute(sql, (*chunk, *conn_types, *chunk, *conn_types)).fetchone() is not None:
+        sql = (
+            f"{_GRAPH_REQUEST}"
+            f" SELECT 1 FROM connections WHERE source_id IN requested AND type IN ({_GRAPH_FILTER})"
+            f" UNION ALL"
+            f" SELECT 1 FROM connections WHERE target_id IN requested AND type IN ({_GRAPH_FILTER})"
+            " LIMIT 1"
+        )
+        with closing(self._conn.cursor()) as cursor:
+            for offset in range(0, len(node_ids), 400):
+                chunk = node_ids[offset : offset + 400]
+                if cursor.execute(sql, _graph_params(chunk, conn_types)).fetchone() is not None:
                     return True
-        finally:
-            cursor.close()
         return False
 
     @contextmanager
@@ -4725,12 +4729,20 @@ class MemoryStore:
                 else:
                     filters += " AND _lm_node_ok(connections.source_id) AND _lm_node_ok(connections.target_id)"
             else:
-                predicate, scopes = _recall_node_predicate(plan)
-                scopes = scopes * 2
+                predicate, scopes = _recall_node_predicate(plan, scope_sql=_GRAPH_FILTER)
                 filters += (
                     f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.source_id AND {predicate})"
                     f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.target_id AND {predicate})"
                 )
+
+        if indexed:
+            sql = _recall_type_index_sql(columns, filters, adm_src, adm_tgt)
+        else:
+            sql = (
+                f"{_GRAPH_REQUEST} SELECT {columns} FROM connections WHERE "
+                f"(source_id IN requested OR target_id IN requested)"
+                f"{filters} ORDER BY checked_weight DESC, created_at DESC"
+            )
 
         result: dict[str, list[Any]] = {node_id: [] for node_id in ids}
         remaining = len(ids)
@@ -4738,27 +4750,15 @@ class MemoryStore:
         meta_cache: dict[str, dict[str, Any]] = {}
         for i in range(0, len(ids), 400):
             chunk = ids[i : i + 400]
-            if indexed:
-                # Filter within each batch: earlier batches win even across endpoints.
-                if allowed is not None:
-                    chunk = [nid for nid in chunk if nid in allowed]
-                    if not chunk:
-                        continue
-                sql = _recall_type_index_sql(len(chunk), columns, filters, adm_src, adm_tgt)
-                params = (*chunk, *scopes, *scopes)
-            else:
-                placeholders = ",".join("?" for _ in chunk)
-                sql = (
-                    f"SELECT {columns} FROM connections WHERE "
-                    f"(source_id IN ({placeholders}) OR target_id IN ({placeholders}))"
-                    f"{filters} ORDER BY checked_weight DESC, created_at DESC"
-                )
-                params = (*chunk, *chunk, *scopes)
+            if indexed and allowed is not None:
+                chunk = [nid for nid in chunk if nid in allowed]
+                if not chunk:
+                    continue
 
             with self._filtered_cursor(allowed) as cursor:
                 if use_fast_decode:
                     cursor.row_factory = None
-                for row in cursor.execute(sql, params):
+                for row in cursor.execute(sql, _graph_params(chunk, scopes)):
                     if not use_fast_decode:
                         conn_id = row["id"]
                         source_id = row["source_id"]
@@ -4914,20 +4914,21 @@ class MemoryStore:
                 adm_left = " AND _lm_node_ok(connections.target_id)"
                 adm_right = " AND _lm_node_ok(connections.source_id)"
             else:
-                predicate, scopes = _recall_node_predicate(plan)
+                predicate, scopes = _recall_node_predicate(plan, scope_sql=_GRAPH_FILTER)
                 # Either endpoint may be a frontier node, including in another batch.
                 # Only edges between two live, visible nodes can serve a recall walk.
                 adm_left = f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.target_id AND {predicate})"
                 adm_right = f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.source_id AND {predicate})"
 
         sql_union = (
-            f"SELECT rowid, {_RECALL_CONNECTION_COLUMNS}, {weight} AS checked_weight"
+            f"{_GRAPH_REQUEST} SELECT rowid, {_RECALL_CONNECTION_COLUMNS}, {weight} AS checked_weight"
             f" FROM connections INDEXED BY idx_connections_source_weight"
-            f" WHERE source_id = ?{extra_src} AND {semantic_sql}{adm_left}"
+            f" WHERE source_id = (SELECT id FROM requested){extra_src} AND {semantic_sql}{adm_left}"
             f" UNION ALL"
             f" SELECT rowid, {_RECALL_CONNECTION_COLUMNS}, {weight} AS checked_weight"
             f" FROM connections INDEXED BY idx_connections_target_weight"
-            f" WHERE target_id = ? AND source_id <> ?{extra_src} AND {semantic_sql}{adm_right}"
+            f" WHERE target_id = (SELECT id FROM requested) AND source_id <> (SELECT id FROM requested)"
+            f"{extra_src} AND {semantic_sql}{adm_right}"
             f" ORDER BY weight DESC, created_at DESC"
         )
 
@@ -4942,14 +4943,14 @@ class MemoryStore:
                 "SELECT 1 FROM connections WHERE source_id = requested.id"
                 " UNION ALL SELECT 1 FROM connections WHERE target_id = requested.id"
             )
-            # Keep one bind per miss, even at SQLite's variable limit. OFFSET is signed 64-bit.
+            # OFFSET is signed 64-bit.
             offset = min(int(limit) + _RECALL_CONNECTION_INDEX_EXCESS - 1, (1 << 63) - 1)
-            values = ",".join("(?)" for _ in misses)
+            params = _graph_params(misses, scopes)
             is_hub = dict(cursor.execute(
-                f"WITH requested(id) AS (VALUES {values})"
+                f"{_GRAPH_REQUEST}"
                 f" SELECT id, EXISTS({incidences} LIMIT 1 OFFSET {offset})"
                 f" FROM requested WHERE EXISTS({incidences})",
-                misses,
+                params,
             ))
 
             hi: list[str] = []
@@ -4966,34 +4967,22 @@ class MemoryStore:
             if not hi and not lo:
                 return result
 
-            active_nodes = hi + lo
-            if plan is not None:
-                if allowed_active_ids is not None:
-                    admitted_hi = allowed_active_ids
-                    admitted_lo = []
-                    for u in lo:
-                        if u in allowed_active_ids:
-                            admitted_lo.append(u)
-                        elif edge_lru is not None:
-                            edge_lru.put((scope_key, source_only, limit, u), empty_cache_entry)
-                else:
-                    aph = ",".join("?" for _ in active_nodes)
-                    admitted_nodes = {
-                        row[0] for row in cursor.execute(
-                            f"SELECT id FROM nodes WHERE id IN ({aph}) AND {predicate}",
-                            (*active_nodes, *scopes),
-                        )
-                    }
-                    admitted_hi = admitted_nodes
-                    admitted_lo = []
-                    for u in lo:
-                        if u in admitted_nodes:
-                            admitted_lo.append(u)
-                        elif edge_lru is not None:
-                            edge_lru.put((scope_key, source_only, limit, u), empty_cache_entry)
-            else:
-                admitted_hi = set(hi)
-                admitted_lo = lo
+            admitted = allowed_active_ids
+            if plan is not None and admitted is None:
+                admitted = {
+                    row[0] for row in cursor.execute(
+                        f"{_GRAPH_REQUEST} SELECT id FROM nodes WHERE id IN requested AND {predicate}",
+                        params,
+                    )
+                }
+            admitted_lo = lo
+            if admitted is not None:
+                admitted_lo = []
+                for u in lo:
+                    if u in admitted:
+                        admitted_lo.append(u)
+                    elif edge_lru is not None:
+                        edge_lru.put((scope_key, source_only, limit, u), empty_cache_entry)
 
             # Branch-and-bound top-K over weight-ordered indexes:
             # checked_weight <= weight for all numeric weights, so once raw
@@ -5002,7 +4991,7 @@ class MemoryStore:
             rev_nodes: dict[str, _ReverseOrder] = {}
             rev_types = _REVERSE_CONNECTION_TYPES
             for u in hi:
-                if u not in admitted_hi:
+                if admitted is not None and u not in admitted:
                     if edge_lru is not None:
                         edge_lru.put((scope_key, source_only, limit, u), empty_cache_entry)
                     continue
@@ -5014,7 +5003,7 @@ class MemoryStore:
                 node_cursor = self._conn.cursor()
                 node_cursor.row_factory = None
                 try:
-                    node_cursor.execute(sql_union, (u, *scopes, u, u, *scopes))
+                    node_cursor.execute(sql_union, _graph_params([u], scopes))
                     for row in node_cursor:
                         rowid, _cid, src, tgt, _ctype, raw_w, _rmeta, ca, _ua, cw = row
                         if not isinstance(raw_w, (int, float)) or not isinstance(ca, str):
@@ -5104,10 +5093,10 @@ class MemoryStore:
 
             def _run_lo_sql(lo_nodes: list[str], target_nodes: set[str]) -> None:
                 sql_lo = _recall_type_index_sql(
-                    len(lo_nodes), f"rowid, {_RECALL_CONNECTION_COLUMNS}, {weight} AS checked_weight",
+                    f"rowid, {_RECALL_CONNECTION_COLUMNS}, {weight} AS checked_weight",
                     f"{extra_src} AND {semantic_sql}", adm_left, adm_right,
                 )
-                cursor.execute(sql_lo, (*lo_nodes, *scopes, *scopes))
+                cursor.execute(sql_lo, params if lo_nodes == misses else _graph_params(lo_nodes, scopes))
                 for (
                     rid, cid, src, tgt, ctype, _rw, rmeta, ca, ua, cw,
                 ) in cursor:
