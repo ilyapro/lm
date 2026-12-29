@@ -2517,7 +2517,7 @@ class MemoryRecallService:
     ) -> dict[str, Node]:
         """Materialize full ``Node`` bodies for lightweight candidate nodes in one batch."""
         return self.store.get_recall_nodes(
-            (node.id for node in nodes), plan, include_embedding=self.include_candidate_embeddings,
+            dict.fromkeys(node.id for node in nodes), plan, include_embedding=self.include_candidate_embeddings,
         )
 
     def _current_candidates(self, results: list[RecallResult], plan: ScopePlan) -> list[RecallResult]:

@@ -175,7 +175,7 @@ def measure_vector_state(call):
 def test_current_admission_after_chunk_selection(tmp_path, monkeypatch, entry, mutation):
     path = tmp_path / "admission.sqlite3"
     with MemoryStore(path) as store, MemoryStore(path) as writer:
-        put(store, "changed")
+        changed = put(store, "changed")
         survivor = put(store, "survivor")
         service = MemoryRecallService(store, embedder=Encoder())
         plan = resolve_scope(scope=SCOPE)
@@ -185,7 +185,7 @@ def test_current_admission_after_chunk_selection(tmp_path, monkeypatch, entry, m
 
         def change_after_selection(plan, dimension, encoder_id):
             selected = blocks(plan, dimension, encoder_id)
-            assert not store.connection.in_transaction
+            assert store.connection.in_transaction == (entry == "recall")
             with writer.transaction():
                 if mutation == "remove":
                     writer.delete_node_chunks("changed")
@@ -212,6 +212,12 @@ def test_current_admission_after_chunk_selection(tmp_path, monkeypatch, entry, m
         with monkeypatch.context() as patch:
             patch.setattr(service, "_chunk_blocks", change_after_selection)
             patch.setattr(storage, "_node_from_row", count)
+            if entry == "recall":
+                initial = recall(service)
+                assert {r.node_id: r.node for r in initial} == {n.id: n for n in (changed, survivor)}
+                assert sorted(decoded) == ["changed", "survivor"]
+                decoded.clear()
+                patch.setattr(service, "_chunk_blocks", blocks)
             if mutation == "admitted":
                 with pytest.raises(TypeError):
                     collect() if entry == "collection" else recall(service)

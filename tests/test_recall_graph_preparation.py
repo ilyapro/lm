@@ -197,7 +197,7 @@ def test_hub_bound_precedes_materialization_and_traversal_filters(tmp_path, monk
 
 
 @pytest.mark.parametrize("second_connection", [False, True])
-def test_graph_changes_between_walks_and_calls_are_visible(tmp_path, monkeypatch, second_connection):
+def test_graph_walks_share_the_selection_snapshot(tmp_path, monkeypatch, second_connection):
     path = tmp_path / "graph.sqlite3"
     with MemoryStore(path) as store, MemoryStore(path) as other:
         node(store, "root", content="needle")
@@ -216,10 +216,11 @@ def test_graph_changes_between_walks_and_calls_are_visible(tmp_path, monkeypatch
         recall(service)
         graph, anchored, path = service.evidence["leaf"]
         assert graph == pytest.approx(0.8 * 0.65)
-        assert anchored == pytest.approx(0.2 * 0.65)
+        assert anchored == pytest.approx((0.8 if second_connection else 0.2) * 0.65)
         assert path == ("root", "leaf")
         monkeypatch.setattr(service, "_admit_anchor_seeds", original)
         first = recall(service)
+        assert service.evidence["leaf"][:2] == pytest.approx((0.2 * 0.65, 0.2 * 0.65))
         assert first == recall(RecordingService(store, embedder=Encoder()))
         writer.delete_connection(edge.id)
         second = recall(service)
