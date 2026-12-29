@@ -127,6 +127,25 @@ def test_summarize_connection_metadata_matches_full_relation_helpers_and_rejects
             relations.summarize_connection_metadata(bad)
 
 
+def test_traversal_requires_and_contradicts_modes_and_projected_weight() -> None:
+    requires = Connection("c", "a", "b", "requires", 0.7)
+    for causal in (False, True):
+        assert _traversal(requires, "a", causal_mode=causal) == ("b", 0.7 * 0.85)
+        assert _traversal(requires, "b", causal_mode=causal) == ("a", 0.7 * 0.45)
+
+    conflict = Connection("c", "a", "b", "contradicts", 0.7)
+    assert _traversal(conflict, "a", causal_mode=False) == ("b", 0.7 * 0.35)
+    assert _traversal(conflict, "a", causal_mode=False, decision_mode=True) is None
+    conflict.metadata["kind"] = "rejected_alternative"
+    assert _traversal(conflict, "a", causal_mode=False) is None
+    assert _traversal(conflict, "b", causal_mode=False, decision_mode=True) == ("a", 0.7)
+    assert _traversal(conflict, "b", causal_mode=True, decision_mode=True) is None
+
+    edge = ("a", "b", "related", 0.9, "", relations.EDGE_KIND_DERIVED_FROM, False, False, 0.6)
+    assert _traversal_from_graph_edge(edge, "b", causal_mode=False, weight_override=0.6) == ("a", 0.6 * 0.95)
+    assert _traversal_from_graph_edge(edge, "b", causal_mode=False, weight_override=0.0) is None
+
+
 def test_fast_graph_edge_reader_matches_public_oracle_and_respects_monkeypatches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
