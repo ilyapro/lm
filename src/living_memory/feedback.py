@@ -901,19 +901,18 @@ def resolve_explicit_marks(
     if _explicit_feedback_policy() == "off":
         return []
     marks = _explicit_mark_requests(used, irrelevant, transport_session_id)
-    with store.read_snapshot():
-        hits = _mark_deliveries(store, marks, transport_session_id, occurred_at, context=context)
-        event_ids = dict.fromkeys(hit["event_id"] for hit in hits.values())
-        events = {key: store.get_recall_event_header(key) for key in event_ids}
+    hits = _mark_deliveries(
+        store, marks, transport_session_id, occurred_at, context=context, include_headers=True,
+    )
     for mark in marks:
         if mark.reject_reason is not None:
             continue
         hit = hits.get(mark.node_id)
-        if hit is None or (event := events[hit["event_id"]]) is None:
+        if hit is None or hit["event"] is None:
             mark.reject_reason = "not_delivered"
             continue
         mark.accepted = True
-        mark.event, mark.rank, mark.result = event, hit["rank"], dict(hit["result"])
+        mark.event, mark.rank, mark.result = hit["event"], hit["rank"], dict(hit["result"])
     return marks
 
 
@@ -971,13 +970,14 @@ def map_feedback_refs(
 def _mark_deliveries(
     store: MemoryStore, marks: Sequence[ExplicitMark], transport: str | None,
     occurred_at: str | datetime | None, *, context: Mapping[str, Any] | None,
-    query_inputs_only: bool = False,
+    query_inputs_only: bool = False, include_headers: bool = False,
 ) -> dict[str, dict[str, Any]]:
     eligible = [mark for mark in marks if mark.reject_reason is None]
     reads = {mark.node_id: mark.map_lookup_id for mark in eligible if mark.map_lookup_id}
     return _current_deliveries(
         store, [mark.node_id for mark in eligible if not mark.map_lookup_id],
-        transport, occurred_at, context=context, query_inputs_only=query_inputs_only, map_reads=reads,
+        transport, occurred_at, context=context, map_reads=reads,
+        query_inputs_only=query_inputs_only, include_headers=include_headers,
     )
 
 
@@ -986,7 +986,7 @@ def _current_deliveries(
     occurred_at: str | datetime | None,
     *, context: Mapping[str, Any] | None = None,
     query_inputs_only: bool = False, include_credit: bool = False,
-    map_reads: Mapping[str, str] | None = None,
+    map_reads: Mapping[str, str] | None = None, include_headers: bool = False,
 ) -> dict[str, dict[str, Any]]:
     requested = tuple(node_ids)
     if not transport_session_id or not (requested or map_reads):
@@ -996,11 +996,20 @@ def _current_deliveries(
     )
     if instant is None:
         return {}
-    return store._select_deliveries(
-        transport_session_id, requested, earliest=instant - _lookup_credit_window(),
-        latest=instant, limit=_LOOKUP_CREDIT_EVENT_LIMIT, context=context,
-        query_inputs_only=query_inputs_only, include_credit=include_credit, map_reads=map_reads,
-    )
+    with store.read_snapshot():
+        hits = store._select_deliveries(
+            transport_session_id, requested, earliest=instant - _lookup_credit_window(),
+            latest=instant, limit=_LOOKUP_CREDIT_EVENT_LIMIT, context=context,
+            query_inputs_only=query_inputs_only, include_credit=include_credit, map_reads=map_reads,
+        )
+        if include_headers:
+            events: dict[str, RecallEventHeader | None] = {}
+            for hit in hits.values():
+                event_id = hit["event_id"]
+                if event_id not in events:
+                    events[event_id] = store.get_recall_event_header(event_id)
+                hit["event"] = events[event_id]
+        return hits
 
 
 def apply_explicit_marks(
