@@ -1182,10 +1182,14 @@ def test_every_delivered_cluster_carries_an_informative_example(
     assert all(cluster.medoid.example.endswith("…") for cluster in built.clusters)
 
 
-def test_example_width_uses_the_serialized_shortened_text(store, monkeypatch):
+@pytest.mark.parametrize("contents", [
+    ("sqlite backup" + (' 雪  "\\\x01 tail…' * 15), "dns authority" + (' 雪  "\\\x01 tail…' * 15)),
+    ("short", "x" * (MIN_MEDOID_EXAMPLE_CHARS - 2) + " tail" * 20),
+])
+def test_example_width_uses_the_serialized_shortened_text(store, monkeypatch, contents):
     candidates = pool([
-        make_node(store, topic + (' 雪  "\\\x01 tail…' * 15), {"topic": topic})
-        for topic in ("sqlite backup", "dns authority")
+        make_node(store, content, topic=topic)
+        for topic, content in zip(("sqlite backup", "dns authority"), contents, strict=True)
     ])
     monkeypatch.setattr(recall_map, "MAX_RESPONSE_CHARS", 10_000)
     builder = RecallMapBuilder(store)
@@ -1202,15 +1206,29 @@ def test_example_width_uses_the_serialized_shortened_text(store, monkeypatch):
         for row, text in zip(full["clusters"], examples, strict=True):
             medoid = {**row["medoid"], "example": recall_map._shorten(text, width)}
             payload["clusters"].append({**row, "medoid": medoid})
-        if all(len(row["medoid"]["example"]) >= MIN_MEDOID_EXAMPLE_CHARS
-               for row in payload["clusters"]):
+        if all(len(row["medoid"]["example"]) >= min(MIN_MEDOID_EXAMPLE_CHARS, len(text))
+               for row, text in zip(payload["clusters"], examples, strict=True)):
             size = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
             forms[size] = payload
+
+    monkeypatch.setattr(recall_map, "MAX_RESPONSE_CHARS", min(forms) - 1)
+    assert not builder.build(candidates, scope=SCOPE).clusters
 
     for budget in range(min(forms), max(forms) + 1):
         monkeypatch.setattr(recall_map, "MAX_RESPONSE_CHARS", budget)
         expected = forms[max(size for size in forms if size <= budget)]
         assert builder.build(candidates, scope=SCOPE).to_dict() == expected
+
+
+def test_unaffordable_examples_stop_at_the_informative_floor(store, monkeypatch):
+    builder = RecallMapBuilder(store)
+    monkeypatch.setattr(recall_map, "MAX_RESPONSE_CHARS", 10_000)
+    full = builder.build(pool(_rich_gist_pool(store)), scope=SCOPE)
+    monkeypatch.setattr(recall_map, "MAX_RESPONSE_CHARS", 1)
+    with patch.object(recall_map, "_shorten", wraps=recall_map._shorten) as shorten:
+        assert not builder._fit(list(full.clusters), payload_chars(full))
+    assert shorten.call_count <= len(full.clusters)
+    assert all(call.args[1] >= MIN_MEDOID_EXAMPLE_CHARS for call in shorten.call_args_list)
 
 
 def test_example_budget_reflows_from_scratch_after_cluster_drops(
