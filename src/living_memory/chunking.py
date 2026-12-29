@@ -5,23 +5,10 @@ The recall encoder is ``paraphrase-multilingual-MiniLM-L12-v2`` configured with
 using the paragraph and passage boundaries shared by derivation and delivery.
 This module only splits text; it never embeds, stores, or retrieves anything.
 
-Token accounting
-----------------
-``max_tokens`` is the encoder's *whole* sequence budget, so ``special_tokens``
-(2: ``<s>`` and ``</s>``) is subtracted from it to obtain the content window.
-With the defaults every chunk carries at most 126 content tokens and therefore
-survives ``max_seq_length = 128`` untruncated — leaving those two slots unspent
-is what keeps the tail of the last chunk of a node visible.
-
-Tokenizers
-----------
-Token counts must match what the encoder actually sees, so the preferred counter
-is the model's own tokenizer, loaded from the ``tokenizer.json`` of the local
-sentence-transformers snapshot through the pure-Rust ``tokenizers`` package — no
-torch and no ``sentence_transformers`` import. When that is unavailable (the test
-suite runs with ``LIVING_MEMORY_EMBEDDING_BACKEND=hash`` and deliberately avoids
-loading torch, see ``scripts/test.sh``) the module falls back to
-:class:`HeuristicTokenizer`, a documented character-rate approximation.
+The model tokenizer counts untruncated content IDs, reserving two sequence
+slots for the encoder. Source spans locate cuts, but several IDs may share one
+character and a slice can tokenize differently on its own. The heuristic
+fallback only estimates the budget and cannot guarantee a fit in MiniLM.
 
 Chunking is deterministic for a given (text, arguments, tokenizer). Switching
 tokenizer backends changes token counts and therefore chunk boundaries, so a
@@ -110,7 +97,7 @@ class TokenSpan:
 class TextChunk:
     """One embedding window cut out of a larger text.
 
-    ``token_start``/``token_end`` are half-open indices into the token stream of
+    ``token_start``/``token_end`` are half-open indices into the non-overlapping source spans of
     the *whole* input, so consecutive chunks overlap by
     ``previous.token_end - current.token_start`` tokens and their union covers
     every token of the input. ``text`` is exactly
@@ -126,7 +113,7 @@ class TextChunk:
 
     @property
     def token_count(self) -> int:
-        """Number of tokens in this window."""
+        """Number of source spans, independent of standalone encoding length."""
 
         return self.token_end - self.token_start
 
@@ -146,12 +133,8 @@ class HeuristicTokenizer:
     """Torch-free approximation of the model's SentencePiece tokenizer.
 
     Words are split into fixed-size character pieces and each punctuation
-    character counts as one token. The rates below were calibrated against the
-    real ``paraphrase-multilingual-MiniLM-L12-v2`` tokenizer on this repository's
-    mixed Russian/English corpus (README, docs, git log, result.md, 2000-char
-    slices): this estimate came out at 1.02-1.09x the real token count, i.e.
-    slightly conservative, which is the safe direction — windows end up a little
-    shorter than the encoder could take, never longer.
+    character counts as one token. This estimate can be high or low,
+    especially on unfamiliar scripts, symbols and unbroken runs.
     """
 
     #: Characters per token inside a run of ASCII letters, digits, underscores.
@@ -199,18 +182,26 @@ class ModelTokenizer:
         return self._name
 
     def token_spans(self, text: str) -> list[TokenSpan]:
-        encoding = self._tokenizer.encode(text, add_special_tokens=False)  # type: ignore[attr-defined]
+        return self._spans(self._encode(text).offsets)
+
+    def _encode(self, text: str):
+        return self._tokenizer.encode(text, add_special_tokens=False)  # type: ignore[attr-defined]
+
+    @staticmethod
+    def _spans(offsets, positions: list[int] | None = None) -> list[TokenSpan]:
         # Encoding.offsets is a detached list; writes never overtake reads.
-        spans = encoding.offsets
+        spans = offsets
         cursor = 0
         written = 0
-        for start, end in spans:
+        for index, (start, end) in enumerate(spans):
             # Normalizers can emit empty or out-of-order offsets; force the
             # stream to stay non-empty and ascending so spans stay usable.
             start = max(int(start), cursor)
             end = int(end)
             if end <= start:
                 continue
+            if positions is not None:
+                positions.append(index)
             spans[written] = TokenSpan(start, end)
             written += 1
             cursor = end
@@ -245,9 +236,11 @@ def reset_tokenizer_cache() -> None:
 
 
 def count_tokens(text: str, *, tokenizer: Tokenizer | None = None) -> int:
-    """Return how many content tokens the encoder would see for ``text``."""
+    """Count standalone content IDs with the model, or estimate them otherwise."""
 
     active = tokenizer if tokenizer is not None else get_tokenizer()
+    if isinstance(active, ModelTokenizer):
+        return len(active._encode(text).ids)
     return len(active.token_spans(text))
 
 
@@ -263,8 +256,9 @@ def chunk_text(
 
     ``max_tokens`` is the encoder's whole sequence budget and ``special_tokens``
     is the part of it the encoder spends on ``<s>``/``</s>``, so each chunk holds
-    at most ``max_tokens - special_tokens`` content tokens. Consecutive chunks
-    overlap by at most ``overlap_tokens`` tokens.
+    at most ``max_tokens - special_tokens`` content IDs with the model tokenizer.
+    Overlap is measured in the source tokenization. Other tokenizers estimate
+    the budget from their spans.
 
     Paragraphs use the same source boundaries as derivation and delivery. Packing
     and overlap never cross them, even when adjacent paragraphs fit one window.
@@ -287,32 +281,56 @@ def chunk_text(
 
     window = _validated_window(max_tokens, overlap_tokens, special_tokens)
     active = tokenizer if tokenizer is not None else get_tokenizer()
-    tokens = active.token_spans(text)
+    model = active if isinstance(active, ModelTokenizer) else None
+    if model is not None:
+        encoding = model._encode(text)
+        positions = []
+        tokens = model._spans(encoding.offsets, positions)
+        positions.append(len(encoding.ids))
+    else:
+        tokens = active.token_spans(text)
+        positions = range(len(tokens) + 1)
     if not tokens:
         return []
 
     breaks = _break_indices(text, tokens)
     boundaries = (0, *breaks.paragraph, len(tokens))
-    spans = [
-        span
-        for start, end in zip(boundaries, boundaries[1:])
-        for span in _pack(start, end, breaks, window, overlap_tokens)
-    ]
-
     chunks: list[TextChunk] = []
-    for index, (token_start, token_end) in enumerate(spans):
-        char_start = 0 if token_start == 0 else tokens[token_start].start
-        char_end = len(text) if token_end == len(tokens) else tokens[token_end - 1].end
-        chunks.append(
-            TextChunk(
-                text=text[char_start:char_end],
-                chunk_index=index,
-                token_start=token_start,
-                token_end=token_end,
-                char_start=char_start,
-                char_end=char_end,
-            )
-        )
+    for start, end in zip(boundaries, boundaries[1:]):
+        cursor = covered = start
+        while cursor < end:
+            # Raw ID positions include repeated offsets. They predict a cut,
+            # but only the exact standalone slice can confirm it.
+            limit = bisect_right(positions, positions[cursor] + window, cursor, end + 1) - 1
+            limit = max(cursor + 1, limit)
+            char_start = 0 if cursor == 0 else tokens[cursor].start
+            while limit > covered:
+                cut = limit if limit == end else _choose_cut(cursor, limit, breaks)
+                if cut <= covered:
+                    cut = limit
+                if cut == len(tokens):
+                    char_end = len(text)
+                else:
+                    # Normalization can leave combining marks outside offsets.
+                    last = tokens[cut - 1].end
+                    char_end = last + len(text[last:tokens[cut].start].rstrip())
+                part = text[char_start:char_end]
+                if model is not None:
+                    size = positions[-1] if part == text else count_tokens(part, tokenizer=model)
+                    if size > window:
+                        limit = max(cursor + 1, cut - (size - window)) if cut > cursor + 1 else cursor
+                        continue
+                chunks.append(TextChunk(part, len(chunks), cursor, cut, char_start, char_end))
+                covered = cut
+                overlap = cut - bisect_left(positions, positions[cut] - overlap_tokens)
+                cursor = _next_cursor(cursor, cut, overlap, breaks)
+                break
+            else:
+                if cursor == covered:
+                    raise ValueError("one source span exceeds the content window")
+                cursor = covered
+            if covered == end:
+                break
     return chunks
 
 
@@ -354,10 +372,11 @@ def _validated_window(max_tokens: int, overlap_tokens: int, special_tokens: int)
 
 def _break_indices(text: str, tokens: Sequence[TokenSpan]) -> _Breaks:
     starts = [span.start for span in tokens]
+    ends = [span.end for span in tokens]
     limit = len(tokens)
 
     def token_index(char_offset: int) -> int:
-        return bisect_left(starts, char_offset)
+        return bisect_right(ends, char_offset)
 
     paragraph: set[int] = set()
     sentence: set[int] = set()
@@ -381,43 +400,15 @@ def _break_indices(text: str, tokens: Sequence[TokenSpan]) -> _Breaks:
     )
 
 
-def _pack(
-    start: int, end: int, breaks: _Breaks, window: int, overlap_tokens: int
-) -> list[tuple[int, int]]:
-    min_fill = max(1, int(window * _MIN_FILL_RATIO))
-    spans: list[tuple[int, int]] = []
-    cursor = start
-    while cursor < end:
-        limit = cursor + window
-        if limit >= end:
-            spans.append((cursor, end))
-            break
-        cut = _choose_cut(cursor, limit, min_fill, breaks)
-        spans.append((cursor, cut))
-        advanced = _next_cursor(cursor, cut, overlap_tokens, breaks)
-        if advanced <= cursor or len(spans) > end - start:
-            # Unreachable while the arguments are validated; a loud failure beats
-            # a hang or an unbounded chunk list if that ever stops holding.
-            raise RuntimeError(
-                "chunking made no progress: "
-                f"cursor={cursor} cut={cut} next={advanced} window={window} "
-                f"overlap={overlap_tokens}"
-            )
-        cursor = advanced
-    return spans
-
-
-def _choose_cut(cursor: int, limit: int, min_fill: int, breaks: _Breaks) -> int:
+def _choose_cut(cursor: int, limit: int, breaks: _Breaks) -> int:
+    min_fill = max(1, int((limit - cursor) * _MIN_FILL_RATIO))
     lowest = cursor + min_fill
     if lowest <= limit:
         cut = _largest_in_range(breaks.sentence, lowest, limit)
         if cut is not None:
             return cut
 
-    # Hard cut inside one long sentence. Pull back to the nearest word start
-    # within a small slack so the window does not end mid-word: a window whose
-    # both edges are word-aligned re-tokenizes to exactly the tokens it was
-    # measured with, which is what keeps it inside max_seq_length.
+    # Prefer a nearby word boundary.
     slack = max(1, min(_HARD_CUT_WORD_SLACK, (limit - cursor) // 4))
     snapped = _largest_in_range(breaks.word, max(limit - slack, lowest), limit)
     if snapped is not None:
