@@ -34,14 +34,16 @@ from living_memory import embeddings as _embeddings
 from living_memory import storage as _storage
 from living_memory.consolidation import memory_connect
 from living_memory.embeddings import (
-    _CYRILLIC_STEM_SYNONYMS,
+    _CATEGORIES,
+    _CYRILLIC_STEM_FORMS,
     _DEFAULT_CANONICAL_TOKEN,
     _EVIDENCE_STOP_WORDS,
-    _SYNONYMS,
+    _TERM_FORMS,
     EncodedVector,
     LocalEmbeddingModel,
     _canonical_token_for_policy,
     _configure_blas_cpu_threads,
+    _evidence_text,
     cosine_similarity,
     cyrillic_prefix_terms,
     cyrillic_stem_enabled,
@@ -1755,7 +1757,7 @@ class MemoryRecallService:
     ) -> _PreparedQuery:
         """Prepare bounded seeds for the active selectors within their shared snapshot."""
         groups: dict[int, dict[str, _Candidate]] = {}
-        matcher = _LexicalMatcher(_lexical_terms(query.text))
+        matcher = _LexicalMatcher(_query_terms(query.text))
         match_content = cache(matcher.matched_terms)
         scope_limits = {limit: _bm25_scope_limit(limit) for limit in limits}
         shared_nodes: dict[str, Node] | None = {} if len(scope_limits) > 1 else None
@@ -1817,7 +1819,7 @@ class MemoryRecallService:
                 # Graph walks and trigger collection mutate evidence independently for each depth.
                 candidates = {key: replace(seed) for key, seed in discovery.by_limit[max_results].items()}
             else:
-                matcher = _LexicalMatcher(_lexical_terms(query))
+                matcher = _LexicalMatcher(_query_terms(query))
                 lexical_support = matcher.support
                 candidates = {}
                 if getattr(self._collect_bm25, "__func__", None) is MemoryRecallService._collect_bm25:
@@ -2664,7 +2666,7 @@ class MemoryRecallService:
         matcher: _LexicalMatcher | None = None,
     ) -> None:
         if matcher is None:
-            matcher = _LexicalMatcher(_lexical_terms(query))
+            matcher = _LexicalMatcher(_query_terms(query))
         match_content = match_content or matcher.matched_terms
         term_count = matcher.term_count
         # FTS order selects the bounded discovery set. Score admitted sources
@@ -3844,11 +3846,12 @@ def _invert_synonym_map(mapping: Mapping[str, str]) -> dict[str, tuple[str, ...]
     return {value: tuple(keys) for value, keys in grouped.items()}
 
 
-_SYNONYM_KEYS_BY_CANONICAL = _invert_synonym_map(_SYNONYMS)
-_CYRILLIC_STEM_KEYS_BY_CANONICAL = _invert_synonym_map(_CYRILLIC_STEM_SYNONYMS)
+_SYNONYM_KEYS_BY_CANONICAL = _invert_synonym_map(_TERM_FORMS)
+_CYRILLIC_STEM_KEYS_BY_CANONICAL = _invert_synonym_map(_CYRILLIC_STEM_FORMS)
+_MEMBERS = _invert_synonym_map(_CATEGORIES)
 
 
-def _lexical_terms(text: str) -> set[str]:
+def _query_terms(text: str) -> set[str]:
     """Normalized terms plus exact compound identifiers as distinct evidence.
 
     Keeping the compound spelling distinguishes a path or task identifier
@@ -3859,6 +3862,12 @@ def _lexical_terms(text: str) -> set[str]:
     terms = distinct_evidence_tokens(text)
     terms.update(identifier.casefold() for identifier in _LEXICAL_IDENTIFIER_RE.findall(text))
     return terms
+
+
+def _lexical_terms(text: str) -> set[str]:
+    """Terms supported by the source, including categories of specific terms."""
+    terms = _query_terms(text)
+    return terms | {_CATEGORIES[term] for term in terms if term in _CATEGORIES}
 
 
 _DEFAULT_LEXICAL_TERMS = _lexical_terms
@@ -3894,9 +3903,9 @@ class _LexicalMatcher:
             self._identifier_terms: tuple[str, ...] = ()
             self._ascii_identifier_terms: tuple[str, ...] = ()
             self._all_ident_ascii = True
-            self._prefix_entries: tuple[tuple[str, int, str | None, str | None, frozenset[str]], ...] = ()
+            self._prefix_entries: tuple[tuple[str, int, str | None, frozenset[str] | None, frozenset[str]], ...] = ()
             self._ascii_prefix_entries = self._prefix_entries
-            self._token_terms: frozenset[str] = frozenset()
+            self._token_terms: dict[str, frozenset[str]] = {}
             return
 
         self._fallback = False
@@ -3923,16 +3932,23 @@ class _LexicalMatcher:
         self._identifier_terms = tuple(identifiers)
         self._ascii_identifier_terms = tuple(ident for ident in identifiers if ident.isascii())
         self._all_ident_ascii = len(self._ascii_identifier_terms) == len(self._identifier_terms)
-        self._token_terms = frozenset(token_terms)
+        # Invert source support once per query. One occurrence of a member
+        # can witness both the member and its explicitly requested category.
+        support: dict[str, set[str]] = defaultdict(set)
+        for term in token_terms:
+            support[term].add(term)
+            for member in _MEMBERS.get(term, ()):
+                support[member].add(term)
+        self._token_terms = {term: frozenset(hits) for term, hits in support.items()}
 
         raw_prefixes: dict[str, set[str]] = defaultdict(set)
-        for term in token_terms:
-            raw_prefixes[term].add(term)
+        for term, hits in self._token_terms.items():
+            raw_prefixes[term].update(hits)
             for key in _SYNONYM_KEYS_BY_CANONICAL.get(term, ()):
-                raw_prefixes[key].add(term)
+                raw_prefixes[key].update(hits)
             if cyrillic:
                 for stem in _CYRILLIC_STEM_KEYS_BY_CANONICAL.get(term, ()):
-                    raw_prefixes[stem].add(term)
+                    raw_prefixes[stem].update(hits)
 
         # All extensions of a prefix are contiguous in lexical order.
         minimal: list[str] = []
@@ -3950,8 +3966,7 @@ class _LexicalMatcher:
             exact = None
             if self._use_default_canonical and prefix not in _EVIDENCE_STOP_WORDS:
                 canonical = _canonical_token_for_policy(prefix, cyrillic)
-                if canonical in token_terms:
-                    exact = canonical
+                exact = self._token_terms.get(canonical)
             entries.append((prefix, len(prefix), single, exact, targets))
         self._prefix_entries = tuple(entries)
         self._ascii_prefix_entries = tuple(entry for entry in entries if entry[0].isascii())
@@ -3962,6 +3977,7 @@ class _LexicalMatcher:
         if self._fallback:
             return set(self.query_terms.intersection(_lexical_terms(content)))
 
+        content = _evidence_text(content)
         is_ascii = content.isascii()
         low = content.lower()
         if not is_ascii and (len(low) != len(content) or "Σ" in content):
@@ -4027,7 +4043,7 @@ class _LexicalMatcher:
                         "a" <= content[end0 - 1] <= "z" and "A" <= content[end0] <= "Z"
                     ):
                         if exact is not None:
-                            matched.add(exact)
+                            matched.update(exact)
                             if len(matched) == term_count:
                                 return matched
                             if single is not None or targets <= matched:
@@ -4047,7 +4063,7 @@ class _LexicalMatcher:
                         break
                     end += 1
                 if end - pos == plen and exact is not None:
-                    matched.add(exact)
+                    matched.update(exact)
                     if len(matched) == term_count:
                         return matched
                     if single is not None or targets <= matched:
@@ -4064,7 +4080,7 @@ class _LexicalMatcher:
                             )
                             token_cache[raw] = canonical
                         if canonical in token_terms:
-                            matched.add(canonical)
+                            matched.update(token_terms[canonical])
                             if len(matched) == term_count:
                                 return matched
                             if single is not None or targets <= matched:
@@ -4101,6 +4117,13 @@ def _expanded_query(query: str) -> str:
     """
 
     expanded_tokens = tokenize(query)
+    # A single term has no second cue to find an alternate surface form
+    # in the unstemmed index. Include its equivalents and category members.
+    evidence = tokenize(query, evidence=True)
+    if len(evidence) == 1:
+        for term in (evidence[0], *_MEMBERS.get(evidence[0], ())):
+            expanded_tokens.append(term)
+            expanded_tokens.extend(_SYNONYM_KEYS_BY_CANONICAL.get(term, ()))
     prefix_terms = cyrillic_prefix_terms(query)
     if not expanded_tokens and not prefix_terms:
         return query
