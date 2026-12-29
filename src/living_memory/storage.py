@@ -5383,13 +5383,7 @@ class MemoryStore:
                 )
                 if recall_map is not None:
                     self._record_map_offer(event_id, now, scope, task, task_pattern, transport_session_id)
-                self._record_recall_history_event(
-                    event_id=event_id,
-                    occurred_at=now,
-                    transport_session_id=transport_session_id,
-                    scope=scope,
-                    task=task,
-                )
+                self._record_recall_history_event(event_id=event_id, occurred_at=now, scope=scope)
                 event = event_id if event_id_only else self.get_recall_event(event_id)
         return selected, event
 
@@ -5899,24 +5893,15 @@ class MemoryStore:
                         hit.update(query=row["query"], scope=row["scope"])
         return hits
 
-    def _record_recall_history_event(
-        self,
-        *,
-        event_id: str,
-        occurred_at: str,
-        transport_session_id: str | None,
-        scope: str,
-        task: str | None,
-    ) -> None:
-        """Index the event instant for lookup attribution and retention."""
+    def _record_recall_history_event(self, *, event_id: str, occurred_at: str, scope: str) -> None:
+        """Index the event instant. The history schema requires the original scope."""
         normalized_at = _normalize_recall_history_instant(occurred_at)
         if normalized_at is None:
             return
         self._conn.execute(
-            f"""INSERT INTO {RECALL_HISTORY_EVENT_TABLE} (
-                    recall_event_id, occurred_at, transport_session_id, scope, task
-                ) VALUES (?, ?, ?, ?, ?)""",
-            (event_id, normalized_at, transport_session_id, scope, task),
+            f"""INSERT INTO {RECALL_HISTORY_EVENT_TABLE} (recall_event_id, occurred_at, scope)
+                VALUES (?, ?, ?)""",
+            (event_id, normalized_at, scope),
         )
 
     def _recent_recall_rows(
@@ -12042,13 +12027,11 @@ class MemoryStore:
 
         if restore:
             for row in conn.execute(f"""
-                SELECT id, created_at, transport_session_id, scope, task FROM recall_events e
+                SELECT id, created_at, scope FROM recall_events e
                 WHERE NOT EXISTS (SELECT 1 FROM {RECALL_HISTORY_EVENT_TABLE} h WHERE h.recall_event_id = e.id)
             """):
                 self._record_recall_history_event(
-                    event_id=row["id"], occurred_at=row["created_at"],
-                    transport_session_id=_optional_str(row["transport_session_id"] or None),
-                    scope=row["scope"], task=_optional_str(row["task"] or None),
+                    event_id=row["id"], occurred_at=row["created_at"], scope=row["scope"],
                 )
 
     def _create_legacy_embedding_index(self) -> None:

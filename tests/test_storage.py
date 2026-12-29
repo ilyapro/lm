@@ -717,10 +717,13 @@ def _organic_tail(node_id: str, prefix: str) -> list[dict[str, object]]:
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_restore_event_times_for_lookup_work_without_decoding_bodies(tmp_path, monkeypatch, interrupted):
     db = tmp_path / "events.db"
+    headers = "SELECT recall_event_id, occurred_at, scope, transport_session_id, task FROM recall_history_events"
     with MemoryStore(db) as store:
         event = _record_event_at(
             store, monkeypatch, "2026-03-01T01:00:00.123456+01:00", results=[], transport="T",
         )
+        expected = [(event.id, "2026-03-01T00:00:00.123456Z", "project:history", None, None)]
+        assert [tuple(row) for row in store.connection.execute(headers)] == expected
         with store.transaction():
             store.connection.execute("UPDATE recall_events SET results = '{'")
             if interrupted:
@@ -730,9 +733,7 @@ def test_restore_event_times_for_lookup_work_without_decoding_bodies(tmp_path, m
                 store.connection.execute("DROP TABLE recall_history_events")
 
     with MemoryStore(db) as store:
-        assert [tuple(row) for row in store.connection.execute(
-            "SELECT recall_event_id, occurred_at FROM recall_history_events"
-        )] == [(event.id, "2026-03-01T00:00:00.123456Z")]
+        assert [tuple(row) for row in store.connection.execute(headers)] == expected
         for microsecond in (123455, 123456):
             store.record_lookup_event(
                 ["A"], transport_session_id="T", occurred_at=f"2026-03-01T00:00:00.{microsecond}Z",
@@ -847,6 +848,7 @@ def test_legacy_delivery_evidence_survives_open_map_changes_and_lookup(tmp_path,
                 ON recall_history_events(scope, task, occurred_at);
             CREATE INDEX idx_recall_delivery_history_node_window ON recall_delivery_history(node_id, outcome_end);
             CREATE INDEX other_delivery_index ON recall_delivery_history(task);
+            UPDATE recall_history_events SET transport_session_id = 'T', task = 'task-a';
             INSERT INTO recall_history_result_nodes SELECT recall_event_id, 'A' FROM recall_history_events;
             INSERT INTO recall_delivery_history
                 SELECT recall_event_id, 'A', occurred_at, '2026-01-02T00:00:00.000000Z',
@@ -896,6 +898,9 @@ def test_legacy_delivery_evidence_survives_open_map_changes_and_lookup(tmp_path,
     with MemoryStore(db) as store:
         conn = store.connection
         assert outcomes() == [historical]
+        assert [tuple(row) for row in conn.execute(
+            "SELECT transport_session_id, task FROM recall_history_events ORDER BY occurred_at"
+        )] == [("T", "task-a"), (None, None)]
         assert [tuple(row) for row in conn.execute("SELECT * FROM recall_history_result_nodes")] == [(old.id, "A")]
         now = datetime(2026, 1, 3, 1, tzinfo=timezone.utc)
         preview = store.recall_telemetry_prune_summary(now=now, max_age_days=1)
