@@ -4930,8 +4930,6 @@ class MemoryStore:
             f" ORDER BY weight DESC, created_at DESC"
         )
 
-        seen: set[str] = set()
-        remaining = len(misses)
         meta_cache: dict[str, dict[str, Any]] = {}
         conn_cache: dict[str, Connection] = {}
         edge_cache: dict[str, RecallGraphEdge] = {}
@@ -5018,7 +5016,7 @@ class MemoryStore:
                 try:
                     node_cursor.execute(sql_union, (u, *scopes, u, u, *scopes))
                     for row in node_cursor:
-                        rowid, conn_id, src, tgt, _ctype, raw_w, _rmeta, ca, _ua, cw = row
+                        rowid, _cid, src, tgt, _ctype, raw_w, _rmeta, ca, _ua, cw = row
                         if not isinstance(raw_w, (int, float)) or not isinstance(ca, str):
                             node_cursor.close()
                             cursor.close()
@@ -5037,8 +5035,6 @@ class MemoryStore:
                             if cw < min_cw or (cw == min_cw and ca < min_ca):
                                 continue
                         elif cw is None or (source_only and cw <= 0.0):
-                            continue
-                        if conn_id in seen:
                             continue
                         rev_ctype = rev_types.get(_ctype)
                         if rev_ctype is None:
@@ -5103,15 +5099,12 @@ class MemoryStore:
                             meta_cache, conn_cache,
                         )
                         u_list.append(connection)
-                if len(u_list) == limit:
-                    remaining -= 1
 
             lo_rowids: dict[str, list[int]] | None = (
                 {u: [] for u in admitted_lo} if (edge_lru is not None and lightweight) else None
             )
 
             def _run_lo_sql(lo_nodes: list[str], target_nodes: set[str]) -> None:
-                nonlocal remaining
                 sql_lo = _recall_type_index_sql(
                     len(lo_nodes), f"rowid, {_RECALL_CONNECTION_COLUMNS}, {weight} AS checked_weight",
                     f"{extra_src} AND {semantic_sql}", adm_left, adm_right,
@@ -5122,8 +5115,6 @@ class MemoryStore:
                 ) in cursor:
                     if cw is None or (source_only and cw <= 0):
                         break
-                    if cid in seen:
-                        continue
                     src_list = result.get(src) if src in target_nodes else None
                     take_src = src_list is not None and len(src_list) < limit
                     if tgt == src:
@@ -5147,39 +5138,38 @@ class MemoryStore:
                         src_list.append(edge_item)
                         if lo_rowids is not None:
                             lo_rowids[src].append(int(rid))
-                        if len(src_list) == limit:
-                            remaining -= 1
                     if take_tgt:
                         tgt_list.append(edge_item)
                         if lo_rowids is not None:
                             lo_rowids[tgt].append(int(rid))
-                        if len(tgt_list) == limit:
-                            remaining -= 1
 
             if admitted_lo:
                 lo_set = set(admitted_lo)
                 _run_lo_sql(admitted_lo, lo_set)
-                lo_tied_map: dict[str, tuple[tuple[str, bool], ...]] = {}
-                if lightweight:
-                    for v in admitted_lo:
-                        lo_tied_map[v] = _tied_incoming_frontier(v, result[v], lo_set)
+                if edge_lru is None:
+                    return result
+
+                lo_tied_map = {
+                    v: _tied_incoming_frontier(v, result[v], lo_set)
+                    for v in admitted_lo if len(result[v]) < limit
+                }
                 if lo_hits:
                     recheck_targets: set[str] = set()
                     recheck_hits: set[str] = set()
-                    for v in admitted_lo:
-                        v_capped = len(result[v]) == limit
-                        v_tied = lo_tied_map[v]
-                        if not v_capped and not v_tied:
-                            continue
-                        v_tied_srcs = {src for src, _ in v_tied}
-                        for h, h_edges in lo_hits.items():
-                            if v_capped:
-                                if any(e[0] == h and e[1] == v for e in h_edges):
-                                    recheck_targets.add(v)
-                                    recheck_hits.add(h)
-                            elif h in v_tied_srcs:
+                    for v, ties in lo_tied_map.items():
+                        for src, _ in ties:
+                            if src in lo_hits:
                                 recheck_targets.add(v)
-                                recheck_hits.add(h)
+                                recheck_hits.add(src)
+                    # A capped list can omit the incoming edge that wins a tie.
+                    # Low-degree hits hold complete lists, including that edge.
+                    capped = lo_set.difference(lo_tied_map)
+                    if capped:
+                        for h, edges in lo_hits.items():
+                            for edge in edges:
+                                if edge[0] == h and edge[1] in capped:
+                                    recheck_targets.add(edge[1])
+                                    recheck_hits.add(h)
                     if recheck_targets:
                         full_lo = admitted_lo + list(recheck_hits)
                         full_lo_set = set(full_lo)
@@ -5188,22 +5178,21 @@ class MemoryStore:
                             if lo_rowids is not None:
                                 lo_rowids[v] = []
                         _run_lo_sql(full_lo, recheck_targets)
-                        for v in recheck_targets:
+                        for v in recheck_targets.intersection(lo_tied_map):
                             lo_tied_map[v] = _tied_incoming_frontier(v, result[v], full_lo_set)
-                if edge_lru is not None:
-                    for u in admitted_lo:
-                        u_list = result[u]
-                        if len(u_list) < limit:
-                            u_tied = lo_tied_map[u]
-                            edge_lru.put(
-                                (scope_key, source_only, limit, u),
-                                (
-                                    tuple(u_list),
-                                    u_tied,
-                                    True,
-                                    tuple(lo_rowids[u]) if (u_tied and lo_rowids is not None) else None,
-                                ),
-                            )
+                for u in admitted_lo:
+                    u_list = result[u]
+                    if len(u_list) < limit:
+                        u_tied = lo_tied_map[u]
+                        edge_lru.put(
+                            (scope_key, source_only, limit, u),
+                            (
+                                tuple(u_list),
+                                u_tied,
+                                True,
+                                tuple(lo_rowids[u]) if (u_tied and lo_rowids is not None) else None,
+                            ),
+                        )
         finally:
             cursor.close()
         return result
