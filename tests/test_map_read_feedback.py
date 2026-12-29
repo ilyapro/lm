@@ -272,6 +272,23 @@ def check_selection(runtime, monkeypatch, used, irrelevant, expected, prefix, tr
     ]
 
 
+@pytest.mark.parametrize("count", [0, 1, 2])
+def test_newest_map_reads_stop_at_the_first_event(runtime, receipts, monkeypatch, count):
+    _, store, _ = runtime
+    event, reads, refs = receipts
+    with store.transaction():
+        store.connection.executemany(
+            """INSERT INTO recall_events(id, query, created_at, transport_session_id, session_id)
+               VALUES (?, 'older', '2026-01-01', 'reader', 'session')""",
+            ((str(i),) for i in range(199)),
+        )
+    if count:
+        expected = [(node, event, None, None) for node in list(reads)[:count]]
+        check_selection(runtime, monkeypatch, refs[:count], [], expected, [event.id])
+    else:
+        check_selection(runtime, monkeypatch, ["map-read:missing:x"], [], [("x", None, None, "not_delivered")], [])
+
+
 @pytest.mark.parametrize("ranked_first", [False, True])
 def test_one_scan_until_both_kinds_of_delivery_are_settled(runtime, monkeypatch, ranked_first):
     _, store, _ = runtime
@@ -290,22 +307,23 @@ def test_one_scan_until_both_kinds_of_delivery_are_settled(runtime, monkeypatch,
     if not ranked_first:
         item = ranked()
     newest, (c,), (third,) = issue(runtime, "newest", ["third"])
-    prefix = [item.id, shared.id] if ranked_first else [shared.id, item.id]
+    prefix = [shared.id, item.id] if ranked_first else [item.id, shared.id]
     check_selection(runtime, monkeypatch, [second, node.id, third, third], [first], [
         (b, shared, None, None), (node.id, item, 1, None), (c, newest, None, None),
         (c, None, None, "duplicate"), (a, shared, None, None),
-    ], [newest.id, *reversed(prefix)])
+    ], [newest.id, *prefix])
 
 
 @pytest.mark.parametrize("case", ["missing", "content", "scope", "lookup", "event", "conflict"])
 def test_unusable_references_do_not_extend_the_scan(runtime, receipts, monkeypatch, case):
     _, store, _ = runtime
-    old, (a, b), (first, second) = receipts
+    old, (a, _), (first, _) = receipts
     new, (c,), (third,) = issue(runtime, "new", ["third"])
     db = store.connection
     if case == "missing":
         first = f"map-read:missing:{a}"
     elif case == "content":
+        store.update_node(a, level="concept")
         store.update_node(a, content="replaced")
     elif case == "scope":
         db.execute("UPDATE recall_map_reads SET scope = 'project:other' WHERE node_id = ?", (a,))
@@ -347,16 +365,18 @@ def test_map_window_counts_unique_caller_events_before_time(runtime, receipts, m
 def test_resolution_keeps_one_snapshot_and_writer_rechecks(runtime, receipts, monkeypatch):
     _, store, _ = runtime
     event, _, refs = receipts
-    header = store.get_recall_event_header
+    current = store.current_map_reads
 
-    def change_transport(event_id):
+    def change_transport(*args, **kwargs):
+        rows = current(*args, **kwargs)
         with sqlite3.connect(store.db_path) as writer:
             writer.execute("""UPDATE recall_events SET transport_session_id = 'other',
-                              query = CAST(X'FF' AS TEXT) WHERE id = ?""", (event_id,))
-        return header(event_id)
+                              query = CAST(X'FF' AS TEXT) WHERE id = ?""", (event.id,))
+        return rows
 
-    monkeypatch.setattr(store, "get_recall_event_header", change_transport)
-    marks = feedback.resolve_explicit_marks(store, refs, None, "reader")
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "current_map_reads", change_transport)
+        marks = feedback.resolve_explicit_marks(store, refs, None, "reader")
     assert [mark.event.query for mark in marks] == [event.query, event.query]
     applied = feedback.apply_explicit_marks(
         store, refs, None, via_tool="memory_recall", source_id="carrier",
