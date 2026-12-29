@@ -187,8 +187,39 @@ MAX_NEIGHBORS_PER_NODE = 200
 LAZY_CHUNK_NODE_LIMIT = 16
 LAZY_ANCHOR_LIMIT = 32
 LAZY_CHUNK_PLAN_LIMIT = 128
+LAZY_CHUNK_SCOPE_LIMIT = 4096
 LEGACY_PASSAGE_MAX_CHARS = 32_768
 LEGACY_PASSAGE_MAX_CHUNKS = 32
+
+
+@dataclass(frozen=True, slots=True)
+class _ChunkReadiness:
+    encoder: str | None
+    identity: tuple[str, tuple[int, ...]]
+    revisions: dict[str, int] | None = None
+    # A nonempty probe never certifies its scope, even after successful repair.
+    pending: frozenset[str] = frozenset()
+
+    def changed_scopes(
+        self, revision: int, current: dict[str, int],
+    ) -> tuple[str, ...] | None:
+        """Every source mutation advances at least one retained scope clock."""
+        previous = self.revisions
+        delta = revision - self.identity[1][0]
+        if previous is None or delta <= 0 or not previous.keys() <= current.keys():
+            return None
+        changed = []
+        advances = 0
+        for scope, value in current.items():
+            step = value - previous.get(scope, 0)
+            if not 0 <= step <= delta:
+                return None
+            advances += step
+            if step or scope not in previous or scope in self.pending:
+                changed.append(scope)
+        # Moves and replacements can advance multiple scopes in a single tick.
+        return tuple(changed) if advances >= delta else None
+
 
 @dataclass(frozen=True, slots=True)
 class RecallResult:
@@ -1344,7 +1375,7 @@ class MemoryRecallService:
             tuple[str | None, ...], tuple[str, str]
         ] = OrderedDict()
         self._complete_chunk_plans: OrderedDict[
-            tuple[str | None, ...], tuple[str | None, tuple[int, ...]]
+            tuple[str | None, ...], _ChunkReadiness
         ] = OrderedDict()
         self._pending_anchor_positions: OrderedDict[
             tuple[str, tuple[str | None, ...]], str
@@ -2159,39 +2190,65 @@ class MemoryRecallService:
                     self._unlabelled_vectors = None
             return pending
 
-    def _pending_plan_identity(self, plan: ScopePlan) -> tuple[int, ...] | None:
-        """Committed pending identity for one resolved search scope set.
-
-        A restricted plan reads only the scopes it can return nodes from, so an
-        unrelated project's write cannot invalidate it. An unrestricted plan
-        depends on the single all-scope identity.
-        """
-        if not plan.restricted:
-            revision = self.store.pending_chunk_revision()
-            return None if revision is None else (revision,)
-        return self.store.pending_scope_revisions(plan.scopes)
-
     def _list_pending_chunks(
         self, plan: ScopePlan, encoder_id: str | None, after: tuple[str, str] | None,
     ) -> list[tuple[str, str]]:
-        """Remember only emptiness proven in the same snapshot as its revisions."""
+        """Only skip scopes proven empty in the snapshot of their revisions."""
         scopes = plan.search_scopes
+        limit = LAZY_CHUNK_NODE_LIMIT + 1
+
+        def discover(scope: str | None) -> list[tuple[str, str]]:
+            return self.store.list_unchunked_node_positions(
+                scope=scope, limit=limit, after=after, encoder_id=encoder_id,
+            )
+
         # A caller can roll back its own writes and reuse their revision numbers.
         cacheable = not self.store.connection.in_transaction
         with self.store.read_snapshot():
-            identity = self._pending_plan_identity(plan) if cacheable else None
-            if identity is not None and self._complete_chunk_plans.get(scopes) == (encoder_id, identity):
-                self._complete_chunk_plans.move_to_end(scopes)
-                return []
-            pending = sorted(
-                (position for item in scopes for position in self.store.list_unchunked_node_positions(
-                    scope=item, limit=LAZY_CHUNK_NODE_LIMIT + 1, after=after, encoder_id=encoder_id,
-                )),
-                key=lambda position: (after is not None and position <= after, *position),
-            )
-            if not pending and identity is not None:
-                self._complete_chunk_plans[scopes] = (encoder_id, identity)
-                self._complete_chunk_plans.move_to_end(scopes)
+            identity = self.store.pending_chunk_identity(
+                plan.scopes if plan.restricted else None,
+            ) if cacheable else None
+            previous = self._complete_chunk_plans.pop(scopes, None) if cacheable else None
+            revisions = None
+            probes = scopes
+            reuse = (identity and previous and previous.encoder == encoder_id
+                     and previous.identity[0] == identity[0])
+            if reuse:
+                if previous.identity == identity:
+                    if not previous.pending:
+                        self._complete_chunk_plans[scopes] = previous
+                        return []
+                    revisions = previous.revisions
+                    probes = tuple(previous.pending)
+                elif previous.revisions is not None:
+                    revisions = self.store.all_pending_scope_revisions(identity[0], LAZY_CHUNK_SCOPE_LIMIT)
+                    if revisions is not None:
+                        probes = previous.changed_scopes(identity[1][0], revisions) or scopes
+
+            remaining: set[str] = set()
+            if probes == (None,):
+                pending = discover(None)
+                if pending or not identity:
+                    return pending
+                if not reuse:
+                    revisions = self.store.all_pending_scope_revisions(identity[0], LAZY_CHUNK_SCOPE_LIMIT)
+            else:
+                def positions() -> Iterator[tuple[str, str]]:
+                    for scope in probes:
+                        rows = discover(scope)
+                        if rows:
+                            remaining.add(scope)
+                            yield from rows
+
+                # Each local prefix contains every possible global prefix member.
+                pending = nsmallest(
+                    limit, positions(),
+                    key=lambda position: (after is not None and position <= after, *position),
+                )
+            if identity and (not pending or revisions is not None):
+                self._complete_chunk_plans[scopes] = _ChunkReadiness(
+                    encoder_id, identity, revisions, frozenset(remaining),
+                )
                 if len(self._complete_chunk_plans) > LAZY_CHUNK_PLAN_LIMIT:
                     self._complete_chunk_plans.popitem(last=False)
             return pending

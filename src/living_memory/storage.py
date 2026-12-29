@@ -362,6 +362,11 @@ _CHUNK_SCOPE_REVISION_VERSION = "6"
 _LEGACY_CHUNK_SCOPE_REVISION_VERSIONS = ("4", "5")
 
 
+def _valid_pending_revision(value: str) -> bool:
+    # Metadata stores SQLite integer counters as text.
+    return isinstance(value, str) and len(value) <= 19 and value.isascii() and value.isdecimal()
+
+
 def _chunk_revision_write(scopes: str, *, chunked_ids: str | None = None) -> str:
     # Every source mutation affects repair discovery, including chunkless
     # sources, so both the all-scope counter and the mutated scopes' pending
@@ -7138,44 +7143,62 @@ class MemoryStore:
 
     def pending_chunk_revision(self) -> int | None:
         """All-scope identity of repair inputs, if this format tracks them."""
-        row = self._conn.execute(
-            "SELECT pending.value FROM metadata pending JOIN metadata format "
-            "ON format.key = ? AND format.value IN ('4', '5', ?) "
-            "WHERE pending.key = 'pending_chunk_revision'",
-            (_CHUNK_SCOPE_REVISION_FORMAT, _CHUNK_SCOPE_REVISION_VERSION),
-        ).fetchone()
-        return int(row[0]) if row is not None else None
+        identity = self.pending_chunk_identity(None)
+        return identity[1][0] if identity else None
 
     def pending_scope_revisions(self, scopes: Sequence[str]) -> tuple[int, ...] | None:
-        """Pending identity of exactly these source scopes, from one snapshot.
+        """Pending revisions in first occurrence order, coarse on formats 4 and 5."""
+        identity = self.pending_chunk_identity(scopes)
+        return identity[1] if identity else None
 
-        The current format keeps one monotonic counter per source scope. A scope
-        with no stored counter has had no source mutation since the format was
-        established (migration seeds every existing scope), so zero is a stable
-        identity for it. Formats 4 and 5 kept only the all-scope counter, which
-        is coarser but still certifies this scope set; unknown formats return
-        ``None`` and force discovery.
-        """
+    def pending_chunk_identity(
+        self, scopes: Sequence[str] | None,
+    ) -> tuple[str, tuple[int, ...]] | None:
+        """Tag counters by format: migration may preserve their numeric values."""
+        if scopes is None:
+            row = self._conn.execute(
+                "SELECT format.value, pending.value FROM metadata pending JOIN metadata format "
+                "ON format.key = ? AND format.value IN ('4', '5', ?) "
+                "WHERE pending.key = 'pending_chunk_revision'",
+                (_CHUNK_SCOPE_REVISION_FORMAT, _CHUNK_SCOPE_REVISION_VERSION),
+            ).fetchone()
+            return (row[0], (int(row[1]),)) if row and _valid_pending_revision(row[1]) else None
+
         names = tuple(dict.fromkeys(scopes))
         keys = [
             _CHUNK_SCOPE_REVISION_FORMAT, "pending_chunk_revision",
             *(_PENDING_SCOPE_REVISION_PREFIX + scope for scope in names),
         ]
-        rows = self._conn.execute(
+        values = dict(self._conn.execute(
             f"SELECT key, value FROM metadata WHERE key IN ({','.join('?' for _ in keys)})",
             keys,
-        ).fetchall()
-        values = dict(rows)
-        version = values.pop(_CHUNK_SCOPE_REVISION_FORMAT, None)
+        ))
+        version = values.get(_CHUNK_SCOPE_REVISION_FORMAT)
         if version == _CHUNK_SCOPE_REVISION_VERSION:
-            return tuple(
-                int(values.get(_PENDING_SCOPE_REVISION_PREFIX + scope, 0))
-                for scope in names
-            )
+            # Migration seeds every existing scope. First insertion creates a
+            # counter for a new scope, so an absent scope has stable revision 0.
+            counters = [values.get(_PENDING_SCOPE_REVISION_PREFIX + scope, "0") for scope in names]
+            if not all(map(_valid_pending_revision, counters)):
+                return None
+            return version, tuple(map(int, counters))
         all_scopes = values.get("pending_chunk_revision")
-        if version in _LEGACY_CHUNK_SCOPE_REVISION_VERSIONS and all_scopes is not None:
-            return (int(all_scopes),) * len(names)
+        if version in _LEGACY_CHUNK_SCOPE_REVISION_VERSIONS and _valid_pending_revision(all_scopes):
+            return version, (int(all_scopes),) * len(names)
         return None
+
+    def all_pending_scope_revisions(self, version: str, limit: int) -> dict[str, int] | None:
+        """Read the entire retained scope set or decline incremental discovery."""
+        if version != _CHUNK_SCOPE_REVISION_VERSION:
+            return None
+        revisions = {}
+        for key, value in self._conn.execute(
+            "SELECT key, value FROM metadata WHERE key >= ? AND key < ? LIMIT ?",
+            (_PENDING_SCOPE_REVISION_PREFIX, "pending_scope_revision;", limit + 1),
+        ):
+            if len(revisions) == limit or not _valid_pending_revision(value):
+                return None
+            revisions[key[len(_PENDING_SCOPE_REVISION_PREFIX):]] = int(value)
+        return revisions
 
     def recall_map_revision(self) -> int | None:
         """Committed identity for map templates and filtered-key FIFO ordering.
