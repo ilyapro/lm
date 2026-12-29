@@ -6241,20 +6241,18 @@ class MemoryStore:
         matches = _pending_recall_match_sql(params)
         if not matches:
             return []
-        # Each positive identity has its own indexed, capped probe. Combining
-        # them as an OR lets SQLite choose missing-identity ranges instead.
+        # Merge disjoint identity ranges in recency order. Keep the limit
+        # on row identities so only the winners need their event bodies.
         probes = " UNION ALL ".join(
-            f"""SELECT * FROM (
-                SELECT rowid AS event_rowid, created_at FROM recall_events INDEXED BY {index}
-                WHERE feedback_applied = 0 AND {predicate}
-                ORDER BY created_at DESC, rowid DESC LIMIT :limit
-            )"""
+            f"""SELECT rowid AS event_rowid, created_at FROM recall_events
+                {f"INDEXED BY {index}" if index else ""}
+                WHERE feedback_applied = 0 AND {predicate}"""
             for index, predicate in matches
         )
         return self._conn.execute(
             f"""
             WITH selected AS (
-                SELECT * FROM ({probes})
+                {probes}
                 ORDER BY created_at DESC, event_rowid DESC LIMIT :limit
             )
             SELECT {columns} FROM selected
@@ -13036,30 +13034,21 @@ def _pending_recall_match_sql(context: Mapping[str, Any]) -> list[tuple[str, str
             ))
         missing.append(f"COALESCE({field}, '') = ''")
     if context["transport_session_id"]:
-        if not explicit:
-            clauses = ["transport_session_id = :transport_session_id"]
-            index = "idx_recall_events_transport_created"
-        elif "task" not in explicit:
-            clauses = [
-                "transport_session_id IS NOT NULL",
-                "transport_session_id != ''",
-                "(session_id IS NULL OR session_id = '')",
-                "transport_session_id = :transport_session_id",
-            ]
-            index = "idx_recall_pending_transport_session"
-        else:
-            clauses = [
-                "transport_session_id IS NOT NULL",
-                "transport_session_id != ''",
-                "(task IS NULL OR task = '')",
-                "transport_session_id = :transport_session_id",
-            ]
-            if "session_id" in explicit:
-                clauses.append("COALESCE(session_id, '') = ''")
-            index = "idx_recall_pending_transport_task_session"
+        transport = "transport_session_id = :transport_session_id"
         if context["agent"]:
-            clauses.append(_compatible_recall_identity_sql("agent"))
-        matches.append((index, " AND ".join(clauses)))
+            transport += " AND " + _compatible_recall_identity_sql("agent")
+        if not explicit:
+            matches.append(("idx_recall_events_transport_created", transport))
+        else:
+            # Leave transport fallback plannable across index replacement.
+            transport += " AND transport_session_id IS NOT NULL AND transport_session_id != ''"
+            if "task" in explicit:
+                transport += " AND (task IS NULL OR task = '')"
+                matches.append(("", transport + " AND COALESCE(session_id, '') = ''"))
+                if "session_id" not in explicit:
+                    matches.append(("", transport + " AND COALESCE(session_id, '') > ''"))
+            else:
+                matches.append(("", transport + " AND (session_id IS NULL OR session_id = '')"))
     return matches
 
 
