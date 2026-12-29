@@ -163,13 +163,12 @@ def follow(store: MemoryStore, node_id: str) -> None:
 def cluster(label: str, medoid_id: str, *, count: int = 2, ask_hint: str | None = None):
     """One cluster of a delivered payload, in ``MapCluster.to_dict`` shape."""
 
-    hint = ask_hint if ask_hint is not None else label
     return {
         "label": label,
         "count": count,
         "medoid": {"node_id": medoid_id, "example": f"{label} example"},
-        "ask_hint": hint,
-        "plan_item": f"on touching {label} - recall '{hint}' ({count})",
+        "ask_hint": ask_hint if ask_hint is not None else label,
+        "plan_item": f"if {label}, lookup medoid+map_event_id",
     }
 
 
@@ -348,7 +347,7 @@ def test_the_streak_grows_through_the_markers_it_produces(store: MemoryStore) ->
 
 
 def test_a_later_query_echoing_a_cluster_resets_the_streak(store: MemoryStore) -> None:
-    """The plan item was followed: a later recall asked what the map said to ask."""
+    """A later recall explores the topic named by an earlier map."""
 
     medoids = unread_deliveries(store, CURTAIL_STREAK)
     # Paired against test_a_streak_of_unread_deliveries_collapses_the_map: the

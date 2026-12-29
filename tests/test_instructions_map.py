@@ -84,7 +84,7 @@ def cluster(label: str, count: int, *, node_id: str = "01AAAAAAAAAAAAAAAAAAAAAAA
         "count": count,
         "medoid": {"node_id": node_id, "example": "an example line from the medoid"},
         "ask_hint": label,
-        "plan_item": f"on touching {label} - recall '{label}' ({count})",
+        "plan_item": f"if {label}, lookup medoid+map_event_id",
     }
 
 
@@ -214,7 +214,7 @@ def test_line_is_byte_identical_to_render_compact() -> None:
             count=count,
             medoid=MapMedoid(node_id=f"01{index:024d}", example="example"),
             ask_hint=label,
-            plan_item=f"on touching {label} - recall '{label}' ({count})",
+            plan_item=f"if {label}, lookup medoid+map_event_id",
             stage="structural",
             member_ids=tuple(f"01{index:024d}" for _ in range(count)),
         )

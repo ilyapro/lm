@@ -388,12 +388,9 @@ class MapCluster:
     label: str
     count: int
     medoid: MapMedoid
-    #: How to phrase a recall for this cluster. At stage 3 this is a past
-    #: grounded query verbatim — not a guess at good wording, but wording that
-    #: already worked once.
+    #: Wording for exploring the topic. Even a grounded query may be shortened.
     ask_hint: str
-    #: Transferable into the agent's own todo plan, which on a linear
-    #: ``--print`` pass is its only surface of self-observation.
+    #: Conditional reminder to read this representative from its source map.
     plan_item: str
     stage: str
     member_ids: tuple[str, ...]
@@ -1304,9 +1301,8 @@ def _delivered_items(payload: Any) -> list[_DeliveredItem]:
 def _echoes(phrasing: frozenset[str], query: frozenset[str]) -> bool:
     """Whether ``query`` carries enough of ``phrasing`` to count as asking it.
 
-    Containment of the *phrasing* in the query, not the reverse: a plan item
-    says "recall X", and the recall that follows it is free to say more than X
-    — it usually does. Weighting the shared tokens by rarity, as
+    A follow-up query may expand a label or ask-hint, so measure how much
+    of the phrasing it includes. Weighting the shared tokens by rarity, as
     :mod:`living_memory.grounding` does for content, would need a corpus this
     path has no budget to build; a label is a handful of tokens the cascade
     already chose for being distinguishing, so unweighted containment over the
@@ -2721,7 +2717,7 @@ class RecallMapBuilder:
                 example=_shorten(medoid.node.content, example_chars),
             ),
             ask_hint=ask_hint,
-            plan_item=f"on touching {label} - recall '{ask_hint}' ({count})",
+            plan_item=f"if {label}, lookup medoid+map_event_id",
             stage=group.stage,
             member_ids=tuple(member.node.id for member in group.members),
         )

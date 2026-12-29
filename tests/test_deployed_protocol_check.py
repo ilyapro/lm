@@ -556,7 +556,7 @@ def test_real_fastmcp_projection_keeps_history_private_and_detects_drift(
                     "label": "deploy recipes", "count": 3,
                     "medoid": {"node_id": "01AAAAAAAAAAAAAAAAAAAAAAAA", "example": "synthetic"},
                     "ask_hint": "deploy recipes",
-                    "plan_item": "on touching deploy recipes - recall 'deploy recipes' (3)",
+                    "plan_item": "if deploy recipes, lookup medoid+map_event_id",
                 }],
                 "pool": 3, "covered": 3,
             },

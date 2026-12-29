@@ -193,7 +193,7 @@ def test_structural_keys_label_their_own_clusters(
     biggest = built.clusters[0]
     assert biggest.label == "session bootstrap"
     assert biggest.ask_hint == "session bootstrap"
-    assert biggest.plan_item == "on touching session bootstrap - recall 'session bootstrap' (2)"
+    assert biggest.plan_item == "if session bootstrap, lookup medoid+map_event_id"
     assert biggest.medoid.node_id == nodes[0].id  # highest-ranked, no vectors here
     assert biggest.medoid.example == "ritual step one"
 
@@ -359,6 +359,20 @@ def test_anchor_query_becomes_both_label_and_ask_hint(store: MemoryStore) -> Non
     # The hint is the past query verbatim: a proven way to ask, not a guess.
     for cluster in built.clusters:
         assert cluster.ask_hint == cluster.label
+
+
+def test_plan_points_to_the_medoid_even_when_the_anchor_is_cut(store: MemoryStore) -> None:
+    node = make_node(store, "Inspect the saved snapshot before deleting the original.")
+    query = """verify pilot's "release snapshot" before removing the archived copy from storage today"""
+    seed_anchor(store, query, [node])
+
+    built = RecallMapBuilder(store).build(pool([node]), scope=SCOPE)
+
+    assert built is not None
+    cluster, = built.clusters
+    assert cluster.ask_hint == query[:recall_map.MAX_ASK_HINT_CHARS - 1].rstrip() + "…"
+    assert cluster.label.endswith("…")
+    assert cluster.plan_item == f"if {cluster.label}, lookup medoid+map_event_id"
 
 
 def test_heaviest_edge_wins_and_decayed_anchors_do_not_label(store: MemoryStore) -> None:
@@ -1335,7 +1349,7 @@ def test_plan_items_are_transferable_todo_lines(store: MemoryStore) -> None:
     built = RecallMapBuilder(store).build(pool(nodes), scope=SCOPE)
 
     assert built is not None
-    assert built.plan_items() == ["on touching deploy recipe - recall 'deploy recipe' (2)"]
+    assert built.plan_items() == ["if deploy recipe, lookup medoid+map_event_id"]
 
 
 # ----------------------------------------------------------------------
@@ -2121,7 +2135,7 @@ def test_the_journal_changes_nothing_for_the_consumers_that_read_the_payload() -
                 "count": 4,
                 "medoid": {"node_id": "01MEDOID", "example": "the note"},
                 "ask_hint": "sealed holdout",
-                "plan_item": "on touching sealed holdout drill - recall 'sealed holdout' (4)",
+                "plan_item": "if sealed holdout drill, lookup medoid+map_event_id",
             }
         ],
         "pool": 40,

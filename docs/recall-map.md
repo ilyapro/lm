@@ -42,13 +42,16 @@ Each cluster carries:
 | `label` | A short, distinct name for the group |
 | `count` | Residual members represented by the group |
 | `medoid.node_id` | A representative node that `memory_lookup` can fetch |
-| `medoid.example` | A budget-dependent excerpt; omitted when squeezed away |
-| `ask_hint` | A query for a follow-up recall |
-| `plan_item` | `on touching <label> - recall '<ask_hint>' (<count>)` |
+| `medoid.example` | A budget-dependent excerpt of the representative |
+| `ask_hint` | Wording for exploring the topic with another recall |
+| `plan_item` | `if <label>, lookup medoid+map_event_id` |
 
-An agent can carry `plan_item` into its own plan. It is a conditional reminder
-to recall relevant knowledge when that part of the work becomes current. The
-server does not create or manage the agent's plan.
+When the topic becomes relevant, read the example in full on the same transport
+with `memory_lookup(node_id=cluster.medoid.node_id, map_event_id=response.recall_event_id)`.
+Carry both ids with the reminder if you copy it into a plan. Use the returned
+`feedback_ref` for subsequent `used` or `irrelevant` marks. The label and
+`ask_hint` can both come from a past query and end in `…`. A new search with
+that wording may return different nodes.
 
 The map adds `pool`, `covered` and, when needed, `more`. These describe the
 considered pool, represented members and omitted clusters; they do not claim
