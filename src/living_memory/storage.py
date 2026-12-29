@@ -1618,19 +1618,6 @@ _RECALL_CANDIDATE_SELECT_SQL = (
 )
 
 
-def _needs_python_json(text: str) -> bool:
-    """Receiving SQLite TEXT checks UTF-8 even in unselected members.
-
-    SQLite can stop at a raw NUL and accepts integers beyond Python's
-    digit limit. Let json.loads decide on any possible oversized number.
-    """
-    limit = sys.get_int_max_str_digits()
-    return "\x00" in text or (
-        0 < limit < len(text)
-        and "0" * (limit + 1) in text.translate(str.maketrans("0123456789", "0000000000"))
-    )
-
-
 def _json_member_path(key: str) -> str:
     # Keep dots and brackets literal even when the name contains a quote.
     encoded = json.dumps(key, ensure_ascii=True)[1:-1].replace(r'\"', r'\u0022')
@@ -1651,18 +1638,21 @@ def _json_each_after_parse_sql(column: str, *, text_only: bool) -> str:
     return f"json_each({source})"
 
 
-def _validation_json_sql(column: str) -> str:
-    """Return omitted JSON only when SQLite cannot certify a Python read.
+def _python_json_fallback_sql(column: str) -> str:
+    """Check valid JSON text for differences from a full Python read.
 
     The writer emits printable ASCII. SQLite also accepts invalid UTF-8,
-    stops at raw NUL and can read deeper trees and larger integers.
+    stops at raw NUL and can read deeper trees and larger integers. Every
+    level adds at least two characters to a JSON path.
     """
+    depth = sys.getrecursionlimit()
+    limit = sys.get_int_max_str_digits()
+    minimum = min(depth, limit or depth)
     return (
-        f"CASE WHEN typeof({column}) != 'text' OR NOT json_valid({column})"
-        f" OR instr({column}, char(0)) OR {column} GLOB '*[^ -~]*' THEN {column}"
-        f" WHEN (SELECT count(*) FILTER (WHERE type IN ('object','array')) >= {sys.getrecursionlimit() // 2}"
-        f" OR max(type = 'integer' AND typeof(atom) != 'integer') FROM json_tree({column}))"
-        f" THEN {column} END AS check_{column}"
+        f" WHEN instr({column}, char(0)) OR {column} GLOB '*[^ -~]*' THEN {column}"
+        f" WHEN length(CAST({column} AS BLOB)) >= {minimum} AND EXISTS ("
+        f"SELECT 1 FROM json_tree({column}) WHERE type = 'integer' AND typeof(atom) != 'integer'"
+        f" OR type IN ('object','array') AND length(fullkey) >= {depth}) THEN {column}"
     )
 
 
@@ -1673,12 +1663,16 @@ def _knowledge_fields_sql(
     # Full readers require Python JSON. Exact lookup also accepts SQLite
     # JSONB, but legacy bytes can be Python input in a different encoding.
     project = f"typeof({column}) = 'text'"
-    fallback = ""
+    raw = column
     if strict:
         project += f" AND json_valid({column})"
-        fallback = f" WHEN json_type({column}) != 'object' OR _lm_needs_python_json({column}) THEN {column}"
-    elif sqlite3.sqlite_version_info >= (3, 45):
-        project += f" OR json_valid({column}, 8)"
+        fallback = f" WHEN json_type({column}) != 'object' THEN {column}" + _python_json_fallback_sql(column)
+    else:
+        # Nonstandard numbers such as NaN must not be normalized to null.
+        fallback = f" WHEN typeof({column}) = 'text' AND NOT json_valid({column}) THEN {column}"
+        if sqlite3.sqlite_version_info >= (3, 45):
+            project += f" OR json_valid({column}, 8)"
+            raw = f"CASE WHEN typeof({column}) = 'blob' THEN json({column}) ELSE {column} END"
 
     source = f"CASE WHEN {project} THEN {column} END"
     values = ", ".join(f"({source}) -> ? AS {column}_{i}" for i in range(len(keys)))
@@ -1693,7 +1687,7 @@ def _knowledge_fields_sql(
         f" WHEN NOT ({project}) THEN {column}{fallback}"
         " WHEN (SELECT count(*) > count(DISTINCT key) OR max(instr(key, char(0)))"
         f" FROM {members} WHERE key IN ({names}) OR instr(key, char(0)))"
-        f" THEN {column} END AS raw_{column}"
+        f" THEN {raw} END AS raw_{column}"
     )
 
 
@@ -2239,7 +2233,6 @@ class MemoryStore:
 
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         register_file_evidence(self._conn)
-        self._conn.create_function("_lm_needs_python_json", 1, _needs_python_json)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
         # Must precede journal_mode = WAL on a brand-new database: WAL setup
@@ -3479,8 +3472,10 @@ class MemoryStore:
                 "access_count", "usefulness_score", "confidence", "unique_agents",
             ))
         for column in checks:
-            columns.append(_validation_json_sql(column) if not history else
-                           f"CASE WHEN NOT json_valid({column}) THEN {column} END AS check_{column}")
+            check = f"CASE WHEN NOT json_valid({column}) THEN {column}"
+            if not history:
+                check += f" WHEN typeof({column}) != 'text' THEN {column}" + _python_json_fallback_sql(column)
+            columns.append(f"{check} END AS check_{column}")
         if context_key is not None:
             fields["context"] = (context_key,)
 

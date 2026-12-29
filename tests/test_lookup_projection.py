@@ -281,6 +281,7 @@ def test_knowledge_members_match_full_reader(runtime):
         r'{"dig\u0065st_version":{"value":[true,false,null,1.25]}}',
         r'{"digest_version":123456789012345678901234567890}',
         b'{"digest_version":["first"],"digest_version":[true,null]}',
+        '{"digest_version":[NaN,Infinity,-Infinity]}',
         b'{"digest_version":"legacy"}',
         '{"digest_version":"legacy"}'.encode("utf-16"),
     ]:
