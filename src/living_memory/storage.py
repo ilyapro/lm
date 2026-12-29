@@ -4601,13 +4601,15 @@ class MemoryStore:
             if meta is not None:
                 allowed = meta.allowed_ids(plan)
                 self._conn.create_function("_lm_node_ok", 1, allowed.__contains__)
-                adm_src = " AND _lm_node_ok(connections.target_id)"
-                adm_tgt = " AND _lm_node_ok(connections.source_id)"
-                if not indexed:
-                    adm_src = adm_tgt + adm_src
+                if indexed:
+                    adm_src = " AND _lm_node_ok(connections.target_id)"
+                    adm_tgt = " AND _lm_node_ok(connections.source_id)"
+                else:
+                    filters += " AND _lm_node_ok(connections.source_id) AND _lm_node_ok(connections.target_id)"
             else:
                 predicate, scopes = _recall_node_predicate(plan)
-                adm_src = adm_tgt = (
+                scopes = scopes * 2
+                filters += (
                     f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.source_id AND {predicate})"
                     f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.target_id AND {predicate})"
                 )
@@ -4625,15 +4627,15 @@ class MemoryStore:
                     if not chunk:
                         continue
                 sql = _recall_type_index_sql(len(chunk), columns, filters, adm_src, adm_tgt)
-                params = (*chunk, *scopes, *scopes, *scopes, *scopes)
+                params = (*chunk, *scopes, *scopes)
             else:
                 placeholders = ",".join("?" for _ in chunk)
                 sql = (
                     f"SELECT {columns} FROM connections WHERE "
                     f"(source_id IN ({placeholders}) OR target_id IN ({placeholders}))"
-                    f"{filters}{adm_src} ORDER BY checked_weight DESC, created_at DESC"
+                    f"{filters} ORDER BY checked_weight DESC, created_at DESC"
                 )
-                params = (*chunk, *chunk, *scopes, *scopes)
+                params = (*chunk, *chunk, *scopes)
 
             with closing(self._conn.cursor()) as cursor:
                 if use_fast_decode:
