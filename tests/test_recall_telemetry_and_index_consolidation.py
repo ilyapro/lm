@@ -972,15 +972,33 @@ def test_worker_expires_rejections_without_another_request(tmp_path: Path, monke
                     elapsed += 86400
             release.set()
 
-        with scheduler._cond:
-            assert scheduler._cond.wait_for(task.is_idle, timeout=5)
-            assert task.scheduled_at == 14 * 86400 + 1
-            batches = task.batches
-            elapsed = task.scheduled_at
-            scheduler._cond.notify_all()
-            assert scheduler._cond.wait_for(lambda: task.batches > batches, timeout=5)
-            assert task.batches == batches + 1 and task.is_idle() and task.next_wake_at() is None
+        def advance(deadline):
+            nonlocal elapsed
+            with scheduler._cond:
+                assert scheduler._cond.wait_for(task.is_idle, timeout=5)
+                assert task.scheduled_at == deadline
+                batches = task.batches
+                elapsed = deadline
+                scheduler._cond.notify_all()
+                assert scheduler._cond.wait_for(lambda: task.batches > batches, timeout=5)
+                assert task.batches == batches + 1 and task.is_idle()
+
+        advance(14 * 86400 + 1)
+        assert task.next_wake_at() is None
         assert [r[0] for r in store.connection.execute("SELECT node_id FROM recall_feedback_marks")] == ["last"]
+
+        if source == "sleeping":
+            # An accepted mark exposes the tail but cannot postpone another timer.
+            scheduler.schedule_recall_telemetry_prune(3600)
+            _, sql = _record_sql(store.connection, lambda: store.record_feedback_marks([
+                {"node_id": "accepted", "mark": "used", "accepted": True},
+            ]))
+            reads = [q for q in sql if q.lstrip().upper().startswith("SELECT")]
+            assert len(reads) == 1 and "MIN(marked_at)" in reads[0]
+            advance(elapsed + 3600)
+            advance(15 * 86400 + 1)
+            assert task.next_wake_at() is None
+            assert [r[0] for r in store.connection.execute("SELECT node_id FROM recall_feedback_marks")] == ["accepted"]
     finally:
         release.set()
         scheduler.close()
