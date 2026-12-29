@@ -334,6 +334,112 @@ def test_is_rejected_alternative_and_unicode_escape_and_procedural_trigger_parit
                 assert {"rejected-true", "rejected-escaped"} <= returned_ids
 
 
+@pytest.mark.parametrize("change", ["move", "text", "decay", "delete"])
+def test_direct_selection_reads_the_ranked_source(tmp_path, monkeypatch, change):
+    path = tmp_path / "selection.db"
+    with MemoryStore(path) as store, MemoryStore(path) as writer:
+        original = _seed_node(store, "source", content="harbor alpha", provenance={"source": "initial"})
+        service = MemoryRecallService(store, embedder=_StaticEncoder(), anchor_seeding=False)
+        read = store.get_recall_nodes
+
+        def edit(ids, plan, **kwargs):
+            assert store.connection.in_transaction
+            with writer.transaction():
+                if change == "delete":
+                    writer.delete_node_chunks(original.id)
+                    writer.connection.execute("DELETE FROM nodes WHERE id=?", (original.id,))
+                elif change == "decay":
+                    writer.soft_delete_node(original.id)
+                else:
+                    writer.update_node(original.id, content="another source", context={
+                        "scope": SCOPE if change == "text" else "project:other",
+                    })
+            return read(ids, plan, **kwargs)
+
+        monkeypatch.setattr(store, "get_recall_nodes", edit)
+        result, = service.memory_recall(
+            original.content, scope=SCOPE, depth=0, log_access=False, repair_pending=False,
+        )
+        assert result.node == original
+        assert result.lexical_score == 1
+        assert not store.connection.in_transaction
+
+
+@pytest.mark.parametrize("repeatable", [False, True])
+@pytest.mark.parametrize("scope", [SCOPE, None])
+def test_late_map_and_full_tail_only_read_matching_sources(tmp_path, monkeypatch, repeatable, scope):
+    path = tmp_path / "residual.db"
+    with MemoryStore(path) as store, MemoryStore(path) as writer:
+        ids = ["first", "move", "text", "decay", "delete", "global", "keep"]
+        nodes = {
+            key: _seed_node(
+                store, key, content=f"harbor alpha diagnostic {key}", confidence=0.95 - i * 0.1,
+                scope="global" if key == "global" else SCOPE,
+                context={"procedure_id": key, "extra": "x" * 8192},
+            )
+            for i, key in enumerate(ids)
+        }
+        service = MemoryRecallService(store, embedder=_StaticEncoder(), anchor_seeding=False)
+        full, projected = [], []
+        read = store.get_recall_nodes
+        metadata = store.get_recall_map_metadata
+
+        def bodies(ids, plan, **kwargs):
+            batch = list(ids)
+            full.extend(batch)
+            return read(batch, plan, **kwargs)
+
+        def project(ids):
+            projected.extend(ids)
+            return metadata(ids)
+
+        monkeypatch.setattr(store, "get_recall_nodes", bodies)
+        monkeypatch.setattr(store, "get_recall_map_metadata", project)
+        with service.recall_response(
+            "harbor alpha diagnostic", scope=scope, depth=0, max_results=1,
+            repeatable_selection=repeatable, log_access=False, repair_pending=False,
+        ) as results:
+            assert [r.node_id for r in results] == ["first"]
+        tail = service.last_residual
+        relevance = service.last_query_relevance
+        assert len(tail) == len(ids) - 1 and not store.connection.in_transaction
+        assert full == ["first"] and not projected
+        with writer.transaction():
+            writer.update_node("move", context={"scope": "project:other", "procedure_id": "foreign"})
+            writer.update_node("text", content="unrelated")
+            writer.soft_delete_node("decay")
+            writer.delete_node_chunks("delete")
+            writer.connection.execute("DELETE FROM nodes WHERE id='delete'")
+        expected = [r for r in relevance.ranked if r.node_id in {"global", "keep"}]
+        built = RecallMapBuilder(store).build(tail, relevance=relevance)
+        assert built.pool_size == 2
+        assert full == ["first"] and projected == [r.node_id for r in expected]
+        assert all("extra" not in r.node.context for r in tail.for_recall_map())
+        assert not store.connection.in_transaction
+        writer.update_node("keep", content="subsequent change")
+        assert list(tail) == [r._with_node(nodes["global"]) for r in expected if r.node_id == "global"]
+        assert full == ["first", "global"] and not store.connection.in_transaction
+
+
+def test_direct_selector_cannot_promote_a_replaced_body(tmp_path):
+    with MemoryStore(tmp_path / "promotion.db") as store:
+        for i in range(4):
+            _seed_node(store, str(i), content=f"harbor alpha {i}", confidence=0.9 - i * 0.1)
+
+        def promote(limited, residual, limit, relevance):
+            assert not store.connection.in_transaction
+            assert isinstance(residual[-1].node, RecallCandidateNode)
+            store.update_node(residual[-1].node_id, content="changed")
+            return [residual[-1]], limited + residual[:-1]
+
+        service = MemoryRecallService(store, embedder=_StaticEncoder(), anchor_seeding=False)
+        assert service.memory_recall(
+            "harbor alpha", scope=SCOPE, depth=0, max_results=1, select_results=promote, repair_pending=False,
+        ) == []
+        assert store.get_recall_event(service.last_recall_event_id).result_ids == []
+        assert all(store.get_node(str(i)).access_count == 0 for i in range(4))
+
+
 def test_select_results_hydrates_promoted_residual_node(tmp_path: Path):
     with MemoryStore(tmp_path / "select.sqlite3", chunk_embedder=_StaticEncoder().embed_batch) as store:
         with store.transaction():
