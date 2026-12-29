@@ -74,7 +74,7 @@ def _assert_sane(
 ) -> None:
     """Assert every invariant a chunk list must satisfy for any input."""
 
-    total = count_tokens(text, tokenizer=tokenizer or HeuristicTokenizer())
+    total = len((tokenizer or HeuristicTokenizer()).token_spans(text))
     assert chunks, "a text with tokens must produce at least one chunk"
     assert [chunk.chunk_index for chunk in chunks] == list(range(len(chunks)))
     assert chunks[0].token_start == 0
@@ -90,8 +90,10 @@ def _assert_sane(
         assert 0 < chunk.token_count <= window
         assert chunk.token_start < chunk.token_end
         if previous is not None:
-            assert previous.token_start <= chunk.token_start
-            assert previous.token_end <= chunk.token_end
+            assert previous.token_start < chunk.token_start
+            assert previous.token_end < chunk.token_end
+            assert previous.char_start < chunk.char_start
+            assert previous.char_end < chunk.char_end
             assert chunk.token_start <= previous.token_end, "coverage must not gap"
         covered.update(range(chunk.token_start, chunk.token_end))
         characters.update(range(chunk.char_start, chunk.char_end))
@@ -515,26 +517,70 @@ def test_model_tokenizer_counts_past_the_configured_sequence_limit(
     assert model_tokenizer.name.startswith("model:")
 
 
-def test_model_tokenizer_chunks_fit_the_encoder_sequence_limit(
-    model_tokenizer: Tokenizer,
-) -> None:
-    """Re-encoding a chunk on its own must still fit max_seq_length."""
+def test_model_counts_standalone_ids_even_with_dense_source_offsets():
+    calls = []
 
-    chunks = chunk_text(CATALOG_NOTE, tokenizer=model_tokenizer)
+    def encode(text, *, add_special_tokens):
+        assert not add_special_tokens
+        calls.append(text)
+        offsets = [(i, i + 1) for i in range(len(text))]
+        if text.startswith("b"):
+            offsets.insert(0, (0, 0))
+        return SimpleNamespace(ids=list(range(len(offsets))), offsets=offsets)
 
+    tokenizer = ModelTokenizer(SimpleNamespace(encode=encode), "test")
+
+    def split(text):
+        return chunk_text(text, tokenizer=tokenizer, max_tokens=5, overlap_tokens=2)
+
+    assert [w.text for w in split("abc")] == ["abc"]
+    assert calls == ["abc"]
+    assert [w.text for w in split("abcd")] == ["abc", "d"]
+    assert "bcd" in calls
+    assert count_tokens("bcd", tokenizer=tokenizer) == 4
+    with pytest.raises(ValueError, match="source span"):
+        chunk_text("b", tokenizer=tokenizer, max_tokens=3, overlap_tokens=0)
+
+
+@pytest.mark.parametrize("text", [
+    CATALOG_NOTE,
+    "1. two 👨‍👦 🐼 😀 🛠️ ready " * 12 + "remember final condition",
+    "中文字符计算长度" * 100,
+    "0123456789abcdef" * 100,
+    "ﷺ" * 100 + " end",
+    "  " + "e\u0301 A\u030a\u0301 ㍍ ﬁ " * 90 + " last  ",
+])
+@pytest.mark.parametrize("overlap", [0, DEFAULT_OVERLAP_TOKENS])
+def test_model_windows_reach_the_encoder_intact(model_tokenizer, text, overlap):
+    model = model_tokenizer._tokenizer
+    chunks = chunk_text(text, tokenizer=model_tokenizer, overlap_tokens=overlap)
+    _assert_sane(chunks, text, window=126, tokenizer=model_tokenizer)
     assert len(chunks) > 1
+    for left, right in zip(chunks, chunks[1:]):
+        assert left.token_end - right.token_start <= overlap
     for chunk in chunks:
-        standalone = count_tokens(chunk.text, tokenizer=model_tokenizer)
-        assert standalone + ENCODER_SPECIAL_TOKENS <= MODEL_MAX_SEQ_LENGTH, chunk
-        # Count actual encoder ids as well as normalized character spans.
-        encoded = model_tokenizer._tokenizer.encode(chunk.text, add_special_tokens=True)
-        assert len(encoded.ids) <= MODEL_MAX_SEQ_LENGTH, chunk
+        full = model.encode(chunk.text, add_special_tokens=True)
+        assert len(full.ids) <= MODEL_MAX_SEQ_LENGTH
+        assert count_tokens(chunk.text, tokenizer=model_tokenizer) == len(full.ids) - ENCODER_SPECIAL_TOKENS
+        sent, _ = model.encode_for_encoder([chunk.text], max_length=MODEL_MAX_SEQ_LENGTH)
+        assert sent == [full.ids]
+
+
+def test_normalized_seams_preserve_words_and_paragraphs(model_tokenizer):
+    words = "A\u030a\u0301 e\u0301 " * 140
+    paragraphs = [words.rstrip(), "\u200bSecond", "<mask> third"]
+    text = "\n\n".join(paragraphs)
+    chunks = chunk_text(text, tokenizer=model_tokenizer, overlap_tokens=0)
+    assert [w.text for w in chunks[-2:]] == paragraphs[1:]
+    assert " ".join(w.text for w in chunks[:-2]) == paragraphs[0]
+    model = model_tokenizer._tokenizer
+    assert [i for w in chunks for i in model.encode(w.text).ids] == model.encode(text).ids
 
 
 def test_heuristic_tokenizer_approximates_the_model_tokenizer(
     model_tokenizer: Tokenizer, heuristic: HeuristicTokenizer
 ) -> None:
-    """The fallback counter must stay close to — and not below — the real one."""
+    """Check the approximation on mixed prose. Other inputs can exceed it."""
 
     real = count_tokens(CATALOG_NOTE, tokenizer=model_tokenizer)
     estimated = count_tokens(CATALOG_NOTE, tokenizer=heuristic)
