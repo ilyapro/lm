@@ -2687,19 +2687,22 @@ class RecallMapBuilder:
         budget = MAX_RESPONSE_CHARS - full_size + encoded_length(examples)
         best: list[str] = []
         while low <= high:
-            # Probe the floor first. If it costs too much, no wider cut fits.
+            # Price the narrowest informative cut first, then bisect.
             width = (low + high) // 2 if best else low
             shortened = [_shorten(text, width) for text in examples]
-            if encoded_length(shortened) <= budget:
+            if not best and any(
+                len(text) < min(floor, len(source))
+                for text, source in zip(shortened, examples, strict=True)
+            ):
+                # A cut just after a space loses a character to rstrip.
+                low = width + 1
+                continue
+            if encoded_length(shortened) > budget:
+                high = width - 1
+            else:
                 best = shortened
                 low = width + 1
-            else:
-                high = width - 1
-        # A cut just after a space loses a character to rstrip.
-        if not best or any(
-            len(text) < min(floor, len(source))
-            for text, source in zip(best, examples, strict=True)
-        ):
+        if not best:
             return []
         return [
             replace(cluster, medoid=replace(cluster.medoid, example=text))
