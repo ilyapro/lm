@@ -159,6 +159,8 @@ _RETIRED_RECALL_EVENT_INDEXES: tuple[str, ...] = (
     "idx_recall_events_scope_pending_created",
     "idx_recall_events_scope_pattern_created",
     "idx_recall_pending_transport",
+    "idx_recall_pending_transport_task_session",
+    "idx_recall_pending_transport_session",
     "idx_recall_pending_session",
 )
 
@@ -179,6 +181,14 @@ def _recall_label_key(label: str) -> str:
 _RECALL_LABEL = "COALESCE(NULLIF(task_pattern, ''), task, '')"
 _RECALL_LABEL_KEY = _recall_label_key(_RECALL_LABEL)
 _RECALL_TRANSPORT = f"CASE WHEN {_RECALL_LABEL} = '' THEN transport_session_id END"
+
+# Prefix the transport with two fixed-width bits (missing task, missing
+# session). Each compatible class is one contiguous range in recency order.
+_NO_TASK = "(COALESCE(task, '') = '')"
+_NO_SESSION = "(COALESCE(session_id, '') = '')"
+_PENDING_TRANSPORT = f"transport_session_id != '' AND ({_NO_TASK} OR {_NO_SESSION})"
+_PENDING_TRANSPORT_KEY = f"{_NO_TASK} || {_NO_SESSION} || transport_session_id"
+_PENDING_TRANSPORT_INDEX = "idx_recall_pending_transport_missing"
 
 _RECALL_EVENT_CANONICAL_INDEXES: tuple[tuple[str, str], ...] = (
     (
@@ -227,20 +237,10 @@ _RECALL_EVENT_CANONICAL_INDEXES: tuple[tuple[str, str], ...] = (
         "WHERE feedback_applied = 0 AND (COALESCE(task, '') != '' OR COALESCE(session_id, '') != '')",
     ),
     (
-        "idx_recall_pending_transport_session",
-        "CREATE INDEX idx_recall_pending_transport_session "
-        "ON recall_events(transport_session_id, created_at) "
-        "WHERE feedback_applied = 0 "
-        "AND transport_session_id IS NOT NULL AND transport_session_id != '' "
-        "AND (session_id IS NULL OR session_id = '')",
-    ),
-    (
-        "idx_recall_pending_transport_task_session",
-        "CREATE INDEX idx_recall_pending_transport_task_session "
-        "ON recall_events(transport_session_id, COALESCE(session_id, ''), created_at) "
-        "WHERE feedback_applied = 0 "
-        "AND transport_session_id IS NOT NULL AND transport_session_id != '' "
-        "AND (task IS NULL OR task = '')",
+        _PENDING_TRANSPORT_INDEX,
+        f"CREATE INDEX {_PENDING_TRANSPORT_INDEX} "
+        f"ON recall_events({_PENDING_TRANSPORT_KEY}, created_at) "
+        f"WHERE feedback_applied = 0 AND {_PENDING_TRANSPORT}",
     ),
 )
 
@@ -6241,19 +6241,23 @@ class MemoryStore:
         matches = _pending_recall_match_sql(params)
         if not matches:
             return []
-        # Merge disjoint identity ranges in recency order. Keep the limit
-        # on row identities so only the winners need their event bodies.
-        probes = " UNION ALL ".join(
-            f"""SELECT rowid AS event_rowid, created_at FROM recall_events
-                {f"INDEXED BY {index}" if index else ""}
-                WHERE feedback_applied = 0 AND {predicate}"""
-            for index, predicate in matches
-        )
+        # Cap each disjoint range before combining identities. Unary + keeps
+        # SQLite from sorting each capped arm again for a UNION ALL merge.
+        probes = []
+        for index, predicate in matches:
+            order = "created_at DESC, rowid DESC"
+            if index == _PENDING_TRANSPORT_INDEX:
+                order = f"{_PENDING_TRANSPORT_KEY} DESC, {order}"
+            probes.append(f"""SELECT * FROM (
+                SELECT rowid AS event_rowid, created_at FROM recall_events INDEXED BY {index}
+                WHERE feedback_applied = 0 AND {predicate}
+                ORDER BY {order} LIMIT :limit
+            )""")
         return self._conn.execute(
             f"""
             WITH selected AS (
-                {probes}
-                ORDER BY created_at DESC, event_rowid DESC LIMIT :limit
+                SELECT * FROM ({" UNION ALL ".join(probes)})
+                ORDER BY +created_at DESC, event_rowid DESC LIMIT :limit
             )
             SELECT {columns} FROM selected
             JOIN recall_events AS event ON event.rowid = selected.event_rowid
@@ -13040,15 +13044,17 @@ def _pending_recall_match_sql(context: Mapping[str, Any]) -> list[tuple[str, str
         if not explicit:
             matches.append(("idx_recall_events_transport_created", transport))
         else:
-            # Leave transport fallback plannable across index replacement.
-            transport += " AND transport_session_id IS NOT NULL AND transport_session_id != ''"
-            if "task" in explicit:
-                transport += " AND (task IS NULL OR task = '')"
-                matches.append(("", transport + " AND COALESCE(session_id, '') = ''"))
-                if "session_id" not in explicit:
-                    matches.append(("", transport + " AND COALESCE(session_id, '') > ''"))
-            else:
-                matches.append(("", transport + " AND (session_id IS NULL OR session_id = '')"))
+            # Every supplied field must be absent here. Equal fields were
+            # handled above. BETWEEN keeps an ordered seek even when ANALYZE
+            # sees only one distinct index key and equality would scan.
+            for no_task, no_session in ((1, 1), (1, 0), (0, 1)):
+                if (context["task"] and not no_task) or (context["session_id"] and not no_session):
+                    continue
+                key = f"'{no_task}{no_session}' || :transport_session_id"
+                matches.append((
+                    _PENDING_TRANSPORT_INDEX,
+                    f"{_PENDING_TRANSPORT} AND {_PENDING_TRANSPORT_KEY} BETWEEN {key} AND {key} AND {transport}",
+                ))
     return matches
 
 
