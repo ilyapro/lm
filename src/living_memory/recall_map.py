@@ -2636,12 +2636,7 @@ class RecallMapBuilder:
                 selection=selection, selection_sample_limit=0,
             )
             clusters = self._fit(full, full_size)
-            if clusters and all(
-                cluster.medoid.example
-                and len(cluster.medoid.example)
-                >= min(MIN_MEDOID_EXAMPLE_CHARS, len(source.medoid.example))
-                for cluster, source in zip(clusters, full, strict=True)
-            ):
+            if clusters:
                 break
 
             if breadth > MIN_CLUSTERS:
@@ -2673,29 +2668,38 @@ class RecallMapBuilder:
     def _fit(full: list[MapCluster], full_size: int) -> list[MapCluster]:
         """Fit the widest common example width at this breadth and name count."""
 
+        examples = [cluster.medoid.example for cluster in full]
+        if not all(examples):
+            return []
         if full_size <= MAX_RESPONSE_CHARS:
             return full
 
-        examples = [cluster.medoid.example for cluster in full]
+        floor = MIN_MEDOID_EXAMPLE_CHARS
+        low, high = floor, max(map(len, examples)) - 1
+        if low > high:
+            return []  # Short examples must survive intact.
 
         def encoded_length(texts: list[str]) -> int:
             return len(json.dumps(texts, ensure_ascii=False, separators=(",", ":")))
 
         # At positive widths each nonempty example keeps its JSON field.
         # The list punctuation cancels when comparing equal-length lists.
-        # Zero width cannot supply an informative example.
         budget = MAX_RESPONSE_CHARS - full_size + encoded_length(examples)
-        low, high = 1, max(map(len, examples)) - 1
         best: list[str] = []
         while low <= high:
-            width = (low + high) // 2
+            # Probe the floor first. If it costs too much, no wider cut fits.
+            width = (low + high) // 2 if best else low
             shortened = [_shorten(text, width) for text in examples]
             if encoded_length(shortened) <= budget:
                 best = shortened
                 low = width + 1
             else:
                 high = width - 1
-        if not best:
+        # A cut just after a space loses a character to rstrip.
+        if not best or any(
+            len(text) < min(floor, len(source))
+            for text, source in zip(best, examples, strict=True)
+        ):
             return []
         return [
             replace(cluster, medoid=replace(cluster.medoid, example=text))
