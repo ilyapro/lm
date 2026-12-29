@@ -794,7 +794,7 @@ def test_procedure_survives_encoder_failure_and_ordinary_recall_repairs(store, f
     check_windows(store, store.get_node(owner.id), LocalEmbeddingModel(backend="hash"))
 
 
-@pytest.mark.parametrize("change", ["owner", "replacement", "competing"])
+@pytest.mark.parametrize("change", ["owner", "replacement", "competing", "moved"])
 def test_procedural_writer_rechecks_sources_and_ownership(store, change):
     guard = RLock()
     members = records(store)
@@ -808,12 +808,17 @@ def test_procedural_writer_rechecks_sources_and_ownership(store, change):
             if change == "owner":
                 c.memory_teach(writer, owner.id, CORRECTION)
                 preserved = writer.get_node(owner.id)
+            elif change == "moved":
+                writer.update_node(members[-1].id, context={"scope": "project:elsewhere"})
             elif change == "replacement":
                 c.memory_teach(writer, members[0].id, CORRECTION)
             else:
                 (owner, _), = procedures(writer, members[:3], guard)
         release.set()
         result = work.result(timeout=15)
+    if change == "moved":
+        assert result == [] and store.get_node(owner.id) == owner
+        return
     if change == "owner":
         assert result == [] and store.get_node(owner.id) == preserved
         return

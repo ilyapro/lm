@@ -589,7 +589,10 @@ class _ProcedureIndexRequired(_DerivedOutputRequired):
         super().__init__(existing.id if existing else ("procedural", content))
         self.content = content
         self.previous = existing
-        self.chunks = store.list_node_chunks(existing.id) if existing else []
+        try:
+            self.chunks = store.list_node_chunks(existing.id) if existing else []
+        except (TypeError, ValueError):
+            self.chunks = []
 
     def _prepare(self, store: MemoryStore, preparation: _DerivationPreparation) -> None:
         assert preparation.procedures is not None
@@ -711,7 +714,9 @@ def prepare_teach(
         snapshots = _derivation_snapshots(store, trace_id, replacement=corrective)
 
     prepared = _prepare_derivation_digests(snapshots, store)
-    return _TeachPreparation(prepared.source_inputs, prepared.digests, corrective.id, procedures=None if nested else {})
+    return _TeachPreparation(
+        prepared.source_inputs, prepared.digests, corrective.id, procedures=None if nested else {},
+    )
 
 
 def prepare_forget(
@@ -1384,35 +1389,6 @@ def _refresh_derived_node(
     return store.soft_delete_node(node.id, "derivation: changed source requires rederivation")
 
 
-def _procedural_owners(
-    store: MemoryStore,
-) -> tuple[list[Node], dict[tuple[str, str], list[Node]]]:
-    # A node belongs to its scope and recorded group key, never to a label:
-    # groups share labels, and matching on one let a group take over another's
-    # node (recall's dedup reads the title instead). The oldest node of
-    # a group is its node, a later one a duplicate. A taught or superseded node
-    # is historical; updating it would resurrect corrected content.
-    triggered = store.get_nodes([
-        node_id for node_id, _trigger in store.schema_triggers(None, strategy="procedural")
-    ])
-    trigger_observation = _SourceObservation(store, ())
-    if _can_prime(trigger_observation):
-        trigger_observation.prime_connections(
-            (node.id for node in triggered.values()
-             if node.provenance.get("strategy") == "procedural" and not node.corrections),
-            by="target", relation_type="supersedes",
-        )
-    owners = [
-        node for node in triggered.values()
-        if node.provenance.get("strategy") == "procedural"
-        and not node.corrections and not _is_superseded(trigger_observation, node.id)
-    ]
-    nodes: dict[tuple[str, str], list[Node]] = {}
-    for node in sorted(owners, key=lambda node: (node.created_at, node.id)):
-        nodes.setdefault((node.scope, _schema_group_id(node)), []).append(node)
-    return owners, nodes
-
-
 def _materialize_procedural_schemas(
     store: MemoryStore,
     traces: Iterable[Node],
@@ -1433,8 +1409,34 @@ def _materialize_procedural_schemas(
     that carrier in place.
     """
 
+    # A node belongs to its scope and recorded group key, never to a label:
+    # groups share labels, and matching on one let a group take over another's
+    # node (recall's dedup reads the title instead). The oldest node of
+    # a group is its node, a later one a duplicate. A taught or superseded node
+    # is historical; updating it would resurrect corrected content.
+    def discover() -> tuple[list[Node], dict[tuple[str, str], list[Node]]]:
+        triggered = store.get_nodes([
+            node_id for node_id, _trigger in store.schema_triggers(None, strategy="procedural")
+        ])
+        trigger_observation = _SourceObservation(store, ())
+        if _can_prime(trigger_observation):
+            trigger_observation.prime_connections(
+                (node.id for node in triggered.values()
+                 if node.provenance.get("strategy") == "procedural" and not node.corrections),
+                by="target", relation_type="supersedes",
+            )
+        owners = [
+            node for node in triggered.values()
+            if node.provenance.get("strategy") == "procedural"
+            and not node.corrections and not _is_superseded(trigger_observation, node.id)
+        ]
+        nodes: dict[tuple[str, str], list[Node]] = {}
+        for node in sorted(owners, key=lambda node: (node.created_at, node.id)):
+            nodes.setdefault((node.scope, _schema_group_id(node)), []).append(node)
+        return owners, nodes
+
     with step():
-        owners, nodes = _procedural_owners(store)
+        owners, nodes = discover()
         revision = _store_revision(store)
         # Repair a legacy owner even when no visited trace reaches its group.
         legacy = {group: owned[0] for group, owned in nodes.items() if owned[0].level == "schema"}
@@ -1476,8 +1478,14 @@ def _materialize_procedural_schemas(
             if existing is not None and _can_prime(observation):
                 observation.nodes[existing.id] = existing
                 observation.edges[(None, existing.id, "supersedes")] = []
+            # A newly admitted record can change group during encoding.
+            # Recorded citations and explicit replacements keep their own policy.
+            additional = (
+                member for member in observation.get_nodes(by_id).values()
+                if _cluster_group(member) == (group_scope, group_id)
+            )
             assessment = _current_derivation(
-                store, existing, additional=by_id.values(), observation=observation,
+                store, existing, additional=additional, observation=observation,
             )
             group_traces = assessment.live
             declared = [trace for trace in group_traces if _declares_step(trace)]
@@ -1520,9 +1528,8 @@ def _materialize_procedural_schemas(
                         # A concurrent pass can claim a new group while its
                         # windows are being encoded. Join the live owner.
                         if existing is None and _store_revision(store) != revision:
-                            _, current = _procedural_owners(store)
-                            for group, owned in current.items():
-                                nodes.setdefault(group, owned)
+                            _, current = discover()
+                            nodes = current | nodes
                             existing, *duplicates = nodes.get((group_scope, group_id)) or [None]
                             revision = _store_revision(store)
                         write(existing, None if nested else preparation)
@@ -1705,7 +1712,7 @@ def _create_or_update_schema(
             return existing, False
 
     # Re-render from current sources on every retry. Only the exact text
-    # determines the index, never reuse context, provenance or membership.
+    # determines the index. Recompute context, provenance and membership.
     embedding = chunks = None
     indices = preparation.procedures if preparation else None
     if indices is not None and (existing is None or existing.content != content):
