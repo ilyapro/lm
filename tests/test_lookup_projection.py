@@ -251,7 +251,7 @@ def test_knowledge_projects_only_stored_validity(runtime, monkeypatch):
     corrections = [{"reason": "stored"}]
     node = store.create_node(
         level="concept", content="Harbor observations",
-        provenance={"source_coverage": coverage, "source_traces": list(coverage),
+        provenance={"source_coverage": coverage, "source_traces": list(coverage), "offsets": list(range(13000)),
                     "corrections": corrections, "supersedes": [False, 10**40, None]},
     )
     expected = knowledge_node(store.get_node(node.id))["provenance"]

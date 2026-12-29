@@ -1628,8 +1628,10 @@ def _json_needs_check(text: str) -> bool:
     if "\x00" in text or text.count("[") + text.count("{") >= sys.getrecursionlimit() // 2:
         return True
     limit = sys.get_int_max_str_digits()
-    stride = 64
-    return 0 < limit < len(text) and re.search(rf"[0-9]{{{limit // stride}}}", text[::stride]) is not None
+    stride = 61  # Prime to avoid sampling the same position in short fixed-width records.
+    return 0 < limit < len(text) and re.search(
+        rf"[0-9]{{{limit // stride}}}", text[::stride],
+    ) is not None
 
 
 def _json_member_path(key: str) -> str:
