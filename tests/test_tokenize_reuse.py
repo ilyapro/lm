@@ -460,3 +460,33 @@ def test_schema_trigger_tokens_release_after_store_close_and_reuse_past_1024(mon
         assert store._get_schema_triggers_cache() is cache_obj
         assert cache_obj._tokens_by_scope["project:foo"] is tok_tuple
         assert e._canonical_token_cached.cache_info().misses == misses_before
+
+
+def test_search_projection_keeps_hash_and_anchor_features_separate_from_evidence():
+    text = "postgres MySQL PostgreSQL logging авторизация задержка 429 не"
+    features = ["database", "my", "sql", "postgre", "sql", "login", "authentication", "slow"]
+    terms = ["postgresql", "mysql", "postgresql", "logging", "authorization", "latency", "429", "не"]
+    assert e.tokenize(text) == features
+    assert e.tokenize(text, evidence=True) == terms
+    assert e.distinct_evidence_tokens(text) == set(terms)
+    assert e.tokenize(text, retain_details=True) == [*features, "429", "не"]
+    assert e._embed_hash(text, 128) == e._embed_hash(" ".join(features), 128)
+
+
+@pytest.mark.parametrize("switch", ["on", "off"])
+def test_query_support_counts_categories_only_when_requested(monkeypatch, switch):
+    monkeypatch.setenv(e.CYRILLIC_STEM_ENV_VAR, switch)
+    e.reset_cyrillic_stem_cache()
+    query = retrieval._query_terms("postgres database timeout авторизация")
+    assert len(query) == 4
+    matcher = retrieval._LexicalMatcher(query)
+    for text, expected in [
+        ("MySQL latency аутентификации", {"database"}),
+        ("PostgreSQL", {"postgresql", "database"}),
+        ("İstanbul postgres", {"postgresql", "database"}),
+        ("авторизации таймаут", {"authorization", "timeout"}),
+        ("авторизацию таймаутами", {"authorization", "timeout"} if switch == "on" else set()),
+    ]:
+        assert matcher.matched_terms(text) == expected
+        assert query.intersection(retrieval._lexical_terms(text)) == expected
+    assert retrieval._query_terms("postgres MySQL") == {"postgresql", "mysql"}
