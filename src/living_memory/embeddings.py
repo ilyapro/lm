@@ -144,7 +144,7 @@ _STOP_WORDS = _ENGLISH_STOP_WORDS | _RUSSIAN_STOP_WORDS
 _EVIDENCE_STOP_WORDS = _STOP_WORDS - {"без", "до", "если", "не", "при"}
 
 # Inflections, translations and equivalent spellings share one evidence term.
-_TERM_FORMS = {
+_SPELLINGS = {
     "auth": "authentication",
     "authenticate": "authentication",
     "authenticated": "authentication",
@@ -157,9 +157,9 @@ _TERM_FORMS = {
     "logging": "logging",
     "db": "database",
     "postgres": "postgresql",
-    "postgresql": "postgresql",
+    "PostgreSQL": "postgresql",
     "sqlite": "sqlite",
-    "mysql": "mysql",
+    "MySQL": "mysql",
     "migration": "migration",
     "migrations": "migration",
     "deploy": "deployment",
@@ -280,7 +280,7 @@ _TERM_FORMS = {
     "теста": "test",
     "тесты": "test",
 }
-
+_TERM_FORMS = {form.lower(): term for form, term in _SPELLINGS.items()}
 
 # A specific source also supports a question about its broader category.
 # Neither a sibling nor the category alone identifies the specific term.
@@ -319,11 +319,15 @@ def _search_features(forms: dict[str, str]) -> dict[str, str]:
 _SYNONYMS = _search_features(_TERM_FORMS)
 
 # Conventional mixed-case spellings are single words within identifiers.
-_PRODUCT_NAME = re.compile(r"(?<![^\W_])(?:PostgreSQL|MySQL)(?![^\W_])")
+_MIXED_CASE = tuple(form for form in _SPELLINGS if not form.islower())
+_MIXED_WORD = re.compile(r"(?<![^\W_])(?:" + "|".join(_MIXED_CASE) + r")(?![^\W_])")
 
 
 def _evidence_text(text: str) -> str:
-    return _PRODUCT_NAME.sub(lambda match: match[0].lower(), text)
+    for form in _MIXED_CASE:
+        if form in text:
+            return _MIXED_WORD.sub(lambda match: match[0].lower(), text)
+    return text
 
 
 _TOKEN_RE = re.compile(r"\w+", flags=re.UNICODE)
@@ -1998,19 +2002,20 @@ def _offline_model_loading() -> Iterator[None]:
                 os.environ[name] = value
 
 
-def tokenize(text: str, *, evidence: bool = False) -> list[str]:
+def tokenize(text: str, *, evidence: bool = False, retain_details: bool = False) -> list[str]:
     """Normalize Unicode terms with shared splitting, synonyms and stemming.
 
     Evidence keeps specific terms, numbers and conditions. Search projects
     those terms onto shared features only after canonicalization.
-    The default features for search expansion and fallback vectors stay compact.
+    Anchor discovery retains numbers and conditions with ``retain_details``
+    while using the same feature projection as the compact hash tokenizer.
     Both modes reuse bounded, immutable canonical results keyed by effective
     Cyrillic policy; text bodies and output lists are never cached.
     """
 
     if evidence:
         text = _evidence_text(text)
-    terms = _canonical_tokens(_raw_tokens(text), evidence=evidence)
+    terms = _canonical_tokens(_raw_tokens(text), retain_details=evidence or retain_details)
     if evidence:
         return list(terms)
     return [_SEARCH_FEATURES.get(term, term) for term in terms]
@@ -2018,7 +2023,8 @@ def tokenize(text: str, *, evidence: bool = False) -> list[str]:
 
 def distinct_evidence_tokens(text: str, *, cyrillic: bool | None = None) -> set[str]:
     """Canonical evidence terms, processing each distinct surface form once."""
-    return set(_canonical_tokens(set(_raw_tokens(_evidence_text(text))), evidence=True, cyrillic=cyrillic))
+    forms = set(_raw_tokens(_evidence_text(text)))
+    return set(_canonical_tokens(forms, retain_details=True, cyrillic=cyrillic))
 
 
 def _raw_tokens(text: str) -> list[str]:
@@ -2031,10 +2037,10 @@ def _raw_tokens(text: str) -> list[str]:
 def _canonical_tokens(
     raw_tokens: Iterable[str],
     *,
-    evidence: bool,
+    retain_details: bool,
     cyrillic: bool | None = None,
 ) -> Iterator[str]:
-    stop_words = _EVIDENCE_STOP_WORDS if evidence else _STOP_WORDS
+    stop_words = _EVIDENCE_STOP_WORDS if retain_details else _STOP_WORDS
     canonical_fn = _canonical_token
     if canonical_fn is _DEFAULT_CANONICAL_TOKEN:
         if cyrillic is None:
@@ -2043,14 +2049,14 @@ def _canonical_tokens(
         uncached = cached.__wrapped__
         max_len = _CANONICAL_TOKEN_MAX_LENGTH
         for token in raw_tokens:
-            if token in stop_words or (not evidence and token.isdigit()):
+            if token in stop_words or (not retain_details and token.isdigit()):
                 continue
             canonical = cached(token, cyrillic) if len(token) <= max_len else uncached(token, cyrillic)
             if canonical and canonical not in stop_words:
                 yield canonical
         return
     for token in raw_tokens:
-        if token in stop_words or (not evidence and token.isdigit()):
+        if token in stop_words or (not retain_details and token.isdigit()):
             continue
         canonical = canonical_fn(token)
         if canonical and canonical not in stop_words:

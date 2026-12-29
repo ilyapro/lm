@@ -535,7 +535,7 @@ class _AnchorTextIndex:
         if anchor_id in self.texts:
             self.remove_ids((anchor_id,))
         self.texts[anchor_id] = text
-        terms = set(tokenize(text, evidence=True))
+        terms = set(tokenize(text, retain_details=True))
         self.term_counts[anchor_id] = len(terms)
         for term in terms:
             self.postings[term].append(anchor_id)
@@ -558,7 +558,7 @@ class _AnchorTextIndex:
         for anchor_id in present:
             text = self.texts.pop(anchor_id)
             self.term_counts.pop(anchor_id, None)
-            affected_keys.update(tokenize(text, evidence=True))
+            affected_keys.update(tokenize(text, retain_details=True))
             affected_keys.add("=" + " ".join(text.split()))
         for key in affected_keys:
             posting = self.postings.get(key)
@@ -1391,7 +1391,7 @@ class MemoryRecallService:
 
         # Neither a lexical hit nor a historical cosine contributes a score.
         # The two shortlists cover changed spaces and unlabelled compatible rows.
-        terms = set(tokenize(query.text, evidence=True))
+        terms = set(tokenize(query.text, retain_details=True))
         exact = "=" + " ".join(query.text.split())
         ranked = ((-score, key) for index in indexes for key, score in index.scores(terms, exact).items())
         candidates = [key for _, key in nsmallest(ANCHOR_MATCH_LIMIT, ranked)]
@@ -4119,12 +4119,14 @@ def _expanded_query(query: str) -> str:
     expanded_tokens = tokenize(query)
     # A single term has no second cue to find an alternate surface form
     # in the unstemmed index. Include its equivalents and category members.
-    evidence = tokenize(query, evidence=True)
-    if len(evidence) == 1:
-        for term in (evidence[0], *_MEMBERS.get(evidence[0], ())):
-            expanded_tokens.append(term)
-            expanded_tokens.extend(_SYNONYM_KEYS_BY_CANONICAL.get(term, ()))
     prefix_terms = cyrillic_prefix_terms(query)
+    if len(expanded_tokens) == 1 or _evidence_text(query) != query:
+        evidence = tokenize(query, evidence=True)
+        if len(evidence) == 1:
+            for term in (evidence[0], *_MEMBERS.get(evidence[0], ())):
+                forms = _SYNONYM_KEYS_BY_CANONICAL.get(term, ())
+                expanded_tokens.extend((term, *forms))
+                prefix_terms.extend(cyrillic_prefix_terms(" ".join(forms)))
     if not expanded_tokens and not prefix_terms:
         return query
     stems = {term[:-1] for term in prefix_terms}
