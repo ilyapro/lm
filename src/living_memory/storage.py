@@ -2780,9 +2780,12 @@ class MemoryStore:
         return duplicate_ids
 
     def _retire_copy(self, new_id: str, old_id: str, fingerprint: str) -> None:
-        self._insert_connection(
-            new_id, old_id, "related", weight=1.0,
-            metadata={"kind": _DUPLICATE_CONTENT_KIND, "fingerprint": fingerprint},
+        # This transaction already compared the pair, including the complete
+        # decision. Re-reading every sibling per edge would be quadratic.
+        self._write_connection(
+            new_id, old_id, "related", 1.0,
+            {"kind": _DUPLICATE_CONTENT_KIND, "fingerprint": fingerprint},
+            None, merge=False, validate_endpoints=False, verified_copy=True,
         )
         self._conn.execute(
             "UPDATE nodes SET decayed = 1, decay_reason = ?, updated_at = ? WHERE id = ?",
@@ -4114,7 +4117,7 @@ class MemoryStore:
     def _write_connection(
         self, source_id: str, target_id: str, relation_type: ConnectionType,
         weight: float, metadata_data: dict[str, Any], existing: tuple[float, str] | None,
-        *, merge: bool, validate_endpoints: bool, batch: bool = False,
+        *, merge: bool, validate_endpoints: bool, batch: bool = False, verified_copy: bool = False,
     ) -> sqlite3.Row | None:
         """Return the written row, or None when the existing row is retained."""
         previous_json = metadata_json = None
@@ -4187,9 +4190,9 @@ class MemoryStore:
                         now,
                     ),
                 ).fetchone()
-            duplicate = copy_marker and any(
+            duplicate = copy_marker and (verified_copy or any(
                 node.id == source_id for node in self.list_duplicate_replacements(target_id)
-            )
+            ))
             if correction or duplicate:
                 self._follow_replacement_with_anchor_edges(source_id, target_id, now=now)
             return row

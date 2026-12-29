@@ -79,12 +79,9 @@ def test_candidate_identity_is_computed_once_per_nonempty_peer_set(writer, peer_
     with patch.object(storage, "content_identity", measured):
         target = write({**context, "source_slot": twin_slot if twin_slot is not None else 999})
     twins = [peers[twin_slot]] if twin_slot is not None else []
-    # Each duplicate edge independently validates both stored endpoints.
     expected = Counter({peer: 1 for peer in peers})
     if peer_count:
         expected[target] = 1
-    if twins:
-        expected.update([target, *twins])
     assert calls == expected
     assert_outcome(store, target, peers, twins)
 
