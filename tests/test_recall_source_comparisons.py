@@ -283,9 +283,11 @@ def test_rejected_group_leader_cannot_bear_a_selected_session_repeat():
     repeat = rows[-1]
     history = DeliveryHistory([evidence(repeat.node)])
     twins = {}
-    selected, residual = _select_distinct_results(
-        rows[:3], rows[3:], 3, history, relevance=QueryRelevance(rows, threshold=0.35), twins=twins,
-    )
+    with identity_work() as work:
+        selected, residual = _select_distinct_results(
+            rows[:3], rows[3:], 3, history, relevance=QueryRelevance(rows, threshold=0.35), twins=twins,
+        )
+    assert work["ids"] == ["0", "1", "2", "4", "5"]
     assert selected == [rows[0], rows[4], repeat]
     assert residual == rows[1:4]
     assert twins == {"5": "4"}

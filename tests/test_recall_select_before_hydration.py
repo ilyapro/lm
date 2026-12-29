@@ -595,6 +595,29 @@ def test_colliding_residual_hydration_shares_read_snapshot(
 
 
 @pytest.mark.parametrize("gate_form", ["drop", "stub"])
+def test_rejected_replacements_never_load_colliding_sources(tmp_path, monkeypatch, gate_form):
+    monkeypatch.setenv("LM_RECALL_MIN_SCORE", "0.7")
+    monkeypatch.setenv("LM_RECALL_GATE_FORM", gate_form)
+    monkeypatch.setenv("LM_RECALL_SCHEMA_TRIGGER", "off")
+    seed = tmp_path / "twins.db"
+    with MemoryStore(seed) as store:
+        for fact in ("approval", "inventory"):
+            for level in ("trace", "concept"):
+                store.create_node(
+                    node_id=f"{fact}-{level}", level=level,
+                    content=f"Cobalt routing requires {fact}.", context={"scope": SCOPE},
+                )
+
+    calls = [{"query": "cobalt routing approval", "scope": SCOPE, "depth": 0, "max_results": 2}]
+    lazy, stats = _run_mcp_recall(seed, tmp_path, monkeypatch, calls=calls, eager_prefix=False, tag="twins")
+    eager, _ = _run_mcp_recall(seed, tmp_path, monkeypatch, calls=calls, eager_prefix=True, tag="twins")
+
+    assert lazy == eager
+    assert [r["delivery"] for r in lazy[0][0]["results"]] == ["full", "twin_duplicate"]
+    assert sorted(stats[0]["node_ids"]) == ["approval-concept", "approval-trace"]
+
+
+@pytest.mark.parametrize("gate_form", ["drop", "stub"])
 def test_withheld_slots_and_gate_filtering_parity_without_residual_hydration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gate_form: str,
 ) -> None:
