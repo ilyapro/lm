@@ -166,7 +166,8 @@ def test_selected_validity_reads_only_incoming_pairs_at_any_batch_size(tmp_path,
             read_validity(store, ["b000"], plan)
 
 
-def test_small_selection_does_not_walk_independent_correction_history(tmp_path, monkeypatch):
+@pytest.mark.parametrize("ranking", [False, True])
+def test_small_selection_does_not_walk_independent_correction_history(tmp_path, monkeypatch, ranking):
     monkeypatch.setattr(storage, "_ACTIVE_NODE_META_MIN_NODES", 0)
     plan = ScopePlan("project:focus", ("project:focus",))
     ids = [f"g{i}v{v}" for i in range(10) for v in (3, 0)]
@@ -190,6 +191,10 @@ def test_small_selection_does_not_walk_independent_correction_history(tmp_path, 
             store.connection.set_progress_handler(progress, 1)
             try:
                 with store.read_snapshot():
+                    if ranking:
+                        pairs = store.list_supersedes_pairs(ids, for_recall=True)
+                        assert len(pairs) == len(ids)
+                        return steps
                     validity = read_validity(store, iter(ids + ids), plan)
             finally:
                 store.connection.set_progress_handler(None, 0)
