@@ -1247,13 +1247,30 @@ def _recall_node_predicate(plan: ScopePlan) -> tuple[str, tuple[str, ...]]:
 
 
 _VALIDITY_BATCH_SIZE = 400
+_ID_BATCH_SIZE = 999
+_NodeKey = TypeVar("_NodeKey", str, int)
+
+
+def _variable_batch_size(
+    connection: sqlite3.Connection, *, reserved: int = 0, cap: int = _ID_BATCH_SIZE,
+) -> int:
+    """The cap bounds IDs, while SQLite counts all bindings in the statement."""
+    available = connection.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) - reserved
+    if available < 1:
+        raise sqlite3.OperationalError("too many SQL variables")
+    return min(cap, available)
 
 
 def _node_read_batches(
-    node_ids: Iterable[str], *, batch_size: int = 999,
-) -> Iterator[list[str]]:
+    node_ids: Iterable[_NodeKey], connection: sqlite3.Connection | None = None, *,
+    batch_size: int = _ID_BATCH_SIZE, reserved: int = 0,
+) -> Iterator[list[_NodeKey]]:
     """Keep each caller's bounded ID batches in deterministic SQLite primary-key order."""
     ids = sorted(set(node_ids))
+    if not ids:
+        return
+    if connection is not None:
+        batch_size = _variable_batch_size(connection, reserved=reserved, cap=batch_size)
     for i in range(0, len(ids), batch_size):
         yield ids[i : i + batch_size]
 
@@ -2321,9 +2338,6 @@ class MemoryStore:
     def connection(self) -> sqlite3.Connection:
         return self._conn
 
-    def _variable_batch_size(self) -> int:
-        return max(1, min(999, self._conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)))
-
     @property
     def cacheable_read(self) -> bool:
         """Revision-keyed reads may be retained unless a caller owns the transaction."""
@@ -2526,12 +2540,14 @@ class MemoryStore:
         """
 
         result: dict[str, list[Node]] = {}
-        for batch in _node_read_batches(source_ids, batch_size=64):
+        for batch in _node_read_batches(source_ids, self._conn, batch_size=64):
             result.update(self._nodes_referencing_source_batch(batch))
         return result
 
     def _nodes_referencing_source_batch(self, source_ids: list[str]) -> dict[str, list[Node]]:
-        placeholders = ",".join("?" for _ in source_ids)
+        # The three citation predicates share one binding per source.
+        params = {f"s{i}": key for i, key in enumerate(source_ids)}
+        placeholders = ",".join(f":{name}" for name in params)
         derived_from = exact_metadata_sql(
             "metadata", lambda m: f"json_extract({m}, '$.kind') = 'derived_from'",
         )
@@ -2560,7 +2576,7 @@ class MemoryStore:
             )
             ORDER BY n.level, n.scope, n.id
             """,
-            source_ids * 3,
+            params,
         )
         admitted: dict[str, list[str]] = {source: [] for source in source_ids}
         for row in rows:
@@ -3043,7 +3059,7 @@ class MemoryStore:
     ) -> dict[str, Node]:
         decode = _node_from_row if include_embedding else _node_for_output
         nodes: dict[str, Node] = {}
-        for chunk in _node_read_batches(node_ids):
+        for chunk in _node_read_batches(node_ids, self._conn):
             placeholders = ",".join("?" for _ in chunk)
             with closing(self._conn.execute(
                 f"SELECT * FROM nodes WHERE id IN ({placeholders}) ORDER BY id", chunk
@@ -3304,16 +3320,11 @@ class MemoryStore:
         if meta is not None:
             allowed = meta.allowed_ids(plan)
             rowid_by_id = meta.rowid_by_id
-            admitted_rowids = sorted(
-                rowid_by_id[nid] for nid in set(node_ids) if nid in allowed
-            )
-            if not admitted_rowids:
-                return {}
+            admitted_rowids = (rowid_by_id[nid] for nid in node_ids if nid in allowed)
             by_id: dict[str, RecallCandidateNode] = {}
             prev_nid = ""
             is_sorted = True
-            for offset in range(0, len(admitted_rowids), 999):
-                chunk = admitted_rowids[offset : offset + 999]
+            for chunk in _node_read_batches(admitted_rowids, self._conn):
                 placeholders = ",".join("?" for _ in chunk)
                 cursor = self._conn.cursor()
                 cursor.row_factory = None
@@ -3328,7 +3339,7 @@ class MemoryStore:
             return by_id if is_sorted else {nid: by_id[nid] for nid in sorted(by_id)}
 
         candidates: dict[str, RecallCandidateNode] = {}
-        for chunk in _node_read_batches(node_ids):
+        for chunk in _node_read_batches(node_ids, self._conn, reserved=len(scopes)):
             placeholders = ",".join("?" for _ in chunk)
             cursor = self._conn.cursor()
             cursor.row_factory = None
@@ -3350,29 +3361,26 @@ class MemoryStore:
         missing_ids: Iterable[str] = node_ids
         if meta is not None:
             rowid_by_id = meta.rowid_by_id
-            active_rowids: list[int] = []
-            fallback_ids: list[str] = []
-            for nid in set(node_ids):
+            active_rowids: set[int] = set()
+            fallback_ids: set[str] = set()
+            for nid in node_ids:
                 rid = rowid_by_id.get(nid)
                 if rid is not None:
-                    active_rowids.append(rid)
+                    active_rowids.add(rid)
                 else:
-                    fallback_ids.append(nid)
-            if active_rowids:
-                active_rowids.sort()
-                for offset in range(0, len(active_rowids), 999):
-                    chunk = active_rowids[offset : offset + 999]
-                    placeholders = ",".join("?" for _ in chunk)
-                    cursor = self._conn.cursor()
-                    cursor.row_factory = None
-                    with closing(cursor):
-                        cursor.execute(
-                            f"{_RECALL_MAP_META_SELECT_SQL} FROM nodes WHERE rowid IN ({placeholders})",
-                            chunk,
-                        )
-                        _collect_recall_map_meta_rows(cursor, metadata)
+                    fallback_ids.add(nid)
+            for chunk in _node_read_batches(active_rowids, self._conn):
+                placeholders = ",".join("?" for _ in chunk)
+                cursor = self._conn.cursor()
+                cursor.row_factory = None
+                with closing(cursor):
+                    cursor.execute(
+                        f"{_RECALL_MAP_META_SELECT_SQL} FROM nodes WHERE rowid IN ({placeholders})",
+                        chunk,
+                    )
+                    _collect_recall_map_meta_rows(cursor, metadata)
             missing_ids = fallback_ids
-        for chunk in _node_read_batches(missing_ids):
+        for chunk in _node_read_batches(missing_ids, self._conn):
             placeholders = ",".join("?" for _ in chunk)
             cursor = self._conn.cursor()
             cursor.row_factory = None
@@ -3389,7 +3397,7 @@ class MemoryStore:
     ) -> dict[str, tuple[dict[str, Any], dict[str, Any], list[str]]]:
         """Read only procedural derivation metadata needed by ``collapse_schema_duplicates``."""
         metadata: dict[str, tuple[dict[str, Any], dict[str, Any], list[str]]] = {}
-        for chunk in _node_read_batches(node_ids):
+        for chunk in _node_read_batches(node_ids, self._conn):
             placeholders = ",".join("?" for _ in chunk)
             cursor = self._conn.cursor()
             cursor.row_factory = None
@@ -3410,7 +3418,7 @@ class MemoryStore:
         predicate, scopes = _recall_node_predicate(plan)
         if plan.restricted and not scopes:
             return
-        for chunk in _node_read_batches(node_ids):
+        for chunk in _node_read_batches(node_ids, self._conn, reserved=len(scopes)):
             placeholders = ",".join("?" for _ in chunk)
             with closing(self._conn.execute(
                 f"SELECT {columns} FROM nodes WHERE id IN ({placeholders}) AND {predicate} ORDER BY id", (*chunk, *scopes),
@@ -3429,7 +3437,7 @@ class MemoryStore:
             active = meta.scope_by_id
             scopes = {nid: active[nid] for nid in ids if nid in active}
             ids.difference_update(scopes)
-        for chunk in _node_read_batches(ids, batch_size=self._variable_batch_size()):
+        for chunk in _node_read_batches(ids, self._conn):
             placeholders = ",".join("?" for _ in chunk)
             rows = self._conn.execute(
                 f"SELECT id, scope FROM nodes WHERE id IN ({placeholders}) ORDER BY id", chunk
@@ -3440,7 +3448,7 @@ class MemoryStore:
     def get_node_endpoints(self, node_ids: Iterable[str]) -> dict[str, NodeEndpoint]:
         """Read current reference endpoints without materializing node bodies."""
         endpoints: dict[str, NodeEndpoint] = {}
-        for chunk in _node_read_batches(node_ids):
+        for chunk in _node_read_batches(node_ids, self._conn):
             placeholders = ",".join("?" for _ in chunk)
             rows = self._conn.execute(
                 f"SELECT id, decayed FROM nodes WHERE id IN ({placeholders}) ORDER BY id", chunk
@@ -3471,7 +3479,7 @@ class MemoryStore:
     ) -> dict[str, _SourceFact]:
         """Finish validation and close every batch before returning source facts."""
         sources: dict[str, _SourceFact] = {}
-        for chunk in _node_read_batches(node_ids):
+        for chunk in _node_read_batches(node_ids, self._conn):
             placeholders = ",".join("?" for _ in chunk)
             with closing(self._conn.execute(
                 f"SELECT id, content, {columns} FROM nodes WHERE id IN ({placeholders}) ORDER BY id", chunk
@@ -3531,7 +3539,7 @@ class MemoryStore:
                 column, keys, params, strict=strict and column == "provenance",
             ))
         nodes: dict[str, dict[str, Any]] = {}
-        for chunk in _node_read_batches(node_ids):
+        for chunk in _node_read_batches(node_ids, self._conn, reserved=len(params)):
             placeholders = ",".join("?" for _ in chunk)
             rows = self._conn.execute(
                 f"SELECT {', '.join(columns)}"
@@ -4318,7 +4326,7 @@ class MemoryStore:
         """Read visible contradictions in order, checking markers only for usable evidence."""
         predicate, scopes = _recall_node_predicate(plan)
         candidates: list[tuple[str, RejectedAlternative]] = []
-        for batch in _node_read_batches(primary_ids):
+        for batch in _node_read_batches(primary_ids, self._conn, reserved=len(scopes)):
             placeholders = ",".join("?" for _ in batch)
             with closing(self._conn.execute(
                 f"""SELECT target_id, source_id, metadata, weight, created_at FROM connections
@@ -4391,7 +4399,7 @@ class MemoryStore:
                     continue
                 column = f"{endpoint}_id"
                 predicate = correction_sql()
-                for batch in _node_read_batches(missing, batch_size=self._variable_batch_size()):
+                for batch in _node_read_batches(missing, self._conn):
                     placeholders = ",".join("?" for _ in batch)
                     rows = self._conn.execute(
                         f"SELECT source_id, target_id FROM connections INDEXED BY idx_connections_{endpoint}_type"
@@ -4437,7 +4445,9 @@ class MemoryStore:
             predicate = semantic_relation_sql()
             weight_expr = checked_weight_sql()
             filter_checked = True
-        for batch in _node_read_batches(ids, batch_size=900):
+        for batch in _node_read_batches(
+            ids, self._conn, batch_size=900, reserved=int(relation_type is not None),
+        ):
             placeholders = ",".join("?" for _ in batch)
             clauses = [predicate, f"{column} IN ({placeholders})"]
             params: list[Any] = list(batch)
@@ -4648,7 +4658,7 @@ class MemoryStore:
         if not node_ids or not conn_types:
             return False
         tph = ",".join("?" for _ in conn_types)
-        max_chunk = max(1, (self._variable_batch_size() - 2 * len(conn_types)) // 2)
+        max_chunk = max(1, (_variable_batch_size(self._conn) - 2 * len(conn_types)) // 2)
         chunk_size = min(400, max_chunk)
         cursor = self._conn.cursor()
         cursor.row_factory = None
@@ -6494,7 +6504,7 @@ class MemoryStore:
                     if not winners:
                         return []
                     by_rowid: dict[int, sqlite3.Row] = {}
-                    for chunk in _node_read_batches(sorted(rowid for rowid, _, _ in winners)):
+                    for chunk in _node_read_batches((rowid for rowid, _, _ in winners), self._conn):
                         placeholders = ",".join("?" for _ in chunk)
                         for row in self._conn.execute(
                             f"SELECT rowid, * FROM nodes WHERE rowid IN ({placeholders})",
@@ -6625,7 +6635,7 @@ class MemoryStore:
                     )
                     if (
                         match and len(active_scopes) >= 2
-                        and len(active_scopes) + 1 <= self._variable_batch_size()
+                        and len(active_scopes) + 1 <= _variable_batch_size(self._conn)
                     ):
                         try:
                             winners = self._partitioned_content_winners(
@@ -6865,7 +6875,7 @@ class MemoryStore:
         if not tokens:
             return result
         token_frequency: dict[str, int] = {}
-        batch_size = self._variable_batch_size()
+        batch_size = _variable_batch_size(self._conn)
         for offset in range(0, len(tokens), batch_size):
             batch = tokens[offset : offset + batch_size]
             placeholders = ",".join("?" for _ in batch)
@@ -7137,7 +7147,7 @@ class MemoryStore:
         if not {"char_start", "char_end"} <= self._chunk_columns():
             return {}
         passages = {}
-        for batch in _node_read_batches(chunk_ids):
+        for batch in _node_read_batches(chunk_ids, self._conn):
             placeholders = ",".join("?" for _ in batch)
             rows = self._conn.execute(
                 f"""SELECT c.id, c.content_fingerprint, c.char_start, c.char_end
@@ -7357,8 +7367,7 @@ class MemoryStore:
                 source_filter = """AND c.encoder_id != '' AND EXISTS (
                     SELECT 1 FROM nodes n WHERE n.id = c.node_id AND n.decayed = 0
                       AND n.content_fingerprint = c.content_fingerprint)"""
-            batch_size = self._variable_batch_size()
-            for batch in _node_read_batches(map(str, node_ids), batch_size=batch_size):
+            for batch in _node_read_batches(map(str, node_ids), self._conn):
                 placeholders = ",".join("?" for _ in batch)
                 rows = self._conn.execute(
                     f"""SELECT node_id, chunk_index, dimensions, embedding{encoder_column}
@@ -7771,7 +7780,7 @@ class MemoryStore:
         deleted = 0
         bare_pred = _dead_connection_sql()
         bare_nonsem = _nonsemantic_implicit_feedback_connection_sql()
-        chunk_size = max(1, self._variable_batch_size())
+        chunk_size = _variable_batch_size(self._conn)
         with self.transaction(immediate=True):
             for offset in range(0, len(candidates), chunk_size):
                 batch = candidates[offset : offset + chunk_size]
@@ -8241,7 +8250,7 @@ class MemoryStore:
             for candidate in (scope, _scope_family(scope), "default")
         ))
         rows_by_scope: dict[str, RetrievalWeights] = {}
-        batch_size = self._variable_batch_size()
+        batch_size = _variable_batch_size(self._conn)
         for offset in range(0, len(candidates), batch_size):
             batch = candidates[offset : offset + batch_size]
             placeholders = ",".join("?" for _ in batch)
@@ -8483,7 +8492,7 @@ class MemoryStore:
 
         candidate_scopes = [item.scope for item in candidates]
         deleted = 0
-        batch_size = max(1, self._variable_batch_size() - 2)
+        batch_size = max(1, _variable_batch_size(self._conn) - 2)
         with self.transaction(immediate=True):
             still_expired: list[str] = []
             for offset in range(0, len(candidate_scopes), batch_size):
@@ -9276,7 +9285,7 @@ class MemoryStore:
         ):
             return counts
 
-        chunk_size = max(1, self._variable_batch_size() - 4)
+        chunk_size = max(1, _variable_batch_size(self._conn) - 4)
         with self.transaction(immediate=True):
             # 1. Normalized delivery-history projection (FK-safe order).
             deliv_ids = history_event_ids or delivery_only_event_ids
@@ -10119,7 +10128,7 @@ class MemoryStore:
             return states
         # The covering layout includes encoder_id. Older snapshots may lack it.
         encoder = "encoder_id" if self.has_covering_anchor_layout_index() or self._anchor_has_encoder() else "NULL"
-        for batch in _node_read_batches(anchor_ids, batch_size=self._variable_batch_size()):
+        for batch in _node_read_batches(anchor_ids, self._conn):
             # Reuse ID bindings so even a mixed batch only reads historical text.
             params = {f"a{i}": key for i, key in enumerate(batch)}
             ids = ",".join(f":{name}" for name in params)
@@ -10454,7 +10463,7 @@ class MemoryStore:
             and encoder_id is not None
             and self._anchor_has_encoder()
             and self.has_covering_anchor_layout_index()
-            and 3 * (len(scopes) + 1) <= self._variable_batch_size()
+            and 3 * (len(scopes) + 1) <= _variable_batch_size(self._conn)
         ):
             scope_tuple = tuple(scopes)
             placeholders = ",".join("?" for _ in scope_tuple)
@@ -10506,7 +10515,7 @@ class MemoryStore:
         use_union = (
             scope_list is not None
             and has_covering
-            and 3 * (len(scope_list) + 2) + 1 <= self._variable_batch_size()
+            and 3 * (len(scope_list) + 2) + 1 <= _variable_batch_size(self._conn)
         )
         if use_union:
             assert scope_list is not None
@@ -10593,7 +10602,7 @@ class MemoryStore:
             applied_rows: list[AnchorMutationRow] = []
             if capture_delta:
                 candidate_ids = list(dict.fromkeys(item[0] for item in prepared))
-                step = self._variable_batch_size()
+                step = _variable_batch_size(self._conn)
                 for offset in range(0, len(candidate_ids), step):
                     chunk = candidate_ids[offset:offset + step]
                     placeholders = ",".join("?" for _ in chunk)
@@ -10839,7 +10848,7 @@ class MemoryStore:
         targets: dict[str, list[tuple[str, float]]] = {}
         if not self._anchor_tables_present():
             return targets
-        for batch in _node_read_batches(anchor_ids, batch_size=self._variable_batch_size()):
+        for batch in _node_read_batches(anchor_ids, self._conn):
             placeholders = ",".join("?" for _ in batch)
             rows = self._conn.execute(
                 f"""SELECT e.anchor_id, e.target_id, e.weight, e.hits
@@ -10868,7 +10877,7 @@ class MemoryStore:
             if not target_ids or not self._anchor_tables_present():
                 return
             order = "ORDER BY e.weight DESC, e.target_id ASC" if ordered else ""
-            for batch in _node_read_batches(map(str, target_ids), batch_size=self._variable_batch_size()):
+            for batch in _node_read_batches(map(str, target_ids), self._conn):
                 placeholders = ",".join("?" for _ in batch)
                 with closing(self._conn.execute(
                     f"""SELECT e.target_id, e.anchor_id, e.weight, a.id, a.query, a.decayed
@@ -12650,7 +12659,7 @@ def trace_inputs(
     corrects: dict[str, list[str]] = {}
     superseded: dict[str, list[str]] = {}
     rejected_for: dict[str, list[tuple[str, str]]] = {}
-    for batch in _node_read_batches(ids):
+    for batch in _node_read_batches(ids, connection):
         placeholders = ",".join("?" for _ in batch)
         for source, target, relation, raw in connection.execute(
             f"""SELECT source_id, target_id, type, metadata
@@ -12751,7 +12760,7 @@ def _duplicate_nodes_batch(
     candidates = f"AND {_DUPLICATE_CANDIDATE_SQL}" if successors else ""
     matched_rows: list[sqlite3.Row] = []
     matched_endpoints: set[str] = set()
-    for batch in _node_read_batches(ids, batch_size=900):
+    for batch in _node_read_batches(ids, connection, batch_size=900):
         placeholders = ",".join("?" for _ in batch)
         rows = connection.execute(
             f"""
@@ -12770,7 +12779,7 @@ def _duplicate_nodes_batch(
     if not matched_rows:
         return result
     originals = {}
-    for batch in _node_read_batches(matched_endpoints, batch_size=900):
+    for batch in _node_read_batches(matched_endpoints, connection, batch_size=900):
         if len(batch) == 1:
             node_rows = connection.execute("SELECT * FROM nodes WHERE id = ?", (batch[0],)).fetchall()
         else:
@@ -12789,7 +12798,7 @@ def _duplicate_nodes_batch(
         if node.context.get("is_rejected_alternative") is True
         and isinstance(owner := node.context.get("rejected_for"), str)
     }
-    for batch in _node_read_batches(owners.values()):
+    for batch in _node_read_batches(owners.values(), connection):
         placeholders = ",".join("?" for _ in batch)
         for row in connection.execute(f"SELECT * FROM nodes WHERE id IN ({placeholders})", batch):
             nodes[row["id"]] = _node_from_row(row)
