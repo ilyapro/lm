@@ -8,14 +8,19 @@ clustering remove both; these tests pin that neither changes the outcome.
 
 from __future__ import annotations
 
+from array import array
+from collections import Counter
 from contextlib import nullcontext
 from pathlib import Path
 import random
+import sqlite3
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
-from living_memory import consolidation
+from living_memory import consolidation, storage
+from living_memory.chunking import chunk_text
 from living_memory.consolidation import (
     _cluster_key,
     _cluster_prepared_reference,
@@ -94,41 +99,57 @@ class _CountingEncoder(LocalEmbeddingModel):
         return super().embed(text)
 
 
-def test_second_pass_encodes_only_traces_written_since(tmp_path: Path) -> None:
+@pytest.mark.parametrize("limit, reads", [(64, 2), (999, 1)])
+def test_consolidation_reuses_whole_text_vectors(tmp_path: Path, limit: int, reads: int) -> None:
+    encoder = _CountingEncoder()
+    reference = LocalEmbeddingModel(backend="hash")
     with MemoryStore(tmp_path / "memory.sqlite3") as store:
-        for index in range(30):
-            # Two paragraphs force multi-chunk indexing so whole-content vectors
-            # cannot be reused from a single chunk and must live in consolidation_embeddings.
-            store.append_trace(
-                f"pier lamp inspection {index}\n\nsecond paragraph {index}",
-                {"scope": SCOPE, "agent": "a"},
-            )
-        traces = store.list_nodes(level="trace", scope=SCOPE, limit=1000)
-        # Nodes carry no whole-content vector: every multi-chunk one is a cache miss.
-        for trace in traces:
-            trace.embedding = None
-        encoder = _CountingEncoder()
-        first = _trace_embeddings(store, traces, encoder, nullcontext)
-        assert len(encoder.encoded) == 30
+        db = store.connection
+        # Set the limit before SQLite can cache a prepared lookup.
+        db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, limit)
+        traces = [
+            store.append_trace(f"pier lamp inspection {i}\n\nsecond paragraph {i}", {"scope": SCOPE})
+            for i in range(80)
+        ]
 
-        store.append_trace(
-            "pier lamp inspection late entry\n\nsecond paragraph late",
-            {"scope": SCOPE, "agent": "a"},
-        )
-        traces = store.list_nodes(level="trace", scope=SCOPE, limit=1000)
-        for trace in traces:
-            trace.embedding = None
-        encoder.encoded.clear()
-        second = _trace_embeddings(store, traces, encoder, nullcontext)
-        assert encoder.encoded == ["pier lamp inspection late entry\n\nsecond paragraph late"]
-        # Cached vectors round-trip at float32 precision and stay bit-identical on reuse.
-        for trace_id, vector in first.items():
-            assert second[trace_id] == pytest.approx(vector, abs=1e-6)
-        encoder.encoded.clear()
-        third = _trace_embeddings(store, traces, encoder, nullcontext)
-        assert encoder.encoded == []
-        for trace_id in first:
-            assert third[trace_id] == second[trace_id]
+        def run(misses: list[Node]) -> consolidation.ConsolidationResult:
+            expected = {n.id: list(array("f", reference.embed(n.content))) for n in traces}
+            encoder.encoded.clear()
+            statements = []
+            db.set_trace_callback(statements.append)
+            try:
+                with (
+                    patch.object(consolidation, "LocalEmbeddingModel", return_value=encoder),
+                    patch.object(consolidation, "_cluster_traces", wraps=consolidation._cluster_traces) as cluster,
+                    patch.object(storage, "_content_fingerprint", wraps=storage._content_fingerprint) as fingerprint,
+                ):
+                    result = memory_consolidate(store, scope=SCOPE, min_cluster_size=100)
+            finally:
+                db.set_trace_callback(None)
+
+            assert result.traces_considered == len(traces)
+            vectors = cluster.call_args.kwargs["embeddings"]
+            assert vectors == expected
+            assert all(v.encoder_id == reference.encoder_id() for v in vectors.values())
+            assert Counter(encoder.encoded) == Counter(n.content for n in misses)
+            # One identity per source for both reads, plus an independent one at write time.
+            counts = Counter(call.args[0] for call in fingerprint.call_args_list)
+            assert {n.content: counts[n.content] for n in traces} == Counter(n.content for n in traces + misses)
+            for table in ("node_chunk_embeddings", "consolidation_embeddings"):
+                assert sum(f"FROM {table}" in sql and "node_id IN" in sql for sql in statements) == reads
+            return result
+
+        cold = run(traces)
+        assert run([]) == cold
+
+        single = store.append_trace("harbor tug roster", {"scope": SCOPE})
+        store.replace_node_chunks(single.id, [(chunk_text(single.content)[0], reference.embed(single.content))])
+        # A complete chunk takes precedence even when both tables have a hit.
+        store.put_consolidation_embeddings([(single, [0.5, 0.5])], reference.encoder_id())
+        late = store.append_trace("late entry\n\nsecond paragraph", {"scope": SCOPE})
+        traces.extend([single, late])
+        mixed = run([late])
+        assert run([]) == mixed
 
 
 def test_single_chunk_traces_reuse_node_chunk_embeddings_without_duplicating(tmp_path: Path) -> None:
