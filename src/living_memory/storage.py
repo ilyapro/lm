@@ -1193,6 +1193,29 @@ _TASK_PATTERN_BACKFILL_PREDICATE = f"""
 """
 
 
+def _recall_type_index_sql(
+    count: int, columns: str, filters: str, adm_src: str, adm_tgt: str,
+) -> str:
+    """Keep SQLite ties in source then target order, by endpoint, type and rowid."""
+    values = ",".join(["(?)"] * count)
+    return f"""
+        WITH requested(id) AS (VALUES {values}),
+        source_rows AS (
+            SELECT {columns} FROM connections INDEXED BY idx_connections_source_type
+            WHERE source_id IN (SELECT id FROM requested)
+            {filters}{adm_src}
+        ),
+        target_rows AS (
+            SELECT {columns} FROM connections INDEXED BY idx_connections_target_type
+            WHERE target_id IN (SELECT id FROM requested)
+            AND source_id NOT IN (SELECT id FROM requested)
+            {filters}{adm_tgt}
+        )
+        SELECT * FROM source_rows UNION ALL SELECT * FROM target_rows
+        ORDER BY checked_weight DESC, created_at DESC
+    """
+
+
 def _recall_node_predicate(plan: ScopePlan) -> tuple[str, tuple[str, ...]]:
     """SQL admission for a row of nodes, before reading bodies or ranking edges."""
     if not plan.restricted:
@@ -4559,222 +4582,83 @@ class MemoryStore:
         use_fast_decode: bool,
         lightweight: bool = False,
     ) -> dict[str, list[Any]]:
-        if self._has_connection_weight_indexes():
-            return self._list_recall_connections_legacy_indexed(
-                ids, limit=limit, source_only=source_only, plan=plan,
-                use_fast_decode=use_fast_decode, lightweight=lightweight,
-            )
-        result: dict[str, list[Any]] = {node_id: [] for node_id in ids}
-        remaining = len(ids)
-        seen: set[str] = set()
+        indexed = self._has_connection_weight_indexes()
+        columns = _RECALL_CONNECTION_COLUMNS
+        if use_fast_decode:
+            columns = "id, source_id, target_id, type, metadata, created_at"
+            if not lightweight:
+                columns += ", updated_at"
         weight = checked_weight_sql(source_only=source_only, assume_semantic=True)
+        columns += f", {weight} AS checked_weight"
         extra_src = f" AND {source_only_nonzero_hint_sql()}" if source_only else ""
-        admission = ""
+        filters = f"{extra_src} AND {semantic_relation_sql()}"
+
+        adm_src = adm_tgt = ""
         scopes: tuple[str, ...] = ()
+        allowed = None
         if plan is not None:
             meta = self._get_active_node_meta() if use_fast_decode else None
             if meta is not None:
                 allowed = meta.allowed_ids(plan)
                 self._conn.create_function("_lm_node_ok", 1, allowed.__contains__)
-                admission = " AND _lm_node_ok(connections.source_id) AND _lm_node_ok(connections.target_id)"
+                if indexed:
+                    adm_src = " AND _lm_node_ok(connections.target_id)"
+                    adm_tgt = " AND _lm_node_ok(connections.source_id)"
+                else:
+                    filters += " AND _lm_node_ok(connections.source_id) AND _lm_node_ok(connections.target_id)"
             else:
                 predicate, scopes = _recall_node_predicate(plan)
-                admission = (
+                scopes = scopes * 2
+                filters += (
                     f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.source_id AND {predicate})"
                     f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.target_id AND {predicate})"
                 )
-        meta_cache: dict[str, dict[str, Any]] = {}
-        semantic_sql = semantic_relation_sql()
-        for i in range(0, len(ids), 400):
-            chunk = ids[i : i + 400]
-            placeholders = ",".join("?" for _ in chunk)
-            sql = (
-                f"SELECT {_RECALL_CONNECTION_COLUMNS}, {weight} AS checked_weight"
-                f" FROM connections WHERE (source_id IN ({placeholders}) OR target_id IN ({placeholders}))"
-                f"{extra_src} AND {semantic_sql}{admission} ORDER BY checked_weight DESC, created_at DESC"
-            )
-            params = (*chunk, *chunk, *scopes, *scopes)
-            if use_fast_decode:
-                cursor = self._conn.cursor()
-                cursor.row_factory = None
-                cursor.execute(sql, params)
-                try:
-                    for (
-                        conn_id, source_id, target_id, conn_type, _raw_weight,
-                        raw_metadata, created_at, updated_at, checked_weight,
-                    ) in cursor:
-                        if checked_weight is None or (source_only and checked_weight <= 0):
-                            break  # Projected weights are descending, NULL last.
-                        if conn_id in seen:
-                            continue
-                        src_list = result.get(source_id)
-                        take_src = src_list is not None and len(src_list) < limit
-                        if target_id == source_id:
-                            take_tgt = False
-                            tgt_list = None
-                        else:
-                            tgt_list = result.get(target_id)
-                            take_tgt = tgt_list is not None and len(tgt_list) < limit
-                        if not take_src and not take_tgt:
-                            continue
-                        if lightweight:
-                            edge: Any = self._decode_recall_graph_edge(
-                                conn_id, source_id, target_id, conn_type,
-                                raw_metadata, created_at, checked_weight,
-                            )
-                            seen.add(conn_id if type(conn_id) is str else str(conn_id))
-                        else:
-                            edge = self._decode_recall_connection(
-                                conn_id, source_id, target_id, conn_type,
-                                raw_metadata, created_at, updated_at, checked_weight,
-                                meta_cache,
-                            )
-                            seen.add(edge.id)
-                        if take_src:
-                            src_list.append(edge)
-                            if len(src_list) == limit:
-                                remaining -= 1
-                        if take_tgt:
-                            tgt_list.append(edge)
-                            if len(tgt_list) == limit:
-                                remaining -= 1
-                        if remaining == 0:
-                            return result
-                finally:
-                    cursor.close()
-            else:
-                cursor = self._conn.execute(sql, params)
-                try:
-                    for row in cursor:
-                        checked_weight = row["checked_weight"]
-                        if checked_weight is None or (source_only and checked_weight <= 0):
-                            break  # Projected weights are descending, NULL last.
-                        conn_id = row["id"]
-                        if conn_id in seen:
-                            continue
-                        source_id = row["source_id"]
-                        target_id = row["target_id"]
-                        src_list = result.get(source_id)
-                        take_src = src_list is not None and len(src_list) < limit
-                        if target_id == source_id:
-                            take_tgt = False
-                            tgt_list = None
-                        else:
-                            tgt_list = result.get(target_id)
-                            take_tgt = tgt_list is not None and len(tgt_list) < limit
-                        if not take_src and not take_tgt:
-                            continue
-                        connection = _connection_from_row(row)
-                        seen.add(connection.id)
-                        if take_src:
-                            src_list.append(connection)
-                            if len(src_list) == limit:
-                                remaining -= 1
-                        if take_tgt:
-                            tgt_list.append(connection)
-                            if len(tgt_list) == limit:
-                                remaining -= 1
-                        if remaining == 0:
-                            return result
-                finally:
-                    cursor.close()
-        return result
 
-    def _list_recall_connections_legacy_indexed(
-        self,
-        ids: list[str],
-        *,
-        limit: int,
-        source_only: bool,
-        plan: ScopePlan | None,
-        use_fast_decode: bool,
-        lightweight: bool = False,
-    ) -> dict[str, list[Any]]:
-        """Stream the legacy type-index plan independently of weight indexes."""
         result: dict[str, list[Any]] = {node_id: [] for node_id in ids}
         remaining = len(ids)
         seen: set[str] = set()
-        weight = checked_weight_sql(source_only=source_only, assume_semantic=True)
-        extra_src = f" AND {source_only_nonzero_hint_sql()}" if source_only else ""
-        adm_src = ""
-        adm_tgt = ""
-        scopes: tuple[str, ...] = ()
-        allowed_fast: Mapping[str, str] | frozenset[str] | None = None
-        if plan is not None:
-            meta = self._get_active_node_meta() if use_fast_decode else None
-            if meta is not None:
-                allowed_fast = meta.allowed_ids(plan)
-                self._conn.create_function("_lm_node_ok", 1, allowed_fast.__contains__)
-                adm_src = " AND _lm_node_ok(connections.target_id)"
-                adm_tgt = " AND _lm_node_ok(connections.source_id)"
-            else:
-                predicate, scopes = _recall_node_predicate(plan)
-                admission = (
-                    f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.source_id AND {predicate})"
-                    f" AND EXISTS (SELECT 1 FROM nodes WHERE id = connections.target_id AND {predicate})"
-                )
-                adm_src = admission
-                adm_tgt = admission
         meta_cache: dict[str, dict[str, Any]] = {}
-        semantic_sql = semantic_relation_sql()
         for i in range(0, len(ids), 400):
             chunk = ids[i : i + 400]
-            if allowed_fast is not None:
-                chunk = [nid for nid in chunk if nid in allowed_fast]
-                if not chunk:
-                    continue
-            values = ",".join("(?)" for _ in chunk)
-            sql = f"""
-                WITH requested(id) AS (VALUES {values}),
-                source_rows AS (
-                    SELECT {_RECALL_CONNECTION_COLUMNS}, {weight} AS checked_weight
-                    FROM connections INDEXED BY idx_connections_source_type
-                    WHERE source_id IN (SELECT id FROM requested)
-                    {extra_src} AND {semantic_sql}{adm_src}
-                ),
-                target_rows AS (
-                    SELECT {_RECALL_CONNECTION_COLUMNS}, {weight} AS checked_weight
-                    FROM connections INDEXED BY idx_connections_target_type
-                    WHERE target_id IN (SELECT id FROM requested)
-                    AND source_id NOT IN (SELECT id FROM requested)
-                    {extra_src} AND {semantic_sql}{adm_tgt}
+            if indexed:
+                # Filter within each batch: earlier batches win even across endpoints.
+                if allowed is not None:
+                    chunk = [nid for nid in chunk if nid in allowed]
+                    if not chunk:
+                        continue
+                sql = _recall_type_index_sql(len(chunk), columns, filters, adm_src, adm_tgt)
+                params = (*chunk, *scopes, *scopes)
+            else:
+                placeholders = ",".join("?" for _ in chunk)
+                sql = (
+                    f"SELECT {columns} FROM connections WHERE "
+                    f"(source_id IN ({placeholders}) OR target_id IN ({placeholders}))"
+                    f"{filters} ORDER BY checked_weight DESC, created_at DESC"
                 )
-                SELECT * FROM source_rows UNION ALL SELECT * FROM target_rows
-                ORDER BY checked_weight DESC, created_at DESC
-            """
-            params = (*chunk, *scopes, *scopes, *scopes, *scopes)
-            cursor = self._conn.cursor()
-            if use_fast_decode:
-                cursor.row_factory = None
-            cursor.execute(sql, params)
-            try:
-                for row in cursor:
-                    if use_fast_decode:
-                        (
-                            conn_id, source_id, target_id, conn_type, _raw_weight,
-                            raw_metadata, created_at, updated_at, checked_weight,
-                        ) = row
-                    else:
+                params = (*chunk, *chunk, *scopes)
+
+            with closing(self._conn.cursor()) as cursor:
+                if use_fast_decode:
+                    cursor.row_factory = None
+                for row in cursor.execute(sql, params):
+                    if not use_fast_decode:
                         conn_id = row["id"]
                         source_id = row["source_id"]
                         target_id = row["target_id"]
-                        conn_type = row["type"]
-                        raw_metadata = row["metadata"]
-                        created_at = row["created_at"]
-                        updated_at = row["updated_at"]
                         checked_weight = row["checked_weight"]
+                    elif lightweight:
+                        conn_id, source_id, target_id, conn_type, raw_metadata, created_at, checked_weight = row
+                    else:
+                        (conn_id, source_id, target_id, conn_type, raw_metadata,
+                         created_at, updated_at, checked_weight) = row
                     if checked_weight is None or (source_only and checked_weight <= 0):
                         break
                     if conn_id in seen:
                         continue
                     src_list = result.get(source_id)
                     take_src = src_list is not None and len(src_list) < limit
-                    if target_id == source_id:
-                        take_tgt = False
-                        tgt_list = None
-                    else:
-                        tgt_list = result.get(target_id)
-                        take_tgt = tgt_list is not None and len(tgt_list) < limit
+                    tgt_list = result.get(target_id) if target_id != source_id else None
+                    take_tgt = tgt_list is not None and len(tgt_list) < limit
                     if not take_src and not take_tgt:
                         continue
                     if use_fast_decode and lightweight:
@@ -4802,8 +4686,6 @@ class MemoryStore:
                             remaining -= 1
                     if remaining == 0:
                         return result
-            finally:
-                cursor.close()
         return result
 
     def _list_recall_graph_edges(
@@ -4841,9 +4723,8 @@ class MemoryStore:
         plan: ScopePlan | None = None, lightweight: bool = False,
     ) -> dict[str, list[Any]]:
         ids = sorted(set(node_ids))
-        result: dict[str, list[Any]] = {node_id: [] for node_id in ids}
         if limit <= 0 or not ids:
-            return result
+            return {node_id: [] for node_id in ids}
         use_fast_decode = _connection_from_row is _DEFAULT_CONNECTION_FROM_ROW
         if (
             not use_fast_decode or len(ids) > 400
@@ -4854,6 +4735,7 @@ class MemoryStore:
                 use_fast_decode=use_fast_decode, lightweight=lightweight,
             )
 
+        result: dict[str, list[Any]] = {node_id: [] for node_id in ids}
         edge_lru = self._get_graph_edge_cache() if lightweight else None
         scope_key: tuple[str, ...] | None = (
             None
@@ -5114,25 +4996,10 @@ class MemoryStore:
 
             def _run_lo_sql(lo_nodes: list[str], target_nodes: set[str]) -> None:
                 nonlocal remaining
-                values = ",".join("(?)" for _ in lo_nodes)
-                sql_lo = f"""
-                    WITH requested(id) AS (VALUES {values}),
-                    source_rows AS (
-                        SELECT rowid, {_RECALL_CONNECTION_COLUMNS}, {weight} AS checked_weight
-                        FROM connections INDEXED BY idx_connections_source_type
-                        WHERE source_id IN (SELECT id FROM requested)
-                        {extra_src} AND {semantic_sql}{adm_left}
-                    ),
-                    target_rows AS (
-                        SELECT rowid, {_RECALL_CONNECTION_COLUMNS}, {weight} AS checked_weight
-                        FROM connections INDEXED BY idx_connections_target_type
-                        WHERE target_id IN (SELECT id FROM requested)
-                        AND source_id NOT IN (SELECT id FROM requested)
-                        {extra_src} AND {semantic_sql}{adm_right}
-                    )
-                    SELECT * FROM source_rows UNION ALL SELECT * FROM target_rows
-                    ORDER BY checked_weight DESC, created_at DESC
-                """
+                sql_lo = _recall_type_index_sql(
+                    len(lo_nodes), f"rowid, {_RECALL_CONNECTION_COLUMNS}, {weight} AS checked_weight",
+                    f"{extra_src} AND {semantic_sql}", adm_left, adm_right,
+                )
                 cursor.execute(sql_lo, (*lo_nodes, *scopes, *scopes))
                 for (
                     rid, cid, src, tgt, ctype, _rw, rmeta, ca, ua, cw,
