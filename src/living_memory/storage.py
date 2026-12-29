@@ -2529,7 +2529,8 @@ class MemoryStore:
 
     def _nodes_referencing_source_batch(self, source_ids: list[str]) -> dict[str, list[Node]]:
         # The three citation predicates share one binding per source.
-        placeholders = ",".join(f"?{i}" for i in range(1, len(source_ids) + 1))
+        params = {f"s{i}": key for i, key in enumerate(source_ids)}
+        placeholders = ",".join(f":{name}" for name in params)
         derived_from = exact_metadata_sql(
             "metadata", lambda m: f"json_extract({m}, '$.kind') = 'derived_from'",
         )
@@ -2558,7 +2559,7 @@ class MemoryStore:
             )
             ORDER BY n.level, n.scope, n.id
             """,
-            source_ids,
+            params,
         )
         admitted: dict[str, list[str]] = {source: [] for source in source_ids}
         for row in rows:
