@@ -1595,7 +1595,7 @@ class RecallCandidateNode:
         return node_materializer_sources(self.level, self.provenance, self.source_traces)
 
     @property
-    def derivation_identity(self) -> _TokenizedTrigger | None:
+    def derivation_identity(self) -> tuple[str, str, frozenset[str]] | None:
         return node_derivation_identity(
             self.level, self.provenance, self.context, self.source_traces,
         )
