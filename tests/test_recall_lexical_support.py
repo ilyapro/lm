@@ -6,6 +6,7 @@ import math
 import pytest
 
 from fixture_vectors import fixture_vector
+from living_memory.delivery import DeliveryHistory, shape_recall_results
 from living_memory.embeddings import tokenize
 from living_memory.models import Node
 from living_memory.recall_map import RecallMapBuilder
@@ -95,6 +96,66 @@ def test_fts_competition_changes_order_without_changing_source_qualification(tmp
             assert "picnic" not in arm["qualified"] | arm["mapped"]
             assert arm["delivered"]["picnic"] == "below_threshold"
             assert arm["delivered"]["target"] is None
+
+
+@pytest.mark.parametrize("form", ["drop", "stub"])
+@pytest.mark.parametrize("coverage", [6, 7, 8])
+def test_stronger_match_keeps_incoming_support_in_delivery_and_map(tmp_path, monkeypatch, form, coverage):
+    monkeypatch.setenv("LM_RECALL_GATE_FORM", form)
+    terms = "alpha beta gamma delta epsilon zeta eta theta kappa sigma".split()
+    query = " ".join(terms)
+    encoder = FrozenEncoder(query)
+    content = " ".join(terms[:coverage]) + " constraint"
+    with MemoryStore(tmp_path / "roots.sqlite3", chunk_embedder=encoder.embed_batch) as store:
+        add(store, encoder, "root", " ".join(terms[:8]) + " record")
+        add(store, encoder, "leaf", content)
+        store.create_connection("root", "leaf", "requires")
+        service = MemoryRecallService(store, embedder=encoder, anchor_seeding=False)
+        arm = snapshot(store, service, query, depth=1)
+        leaf = arm["results"]["leaf"]
+        assert leaf.lexical_score == coverage / 10
+        assert leaf.vector_score == 0
+        assert leaf.source_graph_score == pytest.approx(0.68)
+        assert arm["scores"]["leaf"] == pytest.approx(0.45 * coverage / 10 + 0.204)
+        assert arm["delivered"]["leaf"] is None
+        assert "leaf" in arm["mapped"]
+        if coverage >= 7:
+            assert leaf.graph_score == 0
+            assert not leaf.path
+
+
+@pytest.mark.parametrize("form", ["drop", "stub"])
+def test_only_genuine_relation_delivers_the_body_or_a_residual_medoid(tmp_path, monkeypatch, form):
+    monkeypatch.setenv("LM_RECALL_GATE_FORM", form)
+    query = "alpha beta gamma delta epsilon zeta eta theta kappa sigma"
+    encoder = FrozenEncoder(query)
+    content = "alpha beta gamma delta epsilon zeta eta constraint"
+    with MemoryStore(tmp_path / "delivery.sqlite3", chunk_embedder=encoder.embed_batch) as store:
+        add(store, encoder, "root", "alpha beta gamma delta epsilon zeta eta theta record")
+        add(store, encoder, "leaf", content)
+        # Give the map a corpus in which the leaf's label is distinctive.
+        for i in range(12):
+            add(store, encoder, f"other-{i}", f"botanical observation {i}")
+        store.create_connection("root", "leaf", "related", metadata={"basis": "co_access"})
+        service = MemoryRecallService(store, embedder=encoder, anchor_seeding=False)
+
+        def recall(limit):
+            return service.memory_recall(query, scope=SCOPE, depth=1, max_results=limit,
+                                         log_access=False, log_event=False)
+
+        for supported in (False, True):
+            if supported:
+                store.create_connection("root", "leaf", "requires")
+            shaped = shape_recall_results(
+                recall(2), view="knowledge", delivery_history=DeliveryHistory(),
+                snippet_max_chars=1200, context_value_max_chars=160, session_dedup=False,
+            )
+            leaf = next(row for row in shaped if row["id"] == "leaf")
+            assert leaf["content"] == (content if supported else "")
+            assert leaf["delivery"] == ("full" if supported else "below_threshold")
+            assert [r.node_id for r in recall(1)] == ["root"]
+            mapped = RecallMapBuilder(store).build(service.last_residual, relevance=service.last_query_relevance)
+            assert [group.medoid.node_id for group in mapped.clusters] == (["leaf"] if supported else [])
 
 
 @pytest.mark.parametrize("depth", [2, "causal"])
