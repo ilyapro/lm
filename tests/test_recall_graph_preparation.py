@@ -367,6 +367,41 @@ def test_warm_source_keeps_the_independent_low_degree_frontier(tmp_path, monkeyp
         ]
 
 
+@pytest.mark.parametrize("source_only", [False, True])
+@pytest.mark.parametrize("linked", [False, True])
+def test_partial_frontier_rechecks_capped_and_uncapped_ties_together(tmp_path, monkeypatch, source_only, linked):
+    with MemoryStore(tmp_path / "graph.sqlite3") as store:
+        with store.transaction():
+            for name in "abcdemx":
+                node(store, name)
+            # c fills before a->c is visible in the order for [c, m].
+            # m has room for both edges. The reverse edge c->x never needs a recheck.
+            for target in "dex":
+                store.create_connection("c", target, "related")
+            store.create_connection("m", "d", "related")
+            store.create_connection("a", "c" if linked else "e", "related")
+            store.create_connection("b", "m", "related", weight=1 if linked else 0.5)
+            store.connection.execute("UPDATE connections SET created_at = '2000-01-01'")
+
+        read = store._list_recall_graph_edges
+        options = dict(limit=3, plan=resolve_scope(scope="project:graph"), source_only=source_only)
+        read("abx", **options)
+        queries = []
+        store.connection.set_trace_callback(queries.append)
+        actual = read("abxcm", **options)
+        store.connection.set_trace_callback(None)
+        assert sum("source_rows AS" in sql for sql in queries) == (2 if linked else 1)
+        if linked:
+            assert actual["c"][0][:2] == ("a", "c")
+            assert actual["m"][0][:2] == ("b", "m")
+
+        # Removing b also exercises the tie order cached by the second read.
+        dropped = read("cm", **options)
+        monkeypatch.setattr(store, "_get_graph_edge_cache", lambda: None)
+        assert actual == read("abxcm", **options)
+        assert dropped == read("cm", **options)
+
+
 class GraphViews(MemoryRecallService):
     def __init__(self, store):
         super().__init__(store, embedder=Encoder())
