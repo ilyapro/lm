@@ -1108,6 +1108,12 @@ def _redundant_consolidation_chunk_exists_sql(alias: str = "ce") -> str:
         )
     """
 
+_PRUNABLE_REJECTED_MARK_SQL = (
+    "accepted = 0 AND id < "
+    f"COALESCE((SELECT MAX(id) FROM {RECALL_FEEDBACK_MARKS_TABLE}), 0)"
+)
+_EXPIRED_REJECTED_MARK_SQL = f"{_PRUNABLE_REJECTED_MARK_SQL} AND marked_at < ?"
+
 #: Explicit feedback audit. A resolved delivery retains its event and
 #: rank even when the version check rejects the mark. Only accepted marks
 #: can affect learning.
@@ -1495,6 +1501,7 @@ class _TransactionDeltas:
     traces: dict[str, Node | None] = field(default_factory=dict)
     anchors: list[AnchorCorpusDelta] = field(default_factory=list)
     active_meta: list[tuple[Any, ...]] = field(default_factory=list)
+    feedback_marks_written: bool = False
 
 
 @dataclass(frozen=True)
@@ -2217,6 +2224,7 @@ class MemoryStore:
     _snapshot_cache_state: tuple[int, int, tuple[Any, ...]] | None = None
     _savepoint_serial = 0
     _pending_deltas: _TransactionDeltas | None = None
+    on_feedback_marks_committed: Callable[[], None] | None = None
     _anchor_delta_ring: deque[AnchorCorpusDelta] | None = None
     _connection_weight_indexes_cache: tuple[int, bool] | None = None
     _covering_anchor_layout_index_cache: bool | None = None
@@ -2369,9 +2377,12 @@ class MemoryStore:
                 parent.traces[key] = None
             parent.anchors.extend(pending.anchors)
             parent.active_meta.extend(pending.active_meta)
+            parent.feedback_marks_written |= pending.feedback_marks_written
         elif not conn.in_transaction:
             self._commit_anchor_deltas(pending.anchors)
             self._commit_active_meta_deltas(pending.active_meta)
+            if pending.feedback_marks_written and self.on_feedback_marks_committed is not None:
+                self.on_feedback_marks_committed()
 
     def _stage_active_meta_delta(self, delta: tuple[Any, ...]) -> None:
         if self._pending_deltas is not None:
@@ -5632,6 +5643,9 @@ class MemoryStore:
                 if cursor.rowcount != 1:
                     raise RuntimeError("feedback audit row was not inserted")
                 ids.append(int(cursor.lastrowid))
+            # Any new id can expose a previously protected rejection.
+            if self._pending_deltas is not None:
+                self._pending_deltas.feedback_marks_written = True
         return ids
 
     def irrelevant_marked_node_ids(self, recall_event_id: str) -> set[str]:
@@ -8858,11 +8872,7 @@ class MemoryStore:
             ).fetchone()[0])
         if RECALL_FEEDBACK_MARKS_TABLE in present:
             dropped = int(self._conn.execute(
-                f"""
-                SELECT COUNT(*) FROM {RECALL_FEEDBACK_MARKS_TABLE}
-                WHERE accepted = 0 AND marked_at < ?
-                  AND id < COALESCE((SELECT MAX(id) FROM {RECALL_FEEDBACK_MARKS_TABLE}), 0)
-                """,
+                f"SELECT COUNT(*) FROM {RECALL_FEEDBACK_MARKS_TABLE} WHERE {_EXPIRED_REJECTED_MARK_SQL}",
                 (cutoff_iso,),
             ).fetchone()[0])
             orphan_used = (
@@ -8950,19 +8960,39 @@ class MemoryStore:
         max_age_days: float | None = None,
         now: datetime | None = None,
         check_due: bool = True,
+        marks_only: bool = False,
     ) -> float | None:
         """Seconds until recall telemetry next needs pruning/compaction, or None.
 
         Pass ``check_due=False`` immediately after :meth:`prune_recall_telemetry`
         already verified no rows are due, computing only the earliest future
-        expiry timestamp via index-only ``MIN(...)`` seeks.
+        expiry timestamp via indexed ``MIN(...)`` seeks. After a mark commit,
+        ``marks_only`` checks just the newly exposed rejection deadline.
         """
 
         resolved = self._resolve_recall_telemetry_cutoff(max_age_days, now)
         if resolved is None:
             return None
         ttl, current, cutoff_iso, cutoff_hist, cutoff_hist_event = resolved
-        present = self._telemetry_present_tables()
+        present = {RECALL_FEEDBACK_MARKS_TABLE} if marks_only else self._telemetry_present_tables()
+        delays: list[float] = []
+        if RECALL_FEEDBACK_MARKS_TABLE in present:
+            first = self._conn.execute(
+                f"SELECT MIN(marked_at) FROM {RECALL_FEEDBACK_MARKS_TABLE} "
+                f"WHERE {_PRUNABLE_REJECTED_MARK_SQL}",
+            ).fetchone()[0]
+            if first is not None and first < cutoff_iso:
+                return 0.0
+            marked = parse_timestamp(first)
+            if marked is not None:
+                # Match the strict text cutoff. Fractional timestamps sort
+                # before the same whole second ending in Z.
+                second = marked.replace(microsecond=0)
+                if first >= second.isoformat().replace("+00:00", "Z"):
+                    second += timedelta(seconds=1)
+                delays.append(max(0.0, (second + timedelta(days=ttl) - current).total_seconds()))
+        if marks_only:
+            return min(delays, default=None)
         if check_due:
             present_indexes = self._telemetry_present_indexes()
             if RECALL_HISTORY_EVENT_TABLE in present and self._conn.execute(
@@ -8985,16 +9015,6 @@ class MemoryStore:
                     ).fetchone() is not None:
                         return 0.0
             if RECALL_FEEDBACK_MARKS_TABLE in present:
-                if self._conn.execute(
-                    f"""
-                    SELECT 1 FROM {RECALL_FEEDBACK_MARKS_TABLE}
-                    WHERE accepted = 0 AND marked_at < ?
-                      AND id < COALESCE((SELECT MAX(id) FROM {RECALL_FEEDBACK_MARKS_TABLE}), 0)
-                    LIMIT 1
-                    """,
-                    (cutoff_iso,),
-                ).fetchone() is not None:
-                    return 0.0
                 if "recall_events" in present and self._conn.execute(
                     self._redundant_orphan_used_marks_query(
                         "1", present_indexes=present_indexes, limit_clause=" LIMIT 1",
@@ -9051,7 +9071,6 @@ class MemoryStore:
                     (cutoff_iso, cutoff_iso),
                 ).fetchone() is not None:
                     return 0.0
-        delays: list[float] = []
         if RECALL_HISTORY_EVENT_TABLE in present:
             hrow = self._conn.execute(
                 f"SELECT MIN(occurred_at) FROM {RECALL_HISTORY_EVENT_TABLE} WHERE occurred_at >= ?",
@@ -9175,12 +9194,7 @@ class MemoryStore:
             dropped_mark_ids = [
                 int(row[0])
                 for row in self._conn.execute(
-                    f"""
-                    SELECT id FROM {RECALL_FEEDBACK_MARKS_TABLE}
-                    WHERE accepted = 0 AND marked_at < ?
-                      AND id < COALESCE((SELECT MAX(id) FROM {RECALL_FEEDBACK_MARKS_TABLE}), 0)
-                    LIMIT ?
-                    """,
+                    f"SELECT id FROM {RECALL_FEEDBACK_MARKS_TABLE} WHERE {_EXPIRED_REJECTED_MARK_SQL} LIMIT ?",
                     (cutoff_iso, batch_limit),
                 ).fetchall()
             ]
@@ -9376,9 +9390,7 @@ class MemoryStore:
                     cur = self._conn.execute(
                         f"""
                         DELETE FROM {RECALL_FEEDBACK_MARKS_TABLE}
-                        WHERE id IN ({ph})
-                          AND accepted = 0 AND marked_at < ?
-                          AND id < COALESCE((SELECT MAX(id) FROM {RECALL_FEEDBACK_MARKS_TABLE}), 0)
+                        WHERE id IN ({ph}) AND {_EXPIRED_REJECTED_MARK_SQL}
                         """,
                         (*batch, cutoff_iso),
                     )
