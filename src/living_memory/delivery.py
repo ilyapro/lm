@@ -614,12 +614,12 @@ def _relevant_excerpt(
         return _truncate_at_boundary(content, budget)
 
     def ranked_indices() -> list[int]:
-        if len(units) == 1:
-            return [0]
+        if len(units) == 1 or not query:
+            return list(range(len(units)))
 
-        matcher = _LexicalMatcher(_lexical_terms(query or ""))
+        matcher = _LexicalMatcher(_lexical_terms(query))
         identifiers = frozenset(matcher._identifier_terms)
-        query_words = surface_words(query or "")
+        query_words = surface_words(query)
         words = set(query_words) - _EVIDENCE_STOP_WORDS
         pairs = set(pairwise(query_words))
 
@@ -628,17 +628,17 @@ def _relevant_excerpt(
             literal = len(words.intersection(terms))
             # For short passages, intersect once instead of scanning the
             # passage for every term of a potentially much longer query.
-            if matcher.term_count > len(terms):
+            if len(query) > len(text):
                 matched = matcher.query_terms.intersection(_lexical_terms(text))
             else:
                 matched = matcher.matched_terms(text)
-            compounds = len(matched & identifiers)
-            # Synonyms and stems can locate a passage, but cannot distinguish
-            # e.g. postgres from mysql. Prefer the actual words and their order.
+            direct = literal + len(matched & identifiers)
+            # Normalization can supply additional evidence (e.g. camel case)
+            # but must not discount a case-folded match such as Straße/STRASSE.
             return (
-                literal + compounds,
+                direct,
                 len(pairs.intersection(pairwise(terms))) if pairs and literal else 0,
-                len(matched) if literal < len(words) else 0,
+                max(direct, len(matched)),
             )
 
         record_scores = []

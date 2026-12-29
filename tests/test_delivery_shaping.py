@@ -857,7 +857,8 @@ def test_query_selects_buried_evidence_with_exact_source_and_keeps_case_label() 
 
 
 @pytest.mark.parametrize("evidence", [False, True])
-def test_distinct_query_pairs_break_word_ties_in_source_order(evidence) -> None:
+@pytest.mark.parametrize("query", ["Straße север восток", "Straße север восток запас"])
+def test_distinct_query_pairs_break_word_ties_in_source_order(evidence, query) -> None:
     repeated = "восток Straße север Straße север Straße север"
     winner = "STRASSE север восток"
     tied = "Straße СЕВЕР восток"
@@ -873,7 +874,7 @@ def test_distinct_query_pairs_break_word_ties_in_source_order(evidence) -> None:
     expected += "\n[Context omitted]"
 
     entry = shape_default(
-        [make_result(make_node("pairs", content))], query="Straße север восток",
+        [make_result(make_node("pairs", content))], query=query,
         snippet_ladder=(len(expected),),
     )[0]
 
@@ -894,6 +895,7 @@ def test_distinct_query_pairs_break_word_ties_in_source_order(evidence) -> None:
     ("database", "archive", "postgres"),
     ("amber hatch", "amber and hatch", "amber hatch"),
     ("modelId", "model id", "modelId"),
+    ("modelId", "modelid", "modelId"),
     ("всё", "все", "всё"),
 ])
 def test_lexical_excerpt_evidence(query, other, winner):
