@@ -135,6 +135,95 @@ def test_nested_sql_filters_restore_outer_plan_and_clear_after_failure(tmp_path,
         ).fetchone()) == (0, 0)
 
 
+@pytest.mark.parametrize("size", [61, 400, 401])
+def test_recall_frontier_matches_cold_and_warm_at_low_variable_limit(tmp_path, size):
+    path = tmp_path / "frontier.sqlite3"
+    with MemoryStore(path) as store, store.transaction():
+        for i in range(3):
+            node(store, f"root{i}", content=f"needle root{i}")
+        for i in range(size):
+            node(store, f"a{i}")
+            store.create_connection(f"root{i % 3}", f"a{i}", "related", weight=0.2)
+
+    def read(cap):
+        with ReadOnlyAuditStore.open_path(path) as store:
+            if cap:
+                store.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, cap)
+            service = MemoryRecallService(store, embedder=Encoder())
+            runs = []
+            for _ in range(2):
+                results = service.memory_recall(
+                    "needle", scope="project:graph", depth=2, max_results=10,
+                    log_access=False, log_event=False,
+                )
+                runs.append((results, list(service.last_residual)))
+            assert store.connection.total_changes == 0
+            return runs
+
+    cold, warm = read(None)
+    assert len(cold[0]) == 10 and cold == warm
+    assert read(64) == [cold, warm]
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+@pytest.mark.parametrize("active_meta", [True, False])
+def test_frontier_preserves_ids_and_first_batch_winners(tmp_path, monkeypatch, indexed, active_meta):
+    monkeypatch.setattr(storage, "_ACTIVE_NODE_META_MIN_NODES", 0 if active_meta else 1000)
+    path = tmp_path / "batches.sqlite3"
+    first, last, tail = "001", 'y\0"\\,\n🌐', "z"
+    ids = [first, *(f"missing{i}" for i in range(398)), last, tail]
+    with MemoryStore(path) as store, store.transaction():
+        for name in (first, last, tail, "1", "y"):
+            node(store, name, content=f"body {name}")
+        node(store, "hidden", scope="project:other")
+        store.create_connection(first, last, "related", weight=0.1)
+        loop = store.create_connection(last, last, "requires", weight=0.8)
+        shared = store.create_connection(last, tail, "caused", weight=0.5)
+        store.create_connection(tail, tail, "related")
+        store.create_connection("hidden", last, "related")
+        store.create_connection("1", "y", "contradicts")
+        if not indexed:
+            store.connection.execute("DROP INDEX idx_connections_source_weight")
+            store.connection.execute("DROP INDEX idx_connections_target_weight")
+
+    with ReadOnlyAuditStore.open_path(path) as store:
+        store.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 1)
+        plan = resolve_scope(scope="project:graph")
+        assert store.has_any_connection_of_types(ids, ("caused", "requires"))
+        assert not store.has_any_connection_of_types(ids, ("contradicts",))
+        for source_only in (False, True):
+            options = dict(limit=1, plan=plan, source_only=source_only)
+            full = store.list_recall_connections(reversed(ids), **options)
+            # last competes within batch one, tail fills before its own batch.
+            assert full[last] == [loop]
+            assert full[tail] == [shared]
+            compact = store._list_recall_graph_edges(ids, **options)
+            assert compact[last][0][:2] == (last, last)
+            assert compact[tail][0][:2] == (last, tail)
+
+
+def test_analyzed_fallback_preserves_in_list_tie_order(tmp_path):
+    with MemoryStore(tmp_path / "ties.sqlite3") as store, store.transaction():
+        ids = [f"n{i:03}" for i in range(300)]
+        for name in ids:
+            node(store, name)
+        for name in reversed(ids):
+            store.create_connection(name, ids[0], "related")
+        db = store.connection
+        db.execute("DROP INDEX idx_connections_source_weight")
+        db.execute("DROP INDEX idx_connections_target_weight")
+        db.execute("UPDATE connections SET created_at = '2000-01-01'")
+        db.execute("ANALYZE")
+        # A scan and a multi-index OR visit these tied edges in opposite orders.
+        keys = ",".join("?" for _ in ids)
+        winner = db.execute(
+            f"SELECT id FROM connections WHERE source_id IN ({keys}) OR target_id IN ({keys}) "
+            "ORDER BY weight DESC, created_at DESC LIMIT 1", ids + ids,
+        ).fetchone()[0]
+        db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 1)
+        assert store.list_recall_connections(ids, limit=1)[ids[0]][0].id == winner
+
+
 @pytest.mark.parametrize("size", [12, 430])
 @pytest.mark.parametrize("limit", [0, 1, 5, 200, 2**80])
 def test_reader_preserves_bulk_order_ties_self_edges_and_batch_boundaries(tmp_path, size, limit):
@@ -416,7 +505,7 @@ def test_raw_degree_controls_tied_neighbor_at_variable_limit(tmp_path, degree, w
         # Only a low-degree a joins c's bulk frontier and wins the tie against c->d.
         ids = ["c", "z", "a", "missing", "x", "y", "w"]
         plan = resolve_scope(scope="project:graph")
-        store.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, len(ids))
+        store.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 1)
         full = store.list_recall_connections(ids, limit=1, plan=plan)
         compact = store._list_recall_graph_edges(ids, limit=1, plan=plan)
         assert [(e.source_id, e.target_id) for e in full["c"]] == [winner]
@@ -464,6 +553,7 @@ def test_partial_frontier_rechecks_capped_and_uncapped_ties_together(tmp_path, m
 
         read = store._list_recall_graph_edges
         options = dict(limit=3, plan=resolve_scope(scope="project:graph"), source_only=source_only)
+        store.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 1)
         read("abx", **options)
         queries = []
         store.connection.set_trace_callback(queries.append)
