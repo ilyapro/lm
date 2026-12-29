@@ -64,15 +64,19 @@ def passage_source(
     store: MemoryStore, plan: ScopePlan, node_id: str, version: str, passage: str, start: int | None,
 ) -> tuple[Node, int] | None:
     """Read only the digest and its selected input within the caller's snapshot."""
-    digest = store.get_nodes([node_id], include_embedding=False).get(node_id)
-    if not digest or not plan.allows(digest.scope):
+    def admitted(key: str) -> Node | None:
+        if plan.restricted and not plan.allows(store.get_node_scopes([key]).get(key, "")):
+            return None
+        return store.get_nodes([key], include_embedding=False).get(key)
+
+    digest = admitted(node_id)
+    if not digest:
         return None
     ref = _passage_reference(digest, version, passage, start)
     if ref is None:
         return None
     key, offset, expected = ref
-    source = store.get_nodes([key], include_embedding=False).get(key)
-    if (not source or not plan.allows(source.scope) or _source_version(source) != expected
-            or not source.content.startswith(passage, offset)):
+    source = admitted(key)
+    if not source or _source_version(source) != expected or not source.content.startswith(passage, offset):
         return None
     return source, offset

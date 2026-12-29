@@ -1979,10 +1979,8 @@ def _register_tools(
                 if match is None:
                     return {"count": 0, "results": []}
                 source, offset = match
-                entry = knowledge_node(source) | read_validity(store, [source.id], plan)[source.id]
                 # Stored correction bodies can come from outside the read scope.
-                entry["provenance"] = {key: entry["provenance"][key] for key in ("digest_version",)
-                                       if key in entry["provenance"]}
+                entry = knowledge_node(source, history=False) | read_validity(store, [source.id], plan)[source.id]
                 return {"count": 1, "results": [entry], "source_start": offset}
 
         identity = _with_transport_identity(None) or {}

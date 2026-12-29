@@ -537,7 +537,7 @@ def shape_recall_results(
     return shaped
 
 
-def knowledge_node(node: Node | Mapping[str, Any]) -> dict[str, Any]:
+def knowledge_node(node: Node | Mapping[str, Any], *, history: bool = True) -> dict[str, Any]:
     """Stored content, identity and provenance shared by recall and id lookup.
 
     Read a loaded recall Node or the narrow storage lookup mapping directly.
@@ -555,14 +555,13 @@ def knowledge_node(node: Node | Mapping[str, Any]) -> dict[str, Any]:
         get = node.get
         corrections = node["provenance"]["corrections"]
     provenance = get("provenance")
-    validity = {
-        "corrections": _compact_corrections(
-            corrections, DEFAULT_PROVENANCE_VALUE_MAX_CHARS
-        )
-    }
-    for key in ("supersedes", "digest_version"):
-        if key in provenance:
-            validity[key] = provenance[key]
+    validity = {}
+    if history:
+        validity["corrections"] = _compact_corrections(corrections, DEFAULT_PROVENANCE_VALUE_MAX_CHARS)
+        if "supersedes" in provenance:
+            validity["supersedes"] = provenance["supersedes"]
+    if "digest_version" in provenance:
+        validity["digest_version"] = provenance["digest_version"]
     return {
         "id": get("id"),
         "level": get("level"),
