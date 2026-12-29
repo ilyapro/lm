@@ -103,7 +103,7 @@ def _dead_connection_sql(alias: str = "") -> str:
         meta,
         lambda m: (
             f"COALESCE(json_extract({m}, '$.kind'), '') "
-            "NOT IN ('duplicate_content', 'derived_from')"
+            "NOT IN ('duplicate_content', 'derived_from', 'rejected_alternative')"
         ),
     )
     return (
@@ -2744,28 +2744,23 @@ class MemoryStore:
             if identity is not None and identity == content_identity(_with_inputs(peer, inputs)):
                 duplicate_ids.append(peer.id)
 
-        now = _utc_now()
         for old_id in duplicate_ids:
-            self._insert_connection(
-                node.id,
-                old_id,
-                "related",
-                weight=1.0,
-                metadata={
-                    "kind": _DUPLICATE_CONTENT_KIND,
-                    "fingerprint": fingerprint,
-                },
-            )
-            self._conn.execute(
-                """
-                UPDATE nodes
-                SET decayed = 1, decay_reason = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (_DUPLICATE_CONTENT_DECAY_REASON, now, old_id),
-            )
-            self._delete_derived_embeddings(old_id)
+            self._retire_copy(node.id, old_id, fingerprint)
+            for new, old in zip(inputs.get(node.id, ()), inputs.get(old_id, ()), strict=True):
+                if old.source_id != new.source_id:
+                    self._retire_copy(new.source_id, old.source_id, old.fingerprint)
         return duplicate_ids
+
+    def _retire_copy(self, new_id: str, old_id: str, fingerprint: str) -> None:
+        self._insert_connection(
+            new_id, old_id, "related", weight=1.0,
+            metadata={"kind": _DUPLICATE_CONTENT_KIND, "fingerprint": fingerprint},
+        )
+        self._conn.execute(
+            "UPDATE nodes SET decayed = 1, decay_reason = ?, updated_at = ? WHERE id = ?",
+            (_DUPLICATE_CONTENT_DECAY_REASON, _utc_now(), old_id),
+        )
+        self._delete_derived_embeddings(old_id)
 
     def _insert_node(
         self,
@@ -12791,6 +12786,14 @@ def _row_value(row: sqlite3.Row, column: str, default: Any = None) -> Any:
         return default
 
 
+@dataclass(frozen=True, slots=True)
+class _DecisionInput:
+    metadata: str
+    source: str | tuple
+    source_id: str = field(compare=False)
+    fingerprint: str = field(compare=False)
+
+
 def _with_inputs(node: Node, inputs: Mapping[str, tuple]) -> Node:
     return replace(node, decision_inputs=inputs[node.id]) if node.id in inputs else node
 
@@ -12814,7 +12817,8 @@ def decision_inputs(connection: sqlite3.Connection, ids: Iterable[str]) -> dict[
                            WHERE e.target_id = n.id AND {correction_sql("e")}) AS corrected
                 FROM connections c JOIN nodes n ON n.id = c.source_id
                 WHERE c.target_id IN ({placeholders}) AND c.type = 'contradicts'
-                  AND n.decayed = 0
+                  AND (n.decayed = 0 OR (n.decay_reason = 'duplicate_content' AND EXISTS (
+                      SELECT 1 FROM nodes p WHERE p.id = c.target_id AND p.decayed = 1)))
                 ORDER BY c.target_id, c.weight DESC, c.created_at DESC, c.rowid""",
             batch,
         )
@@ -12830,7 +12834,9 @@ def decision_inputs(connection: sqlite3.Connection, ids: Iterable[str]) -> dict[
                     and not row["shared"] and not row["corrected"]):
                 del source.context["rejected_for"]
                 key = content_identity(source)
-            inputs.setdefault(owner, []).append((_json_dumps(metadata), key))
+            inputs.setdefault(owner, []).append(_DecisionInput(
+                _json_dumps(metadata), key, source.id, _content_fingerprint(source.content),
+            ))
     return {owner: tuple(facts) for owner, facts in inputs.items()}
 
 
@@ -12883,11 +12889,7 @@ def _duplicate_nodes_batch(
             matched_endpoints.add(str(row["_dup_endpoint_id"]))
     if not matched_rows:
         return result
-    inputs = decision_inputs(connection, (
-        key for row in matched_rows if row["level"] == "trace"
-        for key in (row["id"], row["_dup_endpoint_id"])
-    ))
-    identities: dict[str, tuple[str, Any]] = {}
+    originals = {}
     for batch in _node_read_batches(matched_endpoints, batch_size=900):
         if len(batch) == 1:
             node_rows = connection.execute("SELECT * FROM nodes WHERE id = ?", (batch[0],)).fetchall()
@@ -12897,19 +12899,43 @@ def _duplicate_nodes_batch(
                 f"SELECT * FROM nodes WHERE id IN ({placeholders})", batch,
             ).fetchall()
         for row in node_rows:
-            original = _node_from_row(row)
-            # Correction history changes validity, not the source of an exact copy.
-            # Keep its lineage so a later teach can refresh owners of the prior copy.
-            identity = content_identity(replace(original, corrections=[], decision_inputs=inputs.get(original.id, ())))
-            if identity is not None:
-                identities[original.id] = (original.level, identity)
-    for row in matched_rows:
-        endpoint_id = str(row["_dup_endpoint_id"])
+            originals[row["id"]] = _node_from_row(row)
+    peers = [_node_from_row(row) for row in matched_rows]
+    nodes = {**originals, **{node.id: node for node in peers}}
+    # An alternative can follow a replacement across generated owner ids only
+    # when the two decisions and their ordered sources still agree.
+    owners = {
+        node.id: owner for node in nodes.values()
+        if node.context.get("is_rejected_alternative") is True
+        and isinstance(owner := node.context.get("rejected_for"), str)
+    }
+    for batch in _node_read_batches(owners.values()):
+        placeholders = ",".join("?" for _ in batch)
+        for row in connection.execute(f"SELECT * FROM nodes WHERE id IN ({placeholders})", batch):
+            nodes[row["id"]] = _node_from_row(row)
+    inputs = decision_inputs(connection, (n.id for n in nodes.values() if n.level == "trace"))
+
+    def identity(node: Node):
+        # Correction history changes validity, not the source of an exact copy.
+        # Keep its lineage so a later teach can refresh owners of the prior copy.
+        node = _with_inputs(replace(node, corrections=[]), inputs)
+        owner = owners.get(node.id)
+        if owner in nodes and any(
+            item.source_id == node.id and isinstance(item.source, tuple)
+            for item in inputs.get(owner, ())
+        ):
+            context = dict(node.context)
+            del context["rejected_for"]
+            node = replace(node, context=context, decision_inputs=(
+                content_identity(_with_inputs(nodes[owner], inputs)), node.decision_inputs,
+            ))
+        return content_identity(node)
+
+    identities = {key: identity(node) for key, node in originals.items()}
+    for row, node in zip(matched_rows, peers, strict=True):
+        endpoint_id = row["_dup_endpoint_id"]
         expected = identities.get(endpoint_id)
-        if expected is None:
-            continue
-        node = _node_from_row(row)
-        if node.level == expected[0] and content_identity(replace(node, corrections=[], decision_inputs=inputs.get(node.id, ()))) == expected[1]:
+        if expected is not None and node.level == originals[endpoint_id].level and identity(node) == expected:
             result[endpoint_id].append(node)
     return result
 
