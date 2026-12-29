@@ -39,7 +39,7 @@ def test_public_recall_order(mcp, monkeypatch, named, case):
     if named:
         monkeypatch.setenv("LM_RECALL_SCHEMA_TRIGGER", "name")
     if case == "threshold":
-        monkeypatch.setenv("LM_RECALL_MIN_SCORE", "1")
+        monkeypatch.setenv("LM_RECALL_MIN_SCORE", "5")
     elif case == "qualified":
         monkeypatch.setenv("LM_RECALL_MIN_SCORE", "0.05")
     store = mcp.memory_store

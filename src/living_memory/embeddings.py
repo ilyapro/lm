@@ -835,7 +835,7 @@ class _CompactUnigramTokenizer:
         return merged
 
     def _encode_core(
-        self, text: str, *, need_offsets: bool,
+        self, text: str, *, need_offsets: bool, limit: int | None = None,
         split_word: Callable[[str], list[tuple[int, int, int]]] | None = None,
     ) -> tuple[list[int], list[tuple[int, int]]]:
         segment = split_word or self._viterbi
@@ -848,15 +848,16 @@ class _CompactUnigramTokenizer:
             if not seg:
                 return
             norm = self._normalize_str(seg)
-            if not need_offsets:
-                for word in norm.split():
-                    for tid, _, _ in segment("\u2581" + word):
-                        ids.append(tid)
+            # Validate every segment, including text after an added token.
+            # Without a normalizer, Viterbi normally checks UTF-8 itself.
+            if limit is not None and self._precompiled is None:
+                norm.encode("utf-8")
+            if len(ids) == limit:
                 return
             # Use the normalizer's own source alignment. Replaying normalization
             # one character at a time loses context for combining sequences.
             alignment = None
-            if norm != seg:
+            if need_offsets and norm != seg:
                 from tokenizers import PreTokenizedString, Regex
                 from tokenizers.pre_tokenizers import Split
 
@@ -868,12 +869,15 @@ class _CompactUnigramTokenizer:
             for match in _WS_NONEMPTY_RE.finditer(norm):
                 for tid, s, e in segment("\u2581" + match.group()):
                     ids.append(tid)
-                    # A standalone metaspace shares the first character.
-                    start = match.start() + max(0, s - 1)
-                    end = match.start() + max(1, e - 1)
-                    if alignment is not None:
-                        start, end = alignment[start][0], alignment[end - 1][1]
-                    offs.append((seg_offset + start, seg_offset + end))
+                    if need_offsets:
+                        # A standalone metaspace shares the first character.
+                        start = match.start() + max(0, s - 1)
+                        end = match.start() + max(1, e - 1)
+                        if alignment is not None:
+                            start, end = alignment[start][0], alignment[end - 1][1]
+                        offs.append((seg_offset + start, seg_offset + end))
+                    if len(ids) == limit:
+                        return
 
         if self._added_re is None:
             emit_segment(text, 0)
@@ -883,10 +887,11 @@ class _CompactUnigramTokenizer:
             for match in self._added_re.finditer(text):
                 if match.start() > pos:
                     emit_segment(text[pos : match.start()], pos)
-                stripped = match.group().strip()
-                ids.append(added_map[stripped])
-                if need_offsets:
-                    offs.append((match.start(), match.end()))
+                tid = added_map[match.group().strip()]
+                if len(ids) != limit:
+                    ids.append(tid)
+                    if need_offsets:
+                        offs.append((match.start(), match.end()))
                 pos = match.end()
             if pos < len(text):
                 emit_segment(text[pos:], pos)
@@ -918,10 +923,19 @@ class _CompactUnigramTokenizer:
         content_limit = max(0, limit - 2)
         seqs: list[list[int]] = []
         longest = 0
+        cached = cache(self._viterbi) if len(texts) > 1 else self._viterbi
+
+        def split_word(piece: str) -> list[tuple[int, int, int]]:
+            # A boundary word can be arbitrarily large. Segment it whole,
+            # but retain only vocabulary-sized words for the batch.
+            if len(piece) > self._max_char_len:
+                return self._viterbi(piece)
+            return cached(piece)
+
         for text in texts:
-            core_ids, _ = self._encode_core(text, need_offsets=False)
-            if len(core_ids) > content_limit:
-                core_ids = core_ids[:content_limit]
+            core_ids, _ = self._encode_core(
+                text, need_offsets=False, limit=content_limit, split_word=split_word,
+            )
             seq = [self.bos_id, *core_ids, self.eos_id]
             seqs.append(seq)
             if len(seq) > longest:
