@@ -359,3 +359,54 @@ def test_lexical_discovery_distinguishes_an_alias_from_a_category(
         result = arm["results"]["recipe"]
         assert result.vector_score == 0 and result.lexical_score == 1
         assert result.trigger_score == float(named)
+
+
+@pytest.mark.parametrize("mode", ["", "name"])
+@pytest.mark.parametrize("query,trigger,named", [
+    ("json_to_yaml", "yaml_to_json", False),
+    ("compress then sign", "sign then compress", False),
+    ("copy A to B", "copy B to A", False),
+    ("transfer to vault", "transfer from vault", False),
+    ("lock unlock lock", "lock unlock", False),
+    ("не открывать затем закрыть", "открывать затем не закрыть", False),
+    ("restore 12 from 15", "restore 15 from 12", False),
+    ("postgresToDB", "PostgreSQL to database", True),
+    ("HTTP_429_retry", "HTTP 429 retry", True),
+    ("lock unlock lock", "lock_unlock_lock", True),
+])
+def test_trigger_priority_requires_the_ordered_title(tmp_path, monkeypatch, mode, query, trigger, named):
+    monkeypatch.setenv("LM_RECALL_SCHEMA_TRIGGER", mode)
+    body = "Consult the manual."
+    exact = f"Instructions for {query}."
+    # A trigger floor alone would also beat the stronger combined match.
+    encoder = FrozenEncoder(query, {body: 0.6, exact: 0.2})
+    with MemoryStore(tmp_path / "order.db", chunk_embedder=encoder.embed_batch) as store:
+        store.create_node(level="schema", node_id="recipe", content=body,
+                          context={"scope": "global", "trigger": trigger}, embedding=encoder.embed(body))
+        store.create_node(level="trace", node_id="exact", content=exact,
+                          context={"scope": "global"}, embedding=encoder.embed(exact))
+        service = MemoryRecallService(store, embedder=encoder)
+        for cached in (True, True, False):
+            if not cached:
+                monkeypatch.setattr(store, "_get_schema_triggers_cache", lambda: None)
+            first, = service.memory_recall(query, scope="global", depth=0, max_results=1, log_access=False)
+            recipe = next(r for r in service.last_query_relevance.ranked if r.node_id == "recipe")
+            assert first.node_id == ("recipe" if named else "exact")
+            assert first.withheld is None
+            assert recipe.trigger_score == float(named or not mode)
+            assert recipe.trigger_coverage == float(named and not mode)
+            assert recipe.lexical_score == recipe.bm25_score == float(named and mode == "name")
+
+
+def test_reordered_instruction_remains_available_without_content_support(tmp_path):
+    query = "warehouse keys"
+    encoder = FrozenEncoder(query)
+    with MemoryStore(tmp_path / "available.db", chunk_embedder=encoder.embed_batch) as store:
+        store.create_node(level="schema", node_id="recipe", content="Ask the duty officer.",
+                          context={"scope": SCOPE, "trigger": "keys for warehouse"})
+        service = MemoryRecallService(store, embedder=encoder)
+        arm = snapshot(store, service, query)
+        assert arm["delivered"] == {"recipe": None}
+        assert arm["results"]["recipe"].score == 0
+        add(store, encoder, "exact", "Warehouse keys are at reception.")
+        assert list(snapshot(store, service, query)["delivered"]) == ["exact", "recipe"]
